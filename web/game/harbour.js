@@ -9,9 +9,17 @@ import { buildShip, buildHarbour, buildCloud, sailGrid, ribbonStrip, waterGrid, 
 import { paletteAt } from './palette.js';
 import { createControls } from './controls.js';
 import { createAudio } from './audio.js';
+import { createSettings } from './settings.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
+// Graphics quality: pixel-ratio cap, ships whose shadows and wakes the water draws, draw lists
+// that get the outline pass (harbour, near ships, far ships, clouds), water grid cells per side.
+const QUALITY = {
+  low: { dpr: 1, waterShips: 8, outlined: 2, grid: 64 },
+  medium: { dpr: 1.5, waterShips: 24, outlined: 3, grid: 112 },
+  high: { dpr: 2, waterShips: WATER_SHIPS, outlined: 4, grid: 160 },
+};
 const LAYER_W = 640, LAYER_H = 480;
 const INST = 20; // floats per instance (5 vec4)
 const TIERS = { near: 0, mid: 1, far: 2, pennant: 3 };
@@ -85,13 +93,19 @@ export function createHarbourView(canvas, opts = {}) {
 
   const waterVao = gl.createVertexArray();
   gl.bindVertexArray(waterVao);
-  const wg = waterGrid();
   const wgBuf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, wgBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, wg, gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-  const waterCount = wg.length / 2;
+  let waterCount = 0;
+  let quality = QUALITY.high;
+  function applyQuality(level) {
+    quality = QUALITY[level];
+    const wg = waterGrid(quality.grid);
+    gl.bindBuffer(gl.ARRAY_BUFFER, wgBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, wg, gl.STATIC_DRAW);
+    waterCount = wg.length / 2;
+  }
 
   const ribbonVao = gl.createVertexArray();
   gl.bindVertexArray(ribbonVao);
@@ -292,7 +306,6 @@ export function createHarbourView(canvas, opts = {}) {
     F.camFrom = { eye: cam.eye.slice(), at: cam.at.slice(), fov: cam.fov };
     const st = ships.get(id);
     if (st.data.isSelf) emit({ kind: 'lash', on: true });
-    audio.hide(true);
     for (const cb of focusCbs) cb({ shipId: id, focused: true, reason });
   }
   function exitFocus(reason = 'api') {
@@ -306,7 +319,6 @@ export function createHarbourView(canvas, opts = {}) {
     if (st?.data.isSelf) emit({ kind: 'lash', on: false });
     F.id = null;
     F.leftId = id;
-    audio.hide(false);
     for (const cb of focusCbs) cb({ shipId: null, focused: false, reason, previous: id });
   }
 
@@ -426,6 +438,13 @@ export function createHarbourView(canvas, opts = {}) {
   });
   const octx = controls.overlay.getContext('2d');
   const audio = createAudio({ root });
+  const settings = createSettings({
+    root,
+    audio: audio.controls,
+    graphics: { apply: applyQuality },
+    captain: () => [...ships.values()].find((s) => s.data.isSelf)?.data.owner ?? null,
+    blocked: () => controls.spyglass || F.id != null,
+  });
 
   // ---- per-frame ship dynamics ----
   function stepShips(dt, now, dirs) {
@@ -508,7 +527,7 @@ export function createHarbourView(canvas, opts = {}) {
     const t0 = performance.now();
     const dt = clamp((now - last) / 1000, 0, 0.1);
     last = now;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr);
     const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
     const ov = controls.overlay;
@@ -590,7 +609,7 @@ export function createHarbourView(canvas, opts = {}) {
     for (const pass of [0, 1]) {
       gl.cullFace(pass ? gl.FRONT : gl.BACK);
       gl.uniform1f(celP.u.uOutline, pass ? 1 : 0);
-      for (const [m, n] of draws) {
+      for (const [m, n] of pass ? draws.slice(0, quality.outlined) : draws) {
         if (!n) continue;
         gl.bindVertexArray(m.vao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, m.count, n);
@@ -610,7 +629,7 @@ export function createHarbourView(canvas, opts = {}) {
     for (const [k, v] of [['uDeep', pal.deep], ['uMid', pal.midW], ['uShoal', pal.shoal], ['uFoam', pal.foam], ['uSunDir', pal.sunDir], ['uSunCol', pal.sunCol]]) gl.uniform3fv(u[k], v);
     gl.uniform1f(u.uGolden, pal.golden);
     gl.uniform2f(u.uWindDir, Math.sin(wind.dir), Math.cos(wind.dir));
-    const byDist = list.map((s) => [Math.hypot(s.x - cam.eye[0], s.z - cam.eye[2]), s]).sort((a, b) => a[0] - b[0]).slice(0, WATER_SHIPS);
+    const byDist = list.map((s) => [Math.hypot(s.x - cam.eye[0], s.z - cam.eye[2]), s]).sort((a, b) => a[0] - b[0]).slice(0, quality.waterShips);
     byDist.forEach(([, s], i) => shipU.set([s.x, s.z, s.heading, s.data.moored || s.data.anchored ? 0 : Math.hypot(s.vx, s.vz)], i * 4));
     gl.uniform4fv(u.uShips, shipU);
     gl.uniform1i(u.uShipCount, byDist.length);
@@ -748,6 +767,7 @@ export function createHarbourView(canvas, opts = {}) {
       disposed = true;
       cancelAnimationFrame(raf);
       controls.dispose();
+      settings.dispose();
       audio.dispose();
       sails.clear();
       intentCbs.clear();

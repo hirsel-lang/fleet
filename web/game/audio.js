@@ -1,14 +1,23 @@
-// Harbour audio: music, foley and the HUD sound controls. Web Audio only, no libraries.
+// Harbour audio: music and foley. Web Audio only, no libraries.
 // Nothing is created or fetched until the first click, key or touch.
 //
 // view(frame)       renderer frame: tack/gybe detection and the moored music state
 // authority(frame)  authoritative session snapshot: wind gain from hull speed, berth bell,
 //                   hull creak on hard helm turns
+// controls          mute, levels and the music choice, driven by the settings panel
 //
 // window.__fleetAudio exposes the graph's gain values and one-shot counts for checks.
 
 const AUDIO = new URL('./audio/', import.meta.url);
-const MUSIC = { sail: 'fleet-shanty-instrumental.mp3', crew: 'fleet-shanty-wordless-crew.mp3', dusk: 'fleet-theme-harbour-dusk.mp3' };
+const MUSIC = {
+  sail: 'fleet-shanty-instrumental.mp3', crew: 'fleet-shanty-wordless-crew.mp3',
+  dusk: 'fleet-theme-harbour-dusk.mp3', sea: 'fleet-theme-open-sea.mp3',
+};
+// Music choices in panel order: 'auto' follows the scene, the rest hold one track on loop.
+export const TRACKS = [
+  ['auto', 'Auto'], ['sail', 'Sailing theme'], ['crew', 'Crew shanty'], ['dusk', 'Harbour dusk'], ['sea', 'Open sea'],
+];
+const CYCLE = ['sail', 'crew', 'dusk', 'sea'];
 const LOOPS = { ocean: 'sfx-ocean-bed.mp3', wind: 'sfx-wind-loop.mp3' };
 const SHOTS = { flap: 'sfx-sail-flap.mp3', creak: 'sfx-hull-creak.mp3', bell: 'sfx-ship-bell.mp3', horn: 'sfx-ship-horn.mp3', click: 'sfx-ui-click.mp3' };
 const STORE = 'fleet.audio';
@@ -24,54 +33,30 @@ function load() {
     const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
     if (saved && typeof saved === 'object') {
       const level = (v) => (typeof v === 'number' && v >= 0 && v <= 1 ? v : 0.8);
-      return { muted: saved.muted === true, music: level(saved.music), effects: level(saved.effects) };
+      const track = TRACKS.some(([k]) => k === saved.track) ? saved.track : 'auto';
+      return { muted: saved.muted === true, music: level(saved.music), effects: level(saved.effects), track };
     }
   } catch {}
-  return { muted: false, music: 0.8, effects: 0.8 };
+  return { muted: false, music: 0.8, effects: 0.8, track: 'auto' };
 }
 
 function save(settings) {
   try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch {}
 }
 
-function el(tag, attrs = {}, children = []) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'text') e.textContent = v;
-    else e.setAttribute(k, v);
-  }
-  for (const c of children) e.append(c);
-  return e;
-}
-
 const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 
 export function createAudio({ root }) {
   const settings = load();
-  const sheet = el('link', { rel: 'stylesheet', href: new URL('./audio.css', import.meta.url).href });
-  const mute = el('button', { class: 'fa-btn', type: 'button', 'aria-pressed': 'false', title: 'Mute (M)' });
-  const musicIn = el('input', { type: 'range', min: '0', max: '1', step: '0.05', 'aria-label': 'Music volume' });
-  const fxIn = el('input', { type: 'range', min: '0', max: '1', step: '0.05', 'aria-label': 'Effects volume' });
-  const box = el('div', { class: 'fa-box', role: 'group', 'aria-label': 'Sound' }, [
-    mute,
-    el('label', {}, [document.createTextNode('Music'), musicIn]),
-    el('label', {}, [document.createTextNode('Effects'), fxIn]),
-  ]);
-  root.append(sheet, box);
+  const listeners = new Set();
 
   let ctx = null, master, musicBus, fxBus;
   const tracks = {}, loops = {}, voices = {}, buffers = {};
   const counts = Object.fromEntries(Object.keys(SHOTS).map((k) => [k, 0]));
-  let mood = 'sail', current = null, nextSail = 'crew';
+  let mood = 'sail', current = null, nextSail = 'sail';
   let speed = 0, wantMoored = false;
   let lastBerth, lastSide = 0, lastFlap = -1e9, lastCreak = -1e9;
 
-  function paint() {
-    mute.textContent = settings.muted ? 'Sound off' : 'Sound on';
-    mute.setAttribute('aria-pressed', settings.muted ? 'true' : 'false');
-    musicIn.value = String(settings.music);
-    fxIn.value = String(settings.effects);
-  }
   function applyLevels() {
     if (!ctx) return;
     const t = ctx.currentTime;
@@ -79,18 +64,24 @@ export function createAudio({ root }) {
     musicBus.gain.setTargetAtTime(settings.music, t, 0.02);
     fxBus.gain.setTargetAtTime(settings.effects, t, 0.02);
   }
-  function changed() { paint(); applyLevels(); save(settings); }
+  function changed() {
+    applyLevels();
+    save(settings);
+    for (const cb of listeners) cb({ ...settings }, current);
+  }
+  // The track the scene asks for under Auto: dusk while moored, else the sailing rotation.
+  const sceneTrack = () => (mood === 'dusk' ? 'dusk' : nextSail);
+  const fixed = () => settings.track !== 'auto';
 
   function track(key) {
     const media = new Audio();
     media.preload = 'auto';
     media.src = new URL(MUSIC[key], AUDIO).href;
-    media.loop = key === 'dusk';
     const gain = ctx.createGain();
     gain.gain.value = 0;
     ctx.createMediaElementSource(media).connect(gain).connect(musicBus);
     media.addEventListener('ended', () => {
-      if (current === key && mood === 'sail') play(nextSail);
+      if (current === key && !fixed()) play(sceneTrack());
     });
     return { key, media, gain, fadeTimer: 0 };
   }
@@ -108,19 +99,22 @@ export function createAudio({ root }) {
     for (const t of Object.values(tracks)) if (t.key !== key && !t.media.paused) fadeOut(t);
     const t = tracks[key];
     clearTimeout(t.fadeTimer);
+    t.media.loop = fixed() || key === 'dusk';
     if (t.media.ended) t.media.currentTime = 0;
     const now = ctx.currentTime;
     t.gain.gain.cancelScheduledValues(now);
     t.gain.gain.setValueAtTime(t.gain.gain.value, now);
     t.gain.gain.linearRampToValueAtTime(1, now + (current ? FADE_S : 0.05));
+    const was = current;
     current = key;
     t.media.play().catch(() => {});
+    if (was !== key) for (const cb of listeners) cb({ ...settings }, current);
   }
   function setMood(moored) {
     const next = moored ? 'dusk' : 'sail';
     if (next === mood && current) return;
     mood = next;
-    if (ctx) play(moored ? 'dusk' : nextSail);
+    if (ctx && !fixed()) play(sceneTrack());
   }
 
   async function decode(name) {
@@ -164,7 +158,7 @@ export function createAudio({ root }) {
     applyLevels();
     for (const key of Object.keys(MUSIC)) tracks[key] = track(key);
     voice('flap', 0.7); voice('creak', 0.6); voice('bell', 0.9); voice('horn', 0.9); voice('click', 0.5);
-    play(mood === 'dusk' ? 'dusk' : 'sail');
+    play(fixed() ? settings.track : sceneTrack());
     const all = { ...LOOPS, ...SHOTS };
     const decoded = await Promise.all(Object.entries(all).map(async ([k, name]) => [k, await decode(name).catch(() => null)]));
     for (const [k, b] of decoded) buffers[k] = b;
@@ -199,10 +193,33 @@ export function createAudio({ root }) {
   window.addEventListener('keydown', onKey);
   function onClick(e) { if (e.target.closest?.('button')) shot('click'); }
   root.addEventListener('click', onClick, true);
-  mute.addEventListener('click', () => { settings.muted = !settings.muted; changed(); });
-  musicIn.addEventListener('input', () => { settings.music = Number(musicIn.value); changed(); });
-  fxIn.addEventListener('input', () => { settings.effects = Number(fxIn.value); changed(); });
-  paint();
+
+  // Panel-facing controls. Each applies at once and is saved.
+  const controls = {
+    get settings() { return { ...settings }; },
+    get current() { return current; },
+    setMuted(on) { settings.muted = !!on; changed(); },
+    setLevel(bus, value) { settings[bus] = Math.min(1, Math.max(0, Number(value))); changed(); },
+    // 'auto' hands the music back to the scene; a track key holds that track on loop.
+    setTrack(key) {
+      settings.track = key;
+      if (ctx) {
+        for (const t of Object.values(tracks)) t.media.loop = fixed() || t.key === 'dusk';
+        play(fixed() ? key : sceneTrack());
+      }
+      changed();
+    },
+    // Fixed: step the choice to the next track. Auto: play the next track until the scene
+    // next changes mood.
+    next() {
+      const from = current ?? (fixed() ? settings.track : sceneTrack());
+      const key = CYCLE[(CYCLE.indexOf(from) + 1) % CYCLE.length];
+      if (fixed()) { controls.setTrack(key); return; }
+      if (ctx) play(key);
+      changed();
+    },
+    onChange(cb) { listeners.add(cb); return () => listeners.delete(cb); },
+  };
 
   function view(frame) {
     const self = frame?.ships?.find((s) => s.isSelf);
@@ -262,7 +279,7 @@ export function createAudio({ root }) {
   return {
     view,
     authority,
-    hide(hidden) { box.hidden = hidden; },
+    controls,
     dispose() {
       for (const type of ['pointerdown', 'keydown', 'touchstart']) window.removeEventListener(type, gesture, true);
       window.removeEventListener('keydown', onKey);
@@ -270,8 +287,7 @@ export function createAudio({ root }) {
       for (const t of Object.values(tracks)) { clearTimeout(t.fadeTimer); t.media.pause(); t.media.removeAttribute('src'); t.media.load(); }
       void ctx?.close();
       ctx = null;
-      box.remove();
-      sheet.remove();
+      listeners.clear();
       if (window.__fleetAudio === hook) delete window.__fleetAudio;
     },
   };

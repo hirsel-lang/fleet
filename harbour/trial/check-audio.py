@@ -179,23 +179,23 @@ def check(args):
         # 7. Mute and volumes survive a reload.
         chrome.key("m")
         chrome.guest("""
-            const [music, fx] = document.querySelectorAll('.fa-box input[type=range]');
+            const [music, fx] = document.querySelectorAll('.fs-panel input[type=range]');
             music.value = '0.3'; music.dispatchEvent(new Event('input', { bubbles: true }));
             fx.value = '0.55'; fx.dispatchEvent(new Event('input', { bubbles: true }));
             await new Promise(r => setTimeout(r, 300));
         """)
         saved = chrome.guest("return { settings: __fleetAudio.settings, gains: __fleetAudio.gains() }")
-        assert saved["settings"] == {"muted": True, "music": 0.3, "effects": 0.55}
+        assert saved["settings"] == {"muted": True, "music": 0.3, "effects": 0.55, "track": "auto"}
         assert saved["gains"]["master"] < 0.01
         chrome.guest("clearInterval(pump); await session.close(); sea.dispose()")
         chrome.go(origin + "/licenses")
         reloaded = chrome.guest(SETUP, token)
         assert reloaded["isolated"] is True and reloaded["started"] is False
         assert reloaded["settings"] == saved["settings"]
-        ui = chrome.guest("""const b = document.querySelector('.fa-box');
-            return { pressed: b.querySelector('button').getAttribute('aria-pressed'),
-              ranges: [...b.querySelectorAll('input')].map(i => i.value) }""")
-        assert ui == {"pressed": "true", "ranges": ["0.3", "0.55"]}
+        ui = chrome.guest("""const b = document.querySelector('.fs-panel');
+            return { sound: b.querySelector('[role=switch]').getAttribute('aria-checked'),
+              ranges: [...b.querySelectorAll('input[type=range]')].map(i => i.value) }""")
+        assert ui == {"sound": "false", "ranges": ["0.3", "0.55"]}
         click(chrome)
         after = chrome.wait_js("""(() => { const g = window.__fleetAudio.gains();
             return g && __fleetAudio.ready() && Math.abs(g.music - 0.3) < 0.01 && g.master < 0.01 &&

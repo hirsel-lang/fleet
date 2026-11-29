@@ -1,0 +1,216 @@
+// Settings: the gear button in the HUD's top-right corner and the one panel it opens
+// (a bottom sheet on phones). Audio, graphics quality and the controls reference.
+// Every change applies at once and is saved per browser.
+//
+// createSettings({ root, audio, graphics, captain, blocked })
+//   audio     audio.controls from createAudio
+//   graphics  { apply(level) } — the renderer's quality hook; level is 'low' | 'medium' | 'high'
+//   captain   () => the captain's name, or null before joining
+//   blocked   () => true while Esc belongs to something else (spyglass, a focused sail)
+
+import { TRACKS } from './audio.js';
+
+const STORE = 'fleet.graphics';
+export const QUALITIES = [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']];
+const QUALITY_NOTE = {
+  low: 'Standard resolution, nearby wakes only, simple outlines, coarse water.',
+  medium: 'Sharper picture, more wakes and outlines, finer water.',
+  high: 'Full resolution, every wake and outline, finest water.',
+};
+const KEYS = [
+  ['A / D', 'Steer'], ['W / S', 'Trim the sail'], ['Space', 'Drop or weigh anchor'],
+  ['Enter', 'Open your sail screen'], ['Shift Shift', 'Back to the helm'], ['Z', 'Spyglass'],
+  ['H', 'Horn'], ['M', 'Mute'], ['Esc', 'Settings'],
+];
+const TOUCH = [
+  ['Tap the sea', 'Set a course'], ['Drag', 'Look around'], ['Tap a sail', 'Open its screen'],
+  ['Trim slider', 'Trim the sail'],
+];
+const HUSH = new Set(['Space', 'Enter', 'KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyZ', 'KeyH',
+  'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
+
+// Low on small-memory or few-core devices, medium on touch, high elsewhere.
+export function deviceQuality(nav = navigator, coarse = matchMedia('(pointer: coarse)').matches) {
+  if ((nav.deviceMemory && nav.deviceMemory <= 2) || (nav.hardwareConcurrency && nav.hardwareConcurrency <= 2)) return 'low';
+  return coarse ? 'medium' : 'high';
+}
+
+function loadQuality() {
+  try {
+    const saved = localStorage.getItem(STORE);
+    if (QUALITIES.some(([k]) => k === saved)) return saved;
+  } catch {}
+  return deviceQuality();
+}
+function saveQuality(level) {
+  try { localStorage.setItem(STORE, level); } catch {}
+}
+
+let serial = 0;
+function el(tag, attrs = {}, children = []) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'text') e.textContent = v;
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children) e.append(c);
+  return e;
+}
+const SVG = 'http://www.w3.org/2000/svg';
+function gearIcon() {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(SVG, 'path');
+  path.setAttribute('d', 'M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z');
+  svg.append(path);
+  return svg;
+}
+const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+
+export function createSettings({ root, audio, graphics, captain = () => null, blocked = () => false }) {
+  const id = `fs-${++serial}`;
+  const sheet = el('link', { rel: 'stylesheet', href: new URL('./settings.css', import.meta.url).href });
+
+  const gear = el('button', {
+    class: 'fs-gear', type: 'button', title: 'Settings (Esc)', 'aria-label': 'Settings',
+    'aria-expanded': 'false', 'aria-controls': `${id}-panel`, 'aria-keyshortcuts': 'Escape',
+  }, [gearIcon()]);
+
+  // ---- audio ----
+  const mute = el('button', { class: 'fs-switch', type: 'button', role: 'switch', 'aria-keyshortcuts': 'M' });
+  const slider = (bus, label) => {
+    const input = el('input', { id: `${id}-${bus}`, type: 'range', min: '0', max: '1', step: '0.05' });
+    const out = el('output', { for: `${id}-${bus}`, class: 'fs-num' });
+    input.addEventListener('input', () => audio.setLevel(bus, input.value));
+    return { input, out, row: el('div', { class: 'fs-row' }, [el('label', { for: `${id}-${bus}`, text: label }), input, out]) };
+  };
+  const music = slider('music', 'Music');
+  const effects = slider('effects', 'Effects');
+  const pick = el('select', { id: `${id}-track` }, TRACKS.map(([k, label]) => el('option', { value: k, text: label })));
+  pick.addEventListener('change', () => audio.setTrack(pick.value));
+  const next = el('button', { class: 'fs-btn', type: 'button', text: 'Next track' });
+  next.addEventListener('click', () => audio.next());
+  const playing = el('p', { class: 'fs-note', 'aria-live': 'polite' });
+
+  // ---- graphics ----
+  let quality = loadQuality();
+  const qualityName = `${id}-quality`;
+  const qualityNote = el('p', { class: 'fs-note' });
+  const qualityInputs = QUALITIES.map(([k, label]) => {
+    const input = el('input', { type: 'radio', name: qualityName, value: k, id: `${id}-q-${k}` });
+    input.addEventListener('change', () => { if (input.checked) setQuality(k); });
+    return [input, el('label', { for: `${id}-q-${k}`, text: label })];
+  });
+  const qualityGroup = el('div', { class: 'fs-seg', role: 'radiogroup', 'aria-label': 'Graphics quality' }, qualityInputs.flat());
+
+  // ---- controls ----
+  const captainName = el('dd', {});
+  const list = (rows) => el('dl', { class: 'fs-keys' }, rows.flatMap(([k, v]) => [el('dt', {}, [el('kbd', { text: k })]), el('dd', { text: v })]));
+
+  const title = el('h2', { id: `${id}-title`, text: 'Settings' });
+  const close = el('button', { class: 'fs-close', type: 'button', 'aria-label': 'Close settings', title: 'Close (Esc)', text: '✕' });
+  const section = (name, children) => el('section', { 'aria-labelledby': `${id}-${name}` }, [
+    el('h3', { id: `${id}-${name}`, text: name[0].toUpperCase() + name.slice(1) }), ...children]);
+  const panel = el('div', {
+    class: 'fs-panel', id: `${id}-panel`, role: 'dialog', 'aria-labelledby': `${id}-title`, hidden: true,
+  }, [
+    el('header', {}, [title, close]),
+    el('div', { class: 'fs-body' }, [
+      section('audio', [
+        el('div', { class: 'fs-row' }, [el('span', { text: 'Sound' }), mute]),
+        music.row, effects.row,
+        el('div', { class: 'fs-row' }, [el('label', { for: `${id}-track`, text: 'Track' }), pick]),
+        el('div', { class: 'fs-row fs-now' }, [playing, next]),
+      ]),
+      section('graphics', [qualityGroup, qualityNote]),
+      section('controls', [
+        el('dl', { class: 'fs-keys fs-captain' }, [el('dt', { text: 'Captain' }), captainName]),
+        el('h4', { text: 'Keyboard' }), list(KEYS),
+        el('h4', { text: 'Touch' }), list(TOUCH),
+      ]),
+    ]),
+  ]);
+  const box = el('div', { class: 'fs-root' }, [gear, panel]);
+  root.append(sheet, box);
+
+  const trackName = (k) => TRACKS.find(([t]) => t === k)?.[1] ?? '—';
+  function paintAudio(s = audio.settings, current = audio.current) {
+    mute.textContent = s.muted ? 'Off' : 'On';
+    mute.setAttribute('aria-checked', s.muted ? 'false' : 'true');
+    mute.setAttribute('aria-label', s.muted ? 'Sound is off (M)' : 'Sound is on (M)');
+    for (const [bus, row] of [['music', music], ['effects', effects]]) {
+      row.input.value = String(s[bus]);
+      row.out.textContent = `${Math.round(s[bus] * 100)}%`;
+    }
+    pick.value = s.track;
+    playing.textContent = current
+      ? `Playing: ${trackName(current)}${s.track === 'auto' ? ' (auto)' : ''}`
+      : 'Music starts on your first click or key.';
+  }
+  function paintQuality() {
+    for (const [input] of qualityInputs) input.checked = input.value === quality;
+    qualityNote.textContent = QUALITY_NOTE[quality];
+  }
+  function setQuality(level) {
+    quality = level;
+    graphics.apply(level);
+    saveQuality(level);
+    paintQuality();
+  }
+  const unlisten = audio.onChange(paintAudio);
+  mute.addEventListener('click', () => audio.setMuted(!audio.settings.muted));
+  graphics.apply(quality);
+  paintAudio();
+  paintQuality();
+
+  function open() {
+    if (!panel.hidden) return;
+    captainName.textContent = captain() || 'Not aboard yet';
+    paintAudio();
+    panel.hidden = false;
+    gear.setAttribute('aria-expanded', 'true');
+    box.classList.add('open');
+    close.focus({ preventScroll: true });
+  }
+  function shut(refocus = true) {
+    if (panel.hidden) return;
+    panel.hidden = true;
+    gear.setAttribute('aria-expanded', 'false');
+    box.classList.remove('open');
+    if (refocus) gear.focus({ preventScroll: true });
+  }
+  gear.addEventListener('click', () => (panel.hidden ? open() : shut()));
+  close.addEventListener('click', () => shut());
+
+  function onKey(e) {
+    if (e.code !== 'Escape' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!panel.hidden) { e.preventDefault(); shut(); return; }
+    if (blocked() || editable(e.target)) return;
+    e.preventDefault();
+    open();
+  }
+  window.addEventListener('keydown', onKey);
+  // Keys pressed on the gear or inside the panel operate them, never the helm.
+  box.addEventListener('keydown', (e) => { if (HUSH.has(e.code)) e.stopPropagation(); });
+  // A press on the scene closes the panel.
+  function onOutside(e) { if (!panel.hidden && (e.target === box || !box.contains(e.target))) shut(false); }
+  window.addEventListener('pointerdown', onOutside, true);
+
+  const hook = { get open() { return !panel.hidden; }, get quality() { return quality; } };
+  window.__fleetSettings = hook;
+
+  return {
+    open,
+    close: shut,
+    get isOpen() { return !panel.hidden; },
+    dispose() {
+      unlisten();
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onOutside, true);
+      box.remove();
+      sheet.remove();
+      if (window.__fleetSettings === hook) delete window.__fleetSettings;
+    },
+  };
+}

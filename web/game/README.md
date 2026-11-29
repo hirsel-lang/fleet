@@ -71,21 +71,44 @@ sail, Enter (own sail) or gamepad Y.
 
 ## Audio
 
-`audio.js` owns the music, foley and the sound HUD (top left, hidden while a sail screen is
-focused). It creates nothing and fetches nothing until the first click, key or touch.
-The sailing theme and crew variant then alternate. While your ship is moored, the dusk loop
-plays, with a 2.5 s crossfade each way. Each track is one `<audio>` element feeding one
-`AudioContext`. One-shots are decoded once into `AudioBuffer`s.
+`audio.js` owns the music and foley. It creates nothing and fetches nothing until the first
+click, key or touch. Under **Auto** (the default) the sailing theme and crew variant alternate,
+and while your ship is moored the dusk loop plays, with a 2.5 s crossfade each way. A fixed
+choice (Sailing theme, Crew shanty, Harbour dusk, Open sea) loops that one track until the
+choice changes. Each track is one `<audio>` element feeding one `AudioContext`. One-shots are
+decoded once into `AudioBuffer`s.
 
 | call | effect |
 |---|---|
 | `applyAuthority(sessionFrame)` | the authoritative session snapshot (`session.prediction.current`): wind gain follows own `hull.speed` (0 at anchor, 1 at 10 m/s), the bell rings when own `berth` becomes set, the hull creaks on hard turns (at most every 6 s) |
 
 `applyFrame` also drives the sail flap (heading crosses the wind) and the moored music state.
-`M` toggles mute and `H` sounds the horn (local only). HUD buttons click. Mute, Music and
-Effects are saved in `localStorage` under `fleet.audio`. `window.__fleetAudio` exposes
-`gains()`, `tracks()`, `counts`, `current` and `settings` for checks.
-`harbour/trial/check-audio.py` runs the Chromium ending check against a local harbour and ocean.
+`M` toggles mute and `H` sounds the horn (local only). HUD buttons click. Mute, Music,
+Effects and the music choice are saved in `localStorage` under `fleet.audio`.
+`window.__fleetAudio` exposes `gains()`, `tracks()`, `counts`, `current` and `settings` for
+checks. `harbour/trial/check-audio.py` runs the Chromium ending check against a local harbour
+and ocean.
+
+## Settings
+
+`settings.js` puts a gear button in the HUD's top-right corner (also `Esc`, except while the
+spyglass is up or a sail screen has focus). It opens one panel, a bottom sheet below 560 px:
+
+- **Audio:** Sound on/off (`M`), Music and Effects volume, the music choice (Auto or a fixed
+  track) and Next track. Under Auto, Next plays the following track until the scene next
+  changes mood; under a fixed choice it moves the choice on.
+- **Graphics:** Low, Medium or High. Saved under `fleet.graphics`; the first visit picks Low on
+  devices with ≤2 GB or ≤2 cores, Medium on touch and High elsewhere.
+
+  | level | pixel ratio cap | ships with water shadow and wake | outline pass | water grid |
+  |---|---|---|---|---|
+  | Low | 1 | 8 nearest | harbour and near ships | 64² |
+  | Medium | 1.5 | 24 nearest | all ships | 112² |
+  | High | 2 | 48 nearest | ships and clouds | 160² |
+
+- **Controls:** the captain's name and the keyboard and touch reference.
+
+Every change applies at once. `window.__fleetSettings` exposes `open` and `quality`.
 
 ## Scene viewer
 
