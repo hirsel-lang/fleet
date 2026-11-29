@@ -1,0 +1,175 @@
+import { domButtonToLinux, domCodeToLinux, openGuest } from "./guest.js";
+
+function canvasPoint(event, canvas) {
+  const box = canvas.getBoundingClientRect();
+  const x = (event.clientX - box.left) / box.width;
+  const y = (event.clientY - box.top) / box.height;
+  return x >= 0 && x <= 1 && y >= 0 && y <= 1 ? { x, y } : null;
+}
+
+export class SailVm {
+  #guest;
+  #report;
+  #context;
+  #image;
+  #sequence = -1;
+  #frame;
+  #input;
+  #inputTarget;
+  #projectPointer;
+  #closing = false;
+  #closingTask;
+  #hasFrame = false;
+  #display;
+
+  static async boot({ canvas = document.createElement("canvas"), diskKey = "local/sail",
+    report = () => {}, onDisplay = () => {} } = {}) {
+    const sail = new SailVm(canvas, report, onDisplay);
+    sail.#guest = await openGuest({ diskKey, report });
+    const { kernel } = sail.#guest;
+    try {
+      report("boot", "Alpine booted. Starting glimmer…");
+      const game = await kernel.spawn("glimmer", ["--no-sound"], { pty: false });
+      const errors = new Response(game.stderr).text();
+      void Promise.all([game.ended, errors, game.stdout.cancel()]).then(([end, stderr]) => {
+        if (!sail.#closing) report("boot", stderr.trim() || `Glimmer ended (${end.kind}).`);
+      }).catch(error => {
+        if (!sail.#closing) report("boot", error.message);
+      });
+      kernel.exited.then(exit => {
+        if (!sail.#closing) report("boot", `Linux worker stopped (${exit.reason}).`);
+        sail.#clear();
+      });
+      sail.#frame = requestAnimationFrame(sail.#paint);
+      return sail;
+    } catch (error) {
+      await sail.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  constructor(canvas, report, onDisplay) {
+    this.canvas = canvas;
+    this.#report = report;
+    this.#display = onDisplay;
+    canvas.width = 640;
+    canvas.height = 480;
+    this.#context = canvas.getContext("2d", { alpha: true });
+    if (!this.#context) throw new Error("Cannot open the sail canvas.");
+  }
+
+  #clear() {
+    cancelAnimationFrame(this.#frame);
+    this.blur();
+    this.#hideFrame();
+  }
+
+  #hideFrame() {
+    if (!this.#hasFrame) return;
+    this.#hasFrame = false;
+    this.#context.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.#display(false);
+  }
+
+  #paint = () => {
+    const { kernel } = this.#guest;
+    const mode = kernel.display?.mode;
+    if (!mode) {
+      this.#sequence = -1;
+      this.#hideFrame();
+    } else {
+      kernel.requestFrame();
+      const sequence = kernel.frameSeq;
+      if (sequence !== this.#sequence) {
+        if (this.#image?.width !== mode.width || this.#image?.height !== mode.height) {
+          this.#image = new ImageData(mode.width, mode.height);
+        }
+        const frame = kernel.frame(this.#image.data);
+        if (frame) {
+          this.#sequence = sequence;
+          if (frame.data !== this.#image.data) {
+            this.#image = new ImageData(frame.data, frame.width, frame.height);
+          }
+          if (this.canvas.width !== frame.width || this.canvas.height !== frame.height) {
+            this.canvas.width = frame.width;
+            this.canvas.height = frame.height;
+          }
+          this.#context.putImageData(this.#image, 0, 0);
+          if (!this.#hasFrame) {
+            this.#hasFrame = true;
+            this.#report("boot", "Alpine · Glimmer Meadow");
+            this.#display(true);
+          }
+        }
+      }
+    }
+    this.#frame = requestAnimationFrame(this.#paint);
+  };
+
+  focus({ target = this.canvas, projectPointer = canvasPoint } = {}) {
+    if (this.#closing || (target === this.#inputTarget && projectPointer === this.#projectPointer)) return;
+    this.blur();
+    this.#inputTarget = target;
+    this.#projectPointer = projectPointer;
+    this.#input = new AbortController();
+    const { signal } = this.#input;
+    const { evdev } = this.#guest.kernel;
+    const listen = (type, handle) => target.addEventListener(type, handle, { signal });
+    const key = down => event => {
+      const code = domCodeToLinux(event.code);
+      if (code === undefined) return;
+      event.preventDefault();
+      if (!event.repeat) evdev.key(code, down);
+    };
+    const move = event => {
+      const point = projectPointer(event, this.canvas);
+      if (point) evdev.moveTo(point.x, point.y);
+      return point;
+    };
+    listen("keydown", key(true));
+    listen("keyup", key(false));
+    listen("pointermove", move);
+    listen("pointerdown", event => {
+      const code = domButtonToLinux(event.button);
+      if (move(event) && code !== undefined && evdev.tabletButton(code, true)) {
+        target.setPointerCapture(event.pointerId);
+      }
+    });
+    listen("pointerup", event => {
+      const code = domButtonToLinux(event.button);
+      if (code !== undefined) evdev.tabletButton(code, false);
+    });
+    listen("contextmenu", event => event.preventDefault());
+    listen("pointercancel", () => this.releaseAll());
+    listen("lostpointercapture", event => {
+      if (event.buttons) this.releaseAll();
+    });
+    listen("blur", () => this.blur());
+    window.addEventListener("blur", () => this.blur(), { signal });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) this.blur();
+    }, { signal });
+    target.focus({ preventScroll: true });
+  }
+
+  blur() {
+    this.releaseAll();
+    this.#input?.abort();
+    this.#input = undefined;
+    this.#inputTarget = undefined;
+    this.#projectPointer = undefined;
+  }
+
+  releaseAll() {
+    this.#guest?.kernel.evdev?.releaseAll();
+  }
+
+  close() {
+    if (!this.#closingTask) {
+      this.#closing = true;
+      this.#clear();
+      this.#closingTask = this.#guest.close();
+    }
+    return this.#closingTask;
+  }
+}

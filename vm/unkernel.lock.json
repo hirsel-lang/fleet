@@ -1,0 +1,28 @@
+{
+  "release": "unkernel-0.2.0-261128-df6d726",
+  "commit": "df6d726178d9f37b141a8f3af5f355cc36590f67",
+  "kernel_commit": "7595a62d45ee1a2297eafa5f2ef5d0a45142d84d",
+  "inputs": {
+    "unkernel.tgz": [
+      "https://registry.npmjs.org/unkernel/-/unkernel-0.2.0-261128-df6d726.tgz",
+      "0ebeec77c56961336cf2714de33e24566aaf940d55ea3b19fa4b08f642c16dfd"
+    ],
+    "alpine.erofs": [
+      "https://api.github.com/repos/pithings/unkernel/releases/assets/806259577",
+      "9d6c94d4bede21d514c1648d82a148b9033445de5e9cf2016ac1ba272b8ce961"
+    ],
+    "unkernel-source.tar.gz": [
+      "https://codeload.github.com/pithings/unkernel/tar.gz/df6d726178d9f37b141a8f3af5f355cc36590f67",
+      "a70869fc9e8ae4c08e1317a52717292d0b373cfee5a9504bac73ecc09521f5a3"
+    ],
+    "linux-source.tar.gz": [
+      "https://codeload.github.com/gregkh/linux/tar.gz/7595a62d45ee1a2297eafa5f2ef5d0a45142d84d",
+      "0f1c3ae0e3e1efcd6943156cb37daa53a52bcb3f9fa281eda1a38de1d03dd8b0"
+    ]
+  },
+  "published_modules": {
+    "web.mjs": "83c973c3ffc832065825935c7c9f9fcae101f9d2449f412831d655d45fde9374",
+    "_chunks/core.mjs": "09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a",
+    "unkernel.wasm": "820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12"
+  }
+}

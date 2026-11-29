@@ -1,0 +1,292 @@
+type FileInfo: shareable + send {
+    name: String,
+    size: u64,
+    digest: Bytes,
+}
+
+type Harbour: send {
+    files: Arc[std.assets.Manifest],
+    release: Dir,
+    alpine: FileInfo,
+    sources: FileInfo,
+    random: Random,
+    reads: Sender[ReadJob],
+}
+
+type ReadJob: send {
+    file: HostFile,
+    pulls: Receiver[std.stream.Read],
+}
+
+const VERSION: String = "unkernel-0.2.0-261128-df6d726"
+
+fn release_url(name: String) -> String {
+    let mut url = string.from("/vm/assets/")
+    string.push(mut url, VERSION)
+    string.push_char(mut url, '/')
+    string.push(mut url, name)
+    take url
+}
+
+fn asset(mut entries: List[std.assets.Entry], dir: Dir, name: String, route: String,
+    mime: String) waits {
+    let body = result.unwrap(std.file.read_bounded(dir, name, 16777216))
+    let digest = std.sha256.hash(body)
+    let mut hex: Bytes = list.with_capacity(64)
+    std.hex.append_from(mut hex, 32, scoped fn(i: u64) -> u8 {
+        digest[i]
+    })
+    let hash = result.unwrap(string.from_utf8(take hex))
+    let mut tag = string.from("\"")
+    string.push(mut tag, hash)
+    string.push_char(mut tag, '"')
+    let mut path: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(route, at, "/") {
+        list.push(mut path, string.from(part))
+        at = next
+    }
+    let mut fingerprint = string.from(hash)
+    string.push_char(mut fingerprint, '-')
+    string.push(mut fingerprint, std.path.name(route))
+    let mut formats: List[std.assets.Representation] = list.new()
+    list.push(mut formats, std.assets.representation(Identity, take body, take tag))
+    list.push(mut entries, std.assets.Entry(path: take path, fingerprint: take fingerprint,
+        media_type: string.from(mime), formats: take formats))
+}
+
+fn media_type(name: String) -> String {
+    let suffix = std.path.extension(name)
+    if suffix == Some("html") {
+        "text/html; charset=utf-8"
+    } else if suffix == Some("css") {
+        "text/css; charset=utf-8"
+    } else if suffix == Some("js") || suffix == Some("mjs") {
+        "text/javascript; charset=utf-8"
+    } else if suffix == Some("wasm") {
+        "application/wasm"
+    } else if suffix == Some("json") {
+        "application/json"
+    } else if suffix == Some("png") {
+        "image/png"
+    } else if suffix == Some("webp") {
+        "image/webp"
+    } else if suffix == Some("jpg") || suffix == Some("jpeg") {
+        "image/jpeg"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn mount_assets(web: Dir, release: Dir) -> std.assets.Manifest waits {
+    let mut entries: List[std.assets.Entry] = list.new()
+    let mut walk = std.dir.walk(web, None)
+    while let Some(take item) = result.unwrap(std.dir.next(mut walk)) {
+        if let File = item.kind {
+            asset(mut entries, web, item.name, item.name, media_type(item.name))
+        }
+    }
+    for name in["web.mjs", "_chunks/core.mjs", "unkernel.wasm", "manifest.json"] {
+        let url = release_url(name)
+        asset(mut entries, release, name, string.slice(url, 1, string.byte_len(url)), media_type(
+            name))
+    }
+    for notice in["THIRD-PARTY.md", "COPYING", "LICENSE-MIT"] {
+        let url = release_url(notice)
+        asset(mut entries, release, notice, string.slice(url, 1, string.byte_len(url)),
+            "text/plain; charset=utf-8")
+    }
+    asset(mut entries, release, "licenses.html", "licenses", "text/html; charset=utf-8")
+    std.assets.manifest(take entries)
+}
+
+fn document_headers(mut reply: std.http.Response) -> Result[(), std.http.HandlerError] {
+    std.http.header(mut reply, b"Cross-Origin-Opener-Policy", b"same-origin")?
+    std.http.header(mut reply, b"Cross-Origin-Embedder-Policy", b"require-corp")?
+    std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
+    std.http.header(mut reply, b"Content-Security-Policy",
+        b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; style-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'")
+}
+
+fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.assets.respond(req, state.files)?
+    document_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(302, b"", false)?
+    std.http.header(mut reply, b"Location", b"/vm/boot.html")?
+    document_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn file_info(dir: Dir, name: String) -> FileInfo waits {
+    let mut hash_path = string.from(name)
+    string.push(mut hash_path, ".sha256")
+    let tag = result.unwrap(std.file.read_bounded(dir, hash_path, 64))
+    let _ = option.unwrap(std.hex.decode(tag))
+    let mut quoted = std.http.copy_bytes(b"\"")
+    list.extend(mut quoted, tag)
+    list.push(mut quoted, b'"')
+    let info = result.unwrap(std.dir.stat(dir, name))
+    FileInfo(name: string.from(name), size: info.size, digest: take quoted)
+}
+
+fn file_read(mut file: HostFile, offset: u64, length: u64) -> Result[Bytes, ()] waits {
+    let mut data: Bytes = list.with_capacity(length)
+    let _ = std.file.read_at(mut file, offset, mut data) ?=> |_| ()
+    Ok(take data)
+}
+
+type Worker: send {
+    idle: Sender[Sender[ReadJob]],
+    to: Sender[ReadJob],
+    from: Receiver[ReadJob],
+}
+
+fn read_worker(take worker: Worker) waits {
+    loop {
+        if let Error(_) = channel.send(worker.idle, channel.sender(worker.to)) {
+            return
+        }
+        let Ok(ReadJob(file: take file, pulls: take pulls)) = channel.receive(worker.from) else {
+            return
+        }
+        let mut opened = take file
+        while let Ok(std.stream.Read(offset, length, reply: take reply)) = channel.receive(pulls) {
+            let data = file_read(mut opened, offset, length)
+            if let Error(_) = channel.send(reply, take data) {
+                break
+            }
+        }
+    }
+}
+
+type ReadPool: send {
+    tasks: Tasks,
+    jobs: Receiver[ReadJob],
+}
+
+fn read_pool(take pool: ReadPool) waits {
+    let (idle, available): (Sender[Sender[ReadJob]], Receiver[Sender[ReadJob]]) = channel.new(16)
+    let mut workers: List[Task[()]] = list.with_capacity(16)
+    for _ in 0u64 .. 16u64 {
+        let (to, from): (Sender[ReadJob], Receiver[ReadJob]) = channel.new(1)
+        let worker = Worker(idle: channel.sender(idle), to: take to, from: take from)
+        list.push(mut workers, task.spawn(pool.tasks, bytes 262144, take worker, read_worker))
+    }
+    while let Ok(take job) = channel.receive(pool.jobs) {
+        let Ok(take worker) = channel.receive(available) else {
+            break
+        }
+        if let Error(_) = channel.send(worker, take job) {
+            break
+        }
+    }
+    while let Some(take worker) = list.pop(mut workers) {
+        let _ = std.task.cancel_join(take worker)
+    }
+}
+
+fn file_response(req: std.http.Request, opts: FileInfo, state: Harbour) -> Result[std.http.Outcome,
+    std.http.HandlerError] waits {
+    let mut file = match std.file.open(state.release, opts.name, Read) {
+        Ok(take opened) => take opened,
+        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+    let stamp = match std.file.stat(mut file) {
+        Ok(info) => info,
+        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+    if stamp.size != opts.size {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    let (pull, pulls): (Sender[std.stream.Read], Receiver[std.stream.Read]) = channel.new(1)
+    let source = std.http_object.Source(size: opts.size, etag: std.http.copy_bytes(opts.digest),
+        filename: Some(std.http.copy_bytes(string.as_bytes(opts.name))), pull: take pull)
+    let room = std.stream.Bounds(event_max: 65536, producer_bytes: 524288, producer_steps: 1000000)
+    let result = std.http_object.serve_source(req, take source, room, state.random, None, None)?
+    if let Stream(_) = result {
+        if let Error(_) = channel.try_send(state.reads, ReadJob(file: take file,
+            pulls: take pulls)) {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
+    }
+    Ok(take result)
+}
+
+fn distro(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, state: Harbour) ->
+    Result[std.http.Outcome, std.http.HandlerError] waits {
+    file_response(req, state.alpine, state)
+}
+
+fn source_bundle(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    file_response(req, state.sources, state)
+}
+
+fn mount_routes(mut routes: std.router.Builder[Harbour]) {
+    for method in["GET", "HEAD"] {
+        result.unwrap(std.router.add(mut routes, method, "/", std.router.raw(boot_page)))
+        result.unwrap(std.router.add(mut routes, method, "/{path...}", std.router.raw(
+            static_asset)))
+        result.unwrap(std.router.add(mut routes, method, release_url("alpine.erofs"),
+            std.router.Route(handler: distro, body_max: None, upgrade_bytes: None,
+            stream_bytes: Some(1048576), steps: None)))
+        result.unwrap(std.router.add(mut routes, method, release_url("corresponding-source.tar"),
+            std.router.Route(handler: source_bundle, body_max: None, upgrade_bytes: None,
+            stream_bytes: Some(1048576), steps: None)))
+    }
+}
+
+fn listen_port(argv: Args) -> Result[u16, Exit] {
+    if args.len(argv) > 1 {
+        return Error(Exit(status: 2))
+    }
+    match args.get(argv, 0) {
+        None => Ok(8080),
+        Some(port) => {
+            let parsed: Result[u16, ParseError] = int.parse(port)
+            Ok(parsed ?=> |_| Exit(status: 2))
+        },
+    }
+}
+
+pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
+    vm: Dir) -> Result[(), Exit] waits {
+    let port = listen_port(argv)?
+    let release = result.unwrap(std.dir.narrow(host.read_only(vm), VERSION))
+    let files = arc.new(mount_assets(host.read_only(web), release))
+    let (reads, jobs): (Sender[ReadJob], Receiver[ReadJob]) = channel.new(16)
+    let state = Harbour(files: take files, release, alpine: file_info(release, "alpine.erofs"),
+        sources: file_info(release, "corresponding-source.tar"), random, reads: take reads)
+    let pool = task.spawn(tasks, bytes 8388608, ReadPool(tasks, jobs: take jobs), read_pool)
+    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
+        128))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[Harbour] = std.router.builder()
+    mount_routes(mut routes)
+    // The world WebSocket and MCP registrations go here on the same listener.
+    let routing = result.unwrap(std.router.build(take routes))
+    let mut cfg = std.http.defaults()
+    cfg.streams_max = 16
+    cfg.heartbeat_ms = 1000
+    cfg.lease_ms = 600000
+    let mut line = string.from("LISTEN 127.0.0.1:")
+    string.push_u64(mut line, int.widen(address.port))
+    string.push_char(mut line, '\n')
+    result.unwrap(stdout.write(out, line))
+    let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
+        Harbour(files: arc.share(state.files), release, alpine: clone(state.alpine), sources: clone(
+            state.sources), random, reads: channel.sender(state.reads))
+    }
+    let service = std.http.serve_with_factory(take listeners, clock, tasks, take cfg, take routing,
+        4096, make, None)
+    let _ = std.task.cancel_join(take pool)
+    service ?=> |_| Exit(status: 1)
+    Ok(())
+}

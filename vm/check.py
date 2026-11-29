@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Exercise the shipped Fleet page in a fresh Chrome profile using WebDriver."""
+import argparse
+import base64
+import hashlib
+import html.parser
+import json
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+VM = ROOT / "vm"
+BOOT = "/vm/boot.html"
+RELEASE = json.loads((VM / "manifest.json").read_text())
+BASE = f"/vm/assets/{RELEASE['release']}/"
+
+
+@contextmanager
+def start(command, log, ready):
+    with log.open("w", encoding="utf-8") as out, subprocess.Popen(
+        command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    ) as process:
+        def copy_output():
+            for line in process.stdout:
+                out.write(line)
+                out.flush()
+
+        reader = None
+        try:
+            for line in process.stdout:
+                out.write(line)
+                out.flush()
+                if match := re.search(ready, line):
+                    reader = threading.Thread(target=copy_output)
+                    reader.start()
+                    yield int(match.group(1))
+                    break
+            else:
+                raise RuntimeError(f"{command[0]} stopped before listening. See {log}")
+        finally:
+            if process.poll() is None:
+                name = subprocess.check_output(
+                    ["ps", "-o", "comm=", "-p", str(process.pid)], text=True
+                ).strip()
+                if not Path(command[0]).name.startswith(name):
+                    raise RuntimeError(f"Refusing to stop PID {process.pid} ({name})")
+                process.terminate()
+            process.wait()
+            if reader:
+                reader.join()
+
+
+class Chrome:
+    def __init__(self, port, args, capture, profile):
+        self.endpoint = f"http://127.0.0.1:{port}"
+        self.session = ""
+        self.capabilities = self.call("POST", "/session", {"capabilities": {"alwaysMatch": {
+            "browserName": "chrome",
+            "goog:loggingPrefs": {"browser": "ALL"},
+            "goog:chromeOptions": {
+                **({"binary": args.chrome} if args.chrome else {}),
+                "args": [
+                    "--headless=new", "--window-size=900,900", "--disable-background-networking",
+                    f"--user-data-dir={profile}", f"--log-net-log={capture / 'netlog.json'}",
+                    *args.chrome_arg,
+                ],
+            },
+        }}})
+        self.session = f"/session/{self.capabilities['sessionId']}"
+
+    def call(self, method, path, payload=None):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(self.endpoint + self.session + path, data=data,
+                                         headers={"Content-Type": "application/json"}, method=method)
+        try:
+            with urllib.request.urlopen(request) as response:
+                return json.load(response)["value"]
+        except urllib.error.HTTPError as error:
+            message = json.load(error)["value"]
+            raise RuntimeError(f"{method} {path}: {message['message']}") from error
+
+    def go(self, url):
+        self.call("POST", "/url", {"url": url})
+
+    def evaluate(self, script, *args, asynchronous=False):
+        route = "async" if asynchronous else "sync"
+        return self.call("POST", f"/execute/{route}", {"script": script, "args": args})
+
+    def wait_js(self, expression):
+        # Use the browser clock so framebuffer predicates sample what is painted.
+        return self.evaluate("""
+            const done = arguments[0];
+            const sample = () => {
+              const answer = (""" + expression + """);
+              if (answer) done(answer);
+              else requestAnimationFrame(sample);
+            };
+            sample();
+            """, asynchronous=True)
+
+    def guest(self, javascript, *args):
+        reply = self.evaluate("""
+            const args = Array.from(arguments);
+            const done = args.pop();
+            (async () => { """ + javascript + """ })()
+              .then(value => done({ value }), error => done({ error: String(error) }));
+            """, *args, asynchronous=True)
+        if "error" in reply:
+            raise AssertionError(reply["error"])
+        return reply.get("value")
+
+    def tab(self):
+        return self.call("GET", "/window")
+
+    def switch(self, handle):
+        self.call("POST", "/window", {"handle": handle})
+
+    def new_tab(self, url):
+        handle = self.call("POST", "/window/new", {"type": "tab"})["handle"]
+        self.switch(handle)
+        self.go(url)
+        return handle
+
+    def key(self, value):
+        self.call("POST", "/actions", {"actions": [{"type": "key", "id": "keyboard",
+            "actions": [{"type": "keyDown", "value": value}, {"type": "keyUp", "value": value}]}]})
+
+    def click_sail(self):
+        self.call("POST", "/actions", {"actions": [{"type": "pointer", "id": "mouse",
+            "parameters": {"pointerType": "mouse"}, "actions": [
+                {"type": "pointerMove", "x": 505, "y": 355, "duration": 0},
+                {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0},
+            ]}]})
+
+    def capture(self, directory):
+        (directory / "page.png").write_bytes(base64.b64decode(self.call("GET", "/screenshot")))
+        (directory / "page.html").write_text(self.call("GET", "/source"), encoding="utf-8")
+        logs = self.call("POST", "/se/log", {"type": "browser"})
+        (directory / "browser.json").write_text(json.dumps(logs, indent=2), encoding="utf-8")
+
+    def quit(self):
+        self.call("DELETE", "")
+
+
+def color_in_frame(hex_color, rows):
+    return f"""(() => {{
+      const canvas = document.querySelector("#sail");
+      const {{ data }} = canvas.getContext("2d").getImageData(0, 0, canvas.width, {rows});
+      const color = 0x{hex_color};
+      for (let i = 0; i < data.length; i += 4) {{
+        if ((data[i] << 16 | data[i+1] << 8 | data[i+2]) === color) return true;
+      }}
+      return false;
+    }})()"""
+
+
+def page_boot(chrome, origin):
+    chrome.go(origin)
+    chrome.wait_js('document.querySelector("#boot").textContent.includes("Glimmer Meadow")')
+    assert chrome.evaluate("return crossOriginIsolated")
+    for label, expected in {
+        "jspi": "JSPI available.", "isolation": "Cross-origin isolated.",
+        "transport": "Worker transport: shared.", "disk": "Persistent data disk.",
+    }.items():
+        assert chrome.evaluate("return document.getElementById(arguments[0]).textContent", label) == expected
+    return chrome.wait_js(color_in_frame("ffe27a", 480))
+
+
+def glimmer(chrome):
+    # This color belongs to the heart counters in the playing HUD. The animated
+    # title screen does not draw those counters. The bloom ring color requires a
+    # click or bloom key in the playground independently of cursor motion.
+    hearts = color_in_frame("ff7aa8", 40)
+    assert not chrome.evaluate(f"return {hearts}")
+    chrome.evaluate('document.querySelector("#sail").focus()')
+    chrome.key("\ue007")
+    chrome.wait_js(hearts)
+    chrome.click_sail()
+    chrome.wait_js(color_in_frame("80e0a0", 480))
+    chrome.evaluate('document.querySelector("#stop").click()')
+    chrome.wait_js('document.querySelector("#boot").textContent === "Sail closed."')
+
+
+OPEN_GUEST = """
+    const { openGuest } = await import("/vm/guest.js");
+    window.statusEvents = {};
+    window.guest = await openGuest({
+        diskKey: "local/sail", report: (topic, text) => { statusEvents[topic] = text; }
+    });
+    return statusEvents;
+"""
+READ_GUEST = """
+    const result = await guest.kernel.exec("cat", args);
+    if (result.exitCode) throw new Error(result.stderr);
+    return result.stdout;
+"""
+WRITE_GUEST = """
+    const result = await guest.kernel.exec("sudo",
+        ["-n", "/bin/sh", "-c", 'printf "%s" "$1" > /data/fleet-check', "sh", args[0]]);
+    if (result.exitCode) throw new Error(result.stderr);
+"""
+CLOSE_GUEST = "await guest.close();"
+
+
+def check_disk(chrome, origin):
+    token = uuid.uuid4().hex
+    owner = chrome.tab()
+    chrome.go(origin + "/licenses")
+    assert chrome.guest(OPEN_GUEST)["disk"] == "Persistent data disk."
+    packages = chrome.guest(READ_GUEST, "/lib/apk/db/installed")
+    chrome.guest(WRITE_GUEST, token)
+    chrome.guest(CLOSE_GUEST)
+
+    # Reload the real page from a warm cache, then confirm its disk mode and
+    # isolation. The source inventory below comes from that booted image.
+    page_boot(chrome, origin)
+    other = chrome.new_tab(origin + BOOT)
+    chrome.wait_js('document.querySelector("#boot").textContent.includes("Glimmer Meadow")')
+    assert chrome.evaluate('return document.querySelector("#disk").textContent').startswith(
+        "Snapshot-only disk. Another tab owns this disk.")
+    chrome.go(origin + "/licenses")
+    assert chrome.guest(OPEN_GUEST)["disk"].startswith("Snapshot-only disk.")
+    chrome.guest(WRITE_GUEST, "edited in the second tab")
+    chrome.guest(CLOSE_GUEST)
+    chrome.switch(owner)
+    chrome.evaluate('document.querySelector("#stop").click()')
+    chrome.wait_js('document.querySelector("#boot").textContent === "Sail closed."')
+
+    chrome.switch(other)
+    chrome.go(origin + "/licenses")
+    assert chrome.guest(OPEN_GUEST)["disk"] == "Persistent data disk."
+    assert chrome.guest(READ_GUEST, "/data/fleet-check") == token
+    chrome.guest(CLOSE_GUEST)
+    pinned = json.loads((VM / "alpine-sources.lock.json").read_text())
+    found = set()
+    for record in packages.strip().split("\n\n"):
+        fields = dict(line.split(":", 1) for line in record.splitlines() if ":" in line)
+        match = pinned[fields["o"]]
+        assert fields["V"] == match["version"] and fields["c"] == match["aports_commit"], fields
+        found.add(fields["o"])
+    assert found == set(pinned), found
+
+
+def http(origin, path, method="GET", **headers):
+    try:
+        return urllib.request.urlopen(urllib.request.Request(origin + path, headers=headers, method=method))
+    except urllib.error.HTTPError as error:
+        return error
+
+
+def verify_file(origin, entry, output=None):
+    with http(origin, entry["url"]) as response:
+        assert response.status == 200, (entry["url"], response.status)
+        hashed = hashlib.sha256()
+        total = 0
+        while block := response.read(1024 * 1024):
+            total += len(block)
+            hashed.update(block)
+            if output is not None:
+                output.write(block)
+        assert hashed.hexdigest() == entry["sha256"], entry["url"]
+        assert total == entry["bytes"], entry["url"]
+
+
+class Links(html.parser.HTMLParser):
+    def __init__(self, body):
+        super().__init__()
+        self.urls = set()
+        self.feed(body)
+
+    def handle_starttag(self, tag, attributes):
+        if tag == "a":
+            self.urls.add(dict(attributes)["href"])
+
+
+def verify_distribution(origin):
+    with http(origin, BOOT) as response:
+        assert response.headers["Cross-Origin-Opener-Policy"] == "same-origin"
+        assert response.headers["Cross-Origin-Embedder-Policy"] == "require-corp"
+    with http(origin, BASE + "unkernel.wasm", "HEAD") as response:
+        assert response.headers["Content-Type"] == "application/wasm"
+    with http(origin, BASE + "manifest.json") as response:
+        manifest = json.load(response)
+    assert manifest == RELEASE
+    with http(origin, manifest["licenses"]) as response:
+        links = Links(response.read().decode()).urls
+    source = manifest["corresponding_source"]
+    published = manifest["binaries"] | manifest["notices"]
+    assert {BASE + "manifest.json", source["url"], *(entry["url"] for entry in published.values())} <= links
+    for entry in published.values():
+        verify_file(origin, entry)
+
+    distro = manifest["binaries"]["alpine.erofs"]
+    etag = f'"{distro["sha256"]}"'
+    with http(origin, distro["url"], Range=f'bytes={distro["bytes"]}-') as response:
+        assert response.status == 416
+        assert response.headers["Content-Range"] == f'bytes */{distro["bytes"]}'
+        assert response.headers["ETag"] == etag
+    with http(origin, distro["url"], **{"If-None-Match": etag}) as response:
+        assert response.status == 304 and response.headers["ETag"] == etag
+
+    with tempfile.TemporaryFile() as downloaded:
+        verify_file(origin, source, downloaded)
+        downloaded.seek(0)
+        with tarfile.open(fileobj=downloaded) as archive:
+            index = json.load(archive.extractfile("SOURCE-INDEX.json"))
+            assert index == source["index"]
+            assert set(archive.getnames()) == {"SOURCE-INDEX.json", *index["files"]}
+            assert index["licenses"] == manifest["licenses"]
+            assert index["manifest"] == BASE + "manifest.json"
+            assert index["binaries"] == {name: entry["sha256"] for name, entry in manifest["binaries"].items()}
+            for name, sha256 in index["files"].items():
+                with archive.extractfile(name) as body:
+                    assert hashlib.file_digest(body, "sha256").hexdigest() == sha256, name
+
+
+def check_first_range(netlog):
+    data = json.loads(netlog.read_text())
+    types = data["constants"]["logEventTypes"]
+    target = f"GET {BASE}alpine.erofs HTTP/1.1"
+    start = next(event for event in data["events"]
+                 if event["type"] == types["HTTP_TRANSACTION_SEND_REQUEST_HEADERS"]
+                 and event.get("params", {}).get("line", "").strip() == target)
+    assert "range: bytes=0-262143" in [line.lower() for line in start["params"]["headers"]]
+    response = next(event for event in data["events"]
+                    if event["source"]["id"] == start["source"]["id"]
+                    and event["type"] == types["HTTP_TRANSACTION_READ_RESPONSE_HEADERS"])
+    headers = [line.lower() for line in response["params"]["headers"]]
+    assert headers[0].split()[1] == "206", headers
+    distro = RELEASE["binaries"]["alpine.erofs"]
+    assert f'content-range: bytes 0-262143/{distro["bytes"]}' in headers
+    assert f'etag: "{distro["sha256"]}"' in headers
+
+
+def run(args, capture):
+    with tempfile.TemporaryDirectory() as build:
+        server = str(Path(build) / "hirsel-fleet-harbour")
+        command = [args.hirsel, "build", "harbour", "-o", server,
+                   "--locked", "--set", "build.root_limit=536870912",
+                   "--dir", "web", "--dir", "vm/dist",
+                   "--grant", "Net=Listen 127.0.0.1/32 0-65535",
+                   "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout"]
+        with (capture / "build.log").open("w") as log:
+            subprocess.run(command, cwd=ROOT, check=True, stdout=log, stderr=subprocess.STDOUT)
+        check_harbour(args, capture, server)
+
+
+def check_harbour(args, capture, server):
+    with start([server, "0"], capture / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$") as port:
+        origin = f"http://127.0.0.1:{port}"
+        with tempfile.TemporaryDirectory() as profile, start(
+            [args.chromedriver, "--port=0"], capture / "chromedriver.log",
+            r"ChromeDriver was started successfully on port (\d+)",
+        ) as driver:
+            chrome = Chrome(driver, args, capture, profile)
+            try:
+                assert page_boot(chrome, origin)
+                glimmer(chrome)
+                check_disk(chrome, origin)
+                verify_distribution(origin)
+            except BaseException:
+                try:
+                    chrome.capture(capture)
+                except Exception as error:
+                    print(f"Browser capture failed: {error}", file=sys.stderr)
+                raise
+            finally:
+                chrome.quit()
+        check_first_range(capture / "netlog.json")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hirsel", default="hirsel")
+    parser.add_argument("--chromedriver", default="chromedriver")
+    parser.add_argument("--chrome")
+    parser.add_argument("--chrome-arg", action="append", default=[])
+    args = parser.parse_args()
+    parent = ROOT / ".local"
+    parent.mkdir(exist_ok=True)
+    capture = Path(tempfile.mkdtemp(prefix="boot-check-", dir=parent))
+    print(f"Check evidence: {capture}", flush=True)
+    run(args, capture)
+    print("PASS: browser boot, isolation, Wasm, first Range, glimmer input, disk ownership and corresponding source.")
+
+
+if __name__ == "__main__":
+    main()
