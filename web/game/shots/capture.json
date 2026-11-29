@@ -1,0 +1,25 @@
+{
+  "checks": {
+    "focusVisible": true,
+    "screenFocused": true,
+    "intentsAfterDoubleShift": [
+      "sail-key:KeyQ:true",
+      "sail-key:KeyQ:false",
+      "sail-key:ShiftLeft:true",
+      "sail-key:ShiftLeft:false",
+      "sail-release-all:focus-exit",
+      "lash:false"
+    ],
+    "focusHiddenAfterDoubleShift": true
+  },
+  "perf": {
+    "frames": 77,
+    "rafP50": 116.7,
+    "rafP95": 250.1,
+    "cpuP50": 32.6,
+    "cpuP95": 254.3,
+    "renderer": "ANGLE (Mesa, Vulkan 1.4.318 (llvmpipe (LLVM 20.1.2 256 bits) (0x00000000)), llvmpipe)",
+    "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/151.0.7922.10 Safari/537.36",
+    "viewport": "1280x800@1"
+  }
+}
