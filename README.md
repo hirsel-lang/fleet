@@ -43,3 +43,14 @@ python3 vm/check.py
 Use `--hirsel`, `--chrome` and `--chromedriver` to select specific
 executables. The check starts a loopback harbour and a fresh browser
 profile. Browser captures and server logs are written under `.local/`.
+
+## Placement drill
+
+With the pinned release toolchain on `PATH`, run the seeded placement drill
+from an empty directory:
+
+```sh
+hirsel fleet sim --placement --seed 8004
+```
+
+The JSON report should show `desk_recovery.double_redemptions` equal to `0`.
