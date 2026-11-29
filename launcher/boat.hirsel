@@ -1,0 +1,309 @@
+pkg const WALLET: String = "personal"
+
+pkg const TTL: u64 = 600
+
+const REPLY_LIMIT: u64 = 65536
+
+pkg type Error = Pool | Network(std.http_client.FetchError) | Http(u16) | Response | Quota
+    | ReadyDeadline | SandboxStopped | DeleteDeadline | DeleteBlocked | WrongAccount
+
+pkg type Api {
+    client: std.http_client.Client,
+    origin: String,
+    clock: Clock,
+    token: Secret,
+}
+
+pkg fn connect(net: Net, c: Clock, tasks: Tasks) -> Result[std.http_client.Pool, Error] {
+    let mut limits = std.http_client.limits(REPLY_LIMIT)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    Ok(std.http_client.pool(net, c, tasks, System, limits) ?=> |_| Pool)
+}
+
+pkg fn join(prefix: String, suffix: String) -> String {
+    let mut result = string.from(prefix)
+    string.push(mut result, suffix)
+    take result
+}
+
+fn public_header(name: String, value: String) -> std.http_client.Header {
+    std.http_client.Header(name: string.from(name), value: Public(string.into_bytes(string.from(
+        value))))
+}
+
+fn request(api: Api, method: String, target: String, body: String, take extra: Option[
+    std.http_client.Header], expected: u16) -> Result[String, Error] waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
+        string.into_bytes("Bearer "), secret.share(api.token))))
+    if let Some(take header) = take extra {
+        list.push(mut headers, take header)
+    }
+    let mut segments: List[std.http_client.Segment] = list.new()
+    if body != "" {
+        list.push(mut headers, public_header("Content-Type", "application/json"))
+        list.push(mut segments, Plain(string.into_bytes(string.from(body))))
+    }
+    let req = std.http_client.Fetch(method: string.from(method), url: join(api.origin, target),
+        headers: take headers, body: take segments)
+    let mut reply: Bytes = list.new()
+    let head = std.http_client.fetch_all(api.client, take req, mut reply,
+        std.clock.deadline_after_ms(host.mono_ns(api.clock), 10000)) ?=> Network
+    let status = std.http_client.status(head)
+    if status != expected {
+        return Error(Http(status))
+    }
+    Ok(string.from_utf8(take reply) ?=> |_| Response)
+}
+
+fn field(value: std.json.Json, name: String) -> Result[View[std.json.Json], Error] in value {
+    let Obj(members) = value else {
+        return Error(Response)
+    }
+    let Some(found) = std.json.find(members, name) else {
+        return Error(Response)
+    }
+    Ok(found)
+}
+
+fn read_text(value: std.json.Json, name: String) -> Result[String, Error] {
+    let Str(value_text) = field(value, name)? else {
+        return Error(Response)
+    }
+    Ok(string.from(text.as_string(value_text)))
+}
+
+fn count(value: std.json.Json, name: String) -> Result[u64, Error] {
+    let value_field = field(value, name)?
+    let Some(number) = std.json.as_u64(value_field) else {
+        return Error(Response)
+    }
+    Ok(number)
+}
+
+pkg fn account(api: Api) -> Result[String, Error] waits {
+    let reply = request(api, "GET", "/api/v1/me", "", None, 200)?
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Response
+        let user = field(doc, "user")?
+        let id = read_text(user, "id")?
+        if id == "" {
+            return Error(Response)
+        }
+        Ok(take id)
+    }
+}
+
+pkg fn preflight(api: Api, ships: u64) -> Result[f64, Error] waits {
+    let reply = request(api, "GET", join("/api/v1/limits?org=", WALLET), "", None, 200)?
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Response
+        let limit = count(doc, "maxActiveSandboxes")?
+        let active = count(doc, "activeSandboxes")?
+        if let True = field(doc, "canStart")? {} else {
+            return Error(Quota)
+        }
+        if active > limit || ships > limit - active {
+            return Error(Quota)
+        }
+        let starts = field(doc, "starts")?
+        if let True = field(starts, "unlimited")? {} else {
+            for name in["minute", "hour", "day"] {
+                let window = field(starts, name)?
+                if count(window, "remaining")? < ships {
+                    return Error(Quota)
+                }
+            }
+        }
+        let Arr(machine_types) = field(doc, "machineTypes")? else {
+            return Error(Response)
+        }
+        let mut available = false
+        for i in 0u64 .. seq.len(machine_types) {
+            let Some(machine) = indexed.get(machine_types, i) else {
+                return Error(Response)
+            }
+            if read_text(machine, "type")? == "default" {
+                if let True = field(machine, "available")? {
+                    available = true
+                }
+            }
+        }
+        if !available {
+            return Error(Quota)
+        }
+        let overage = field(doc, "overagePrices")?
+        let rate = field(overage, "vmHourDollars")?
+        let Some(hourly_price) = std.json.as_f64(rate) else {
+            return Error(Response)
+        }
+        if float.lt(hourly_price, 0.0) {
+            return Error(Response)
+        }
+        let ship_count: f64 = float.from_int(ships)
+        let seconds: f64 = float.from_int(TTL)
+        let hours = ship_count * seconds / 3600.0
+        Ok(hourly_price * hours)
+    }
+}
+
+fn suffix_valid(s: String, prefix: String, size: u64, alphabet: String) -> bool {
+    let start = string.byte_len(prefix)
+    if string.byte_len(s) != start + size || list.slice(string.as_bytes(s), 0, start) !=
+        string.as_bytes(prefix) {
+        return false
+    }
+    for i in start .. start + size {
+        let byte = string.as_bytes(s)[i]
+        if byte > 127 || string.find(alphabet, 0, string.slice(s, i, i + 1)) == None {
+            return false
+        }
+    }
+    true
+}
+
+pkg fn sandbox_id(id: String) -> bool {
+    suffix_valid(id, "bx_", 8, "23456789abcdefghjkmnpqrstuvwxyz")
+}
+
+fn operation_id(id: String) -> bool {
+    suffix_valid(id, "bdop_", 32, "0123456789abcdef")
+}
+
+pkg fn create(api: Api, body: String, key: String) -> Result[String, Error] waits {
+    let target = join("/api/v1/sandboxes?org=", WALLET)
+    let mut remaining = 3u64
+    loop {
+        match request(api, "POST", target, body, Some(public_header("Idempotency-Key", key)), 202) {
+            Ok(take reply) => {
+                region r {
+                    let doc = std.json.parse(r, reply) ?=> |_| Response
+                    let sandbox = field(doc, "sandbox")?
+                    let id = read_text(sandbox, "id")?
+                    if !sandbox_id(id) {
+                        return Error(Response)
+                    }
+                    return Ok(take id)
+                }
+            },
+            Error(e) => {
+                remaining = remaining - 1
+                if remaining == 0 {
+                    return Error(e)
+                }
+                match e {
+                    Network(_) => {},
+                    Http(status) => {
+                        if status < 500 && status != 409 {
+                            return Error(e)
+                        }
+                    },
+                    _ => return Error(e),
+                }
+                pause(api.clock, 1000)
+            },
+        }
+    }
+}
+
+pkg fn pause(clock: Clock, ms: u64) waits {
+    host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ms))
+}
+
+fn sandbox_state(api: Api, id: String) -> Result[String, Error] waits {
+    if !sandbox_id(id) {
+        return Error(Response)
+    }
+    let reply = request(api, "GET", join("/api/v1/sandboxes/", id), "", None, 200)?
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Response
+        let sandbox = field(doc, "sandbox")?
+        if read_text(sandbox, "id")? != id {
+            return Error(Response)
+        }
+        read_text(sandbox, "state")
+    }
+}
+
+fn running(state: String) -> bool {
+    state == "ready" || state == "idle" || state == "running"
+}
+
+pkg fn check_running(api: Api, id: String) -> Result[(), Error] waits {
+    if !running(sandbox_state(api, id)?) {
+        return Error(SandboxStopped)
+    }
+    Ok(())
+}
+
+pkg fn await_ready(api: Api, id: String) -> Result[(), Error] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(api.clock), 90000)
+    while host.mono_ns(api.clock) < until {
+        let state = sandbox_state(api, id)?
+        if running(state) {
+            return Ok(())
+        }
+        if state != "init" && state != "provisioning" && state != "provisioned" && state !=
+            "cloning" {
+            return Error(SandboxStopped)
+        }
+        pause(api.clock, 1000)
+    }
+    Error(ReadyDeadline)
+}
+
+type Deletion {
+    id: String,
+    status: String,
+}
+
+fn deletion(reply: String, sandbox: String) -> Result[Deletion, Error] {
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Response
+        let op = field(doc, "operation")?
+        let id = read_text(op, "id")?
+        if !operation_id(id) || read_text(op, "kind")? != "sandbox" || read_text(op, "targetId")? !=
+            sandbox {
+            return Error(Response)
+        }
+        Ok(Deletion(id: take id, status: read_text(op, "status")?))
+    }
+}
+
+pkg fn delete(api: Api, id: String) -> Result[String, Error] waits {
+    if !sandbox_id(id) {
+        return Error(Response)
+    }
+    let reply = request(api, "DELETE", join("/api/v1/sandboxes/", id), "", Some(public_header(
+        "X-Ascii-Confirm-Delete", id)), 202)?
+    let operation = deletion(reply, id)?
+    Ok(string.from(operation.id))
+}
+
+pkg fn await_deleted(api: Api, id: String, operation: String) -> Result[(), Error] waits {
+    if !operation_id(operation) {
+        return Error(Response)
+    }
+    let target = join("/api/v1/deletion-operations/", operation)
+    let until = std.clock.deadline_after_ms(host.mono_ns(api.clock), 90000)
+    while host.mono_ns(api.clock) < until {
+        let reply = request(api, "GET", target, "", None, 200)?
+        let result = deletion(reply, id)?
+        if result.id != operation {
+            return Error(Response)
+        }
+        if result.status == "completed" {
+            return Ok(())
+        }
+        if result.status == "blocked" {
+            return Error(DeleteBlocked)
+        }
+        if result.status != "pending" && result.status != "processing" {
+            return Error(Response)
+        }
+        pause(api.clock, 1000)
+    }
+    Error(DeleteDeadline)
+}
