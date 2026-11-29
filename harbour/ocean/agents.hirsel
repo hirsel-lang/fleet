@@ -14,8 +14,8 @@ pub type Control: send {
     sequence: u64,
 }
 
-pub type Operation: send = Open | Observe(Option[u64]) | Act(Option[Control], world.Action) | Close(
-    u64)
+pub type Operation: send = Open(Option[String]) | Observe(Option[u64]) | Act(Option[Control],
+    world.Action) | Close(u64)
 
 pub type Call: send {
     captain: Bytes,
@@ -185,7 +185,7 @@ fn dispatch(mut session: bridge.Membership, image: world.Snapshot, ask: Call, fr
         return Settled
     }
     match view ask.operation {
-        Open if !fresh => return Reopening,
+        Open(_) if !fresh => return Reopening,
         Close(_) => return Closing,
         Act(None, action) => return accepted(image, ask, bridge.intent(mut session, action)),
         Act(Some(control), action) => return accepted(image, ask, bridge.send_intent(mut session,
@@ -196,12 +196,19 @@ fn dispatch(mut session: bridge.Membership, image: world.Snapshot, ask: Call, fr
     Settled
 }
 
+fn opening_name(call: Call) -> Option[String] {
+    match view call.operation {
+        Open(name) => clone(name),
+        _ => Some(result.unwrap(string.from_utf8(clone(call.captain)))),
+    }
+}
+
 fn drive(take job: Agent) waits {
     let Ok(take first) = channel.receive(job.calls) else {
         latest.publish(job.live, arc.new(false))
         return
     }
-    let mut session = match bridge.connect(job.ports, first.token) {
+    let mut session = match bridge.connect(job.ports, first.token, opening_name(first)) {
         Ok(take joined) => take joined,
         Error(problem) => {
             latest.publish(job.live, arc.new(false))
@@ -270,7 +277,7 @@ fn drive(take job: Agent) waits {
                             pending = Some(take p)
                         },
                         Reopening => {
-                            match bridge.connect(job.ports, call.token) {
+                            match bridge.connect(job.ports, call.token, opening_name(call)) {
                                 Ok(take next) => {
                                     bridge.close(replace(mut session, take next))
                                     pending = Some(Pending(sequence: 0, after: 0,
@@ -332,15 +339,11 @@ pub fn serve(take hub: Hub) waits {
             match view request.operation {
                 Observe(None) => {},
                 Act(None, _) => {},
-                Open => {},
+                Open(_) => {},
                 _ => {
                     let _ = channel.try_send(request.reply, Error(Stale))
                     continue
                 },
-            }
-            if list.len(seats) >= 12 {
-                let _ = channel.try_send(request.reply, Error(Occupied))
-                continue
             }
             let (calls, inbox): (Sender[Call], Receiver[Call]) = channel.new(8)
             let live = latest.new(arc.new(true))

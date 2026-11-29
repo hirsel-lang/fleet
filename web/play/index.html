@@ -1,29 +1,18 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Fleet · Invite harbour</title><link rel="stylesheet" href="./harbour.css"></head>
-<body><main id="harbour"><canvas id="water" aria-label="Invite harbour"></canvas></main>
-<aside aria-label="Captain's log"><h1>Invite harbour</h1>
-<form id="join"><label>Captain invite <input id="ticket" type="password" required autocomplete="off"></label>
-<label>Guest <select id="disk"><option value="persistent">My disk</option>
-<option value="disposable">Disposable disk for handover</option><option value="boat">My Boat desktop</option><option value="none">Spectate without a guest</option></select></label>
-<button>Enter harbour</button></form><p id="status" role="status"></p>
+<title>Fleet · Ocean</title><link rel="stylesheet" href="./harbour.css"></head>
+<body><main id="harbour"><canvas id="water" aria-label="Ocean"></canvas></main>
+<aside aria-label="Captain's log"><h1>Ocean</h1>
+<form id="join"><label>Captain name <input id="name" required autocomplete="off"></label>
+<button>Set sail</button></form><p id="status" role="status"></p><button id="reconnect" hidden>Reconnect to ocean</button>
 <div id="aboard" hidden><div class="row"><button id="moor">Moor</button><button id="cast">Cast off</button>
 <button id="anchor">Weigh anchor</button></div>
-<p id="position"></p><div class="row"><button id="share" disabled>Share my sail</button>
+<p id="position"></p><div class="row">
 <button id="close-vm">Close display</button></div>
 <div class="row"><label>Display <select id="sail-workload">
 <option value="glimmer">Glimmer Meadow</option><option value="terminal">Framebuffer terminal</option>
 <option value="scroll">Scrolling text</option></select></label><button id="run-vm" disabled>Run</button></div>
-<button id="boat-focus" hidden>Control my Boat desktop</button>
-<p id="guest" role="status"></p><div class="row"><select id="nearby" aria-label="Nearby sails"></select>
-<button id="watch" disabled>Watch</button><button id="hide" disabled>Hide</button></div>
-<div class="row"><button id="stage" disabled>Show on stage</button><button id="watch-stage" disabled>Watch stage</button>
-<button id="mute" disabled>Mute sail</button><button id="report" disabled>Report sail</button></div>
-<label>Captain <select id="crew"></select></label><button id="block" disabled>Block</button>
-<div class="row"><button id="raft" disabled>Request control</button><button id="give" disabled>Hand over</button>
-<button id="release" disabled>Release control</button><button id="focus-guest" disabled>Use keyboard</button></div>
-<p id="control-state" role="status"></p><p id="control-receipt" role="status"></p>
-<p id="media-state" role="status">Sailcloth</p><button id="rejoin">Reconnect media</button><button id="reconnect">Reconnect harbour</button>
+<p id="guest" role="status"></p><p id="media-state" role="status"></p><button id="rejoin">Reconnect media</button>
 <label><input type="checkbox" id="tcp"> TCP relay only</label>
 <details><summary>Helm controls</summary><p>A/D steer. W/S trim. Space anchors. Enter focuses your sail. Double Shift returns to helm.</p></details>
 </div></aside><script type="module" src="./harbour.js"></script></body></html>

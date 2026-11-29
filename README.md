@@ -78,7 +78,7 @@ hirsel fleet sim --placement --seed 8004
 
 The JSON report should show `desk_recovery.double_redemptions` equal to `0`.
 
-## Invite harbour
+## Shared ocean
 
 The ocean, SFU and harbour run on the same host. Create the private
 `ocean-config` and `ocean-volume` directories described in
@@ -102,17 +102,15 @@ hirsel build harbour --locked -o .local/harbour --dir web --dir vm/dist --dir oc
 ```
 
 Start `.local/ocean`, then `.local/sfu`, then `.local/harbour`. Open
-`http://127.0.0.1:8080/` and enter a captain's invite token. Weigh anchor
-to sail. **Share my sail** publishes the Alpine display. Select a captain
-and choose **Watch** to admit their publication. **Hide** clears its pixels.
-A viewer can watch up to eight remote sails on one peer connection. Select
-another captain and choose **Watch** to add their sail. Hulls beyond the
-limit show pennants. The SFU sends
-640×480 within 70 m, 320×240 within 160 m and 160×120 beyond that. A new
-subscription can start through 250 m and ends at 280 m. Focus, the spyglass
-and the projected sail size can request a higher layer within that range. Select **TCP relay
-only** before reconnecting media to force that route. Closing the display
-or losing media leaves the helm available.
+`http://127.0.0.1:8080/` and choose a captain name. This browser keeps the
+device credential for that ship. The Store compares names after NFKC and
+Unicode full case folding. Lost browser storage means losing the credential.
+
+Weigh anchor to leave the lighthouse. Every nearby guest display streams
+automatically, with up to eight incoming VP8 sails per connection. Enter
+focuses your own guest, and double Shift returns to the helm. The SFU
+sends 640×480 within 70 m, 320×240 within 160 m, and 160×120 beyond that.
+A new subscription starts within 250 m and ends at 280 m.
 
 The SFU's three optional IPv4 arguments are the UDP bind IP, advertised IP
 and TURN/TCP bind IP. The media port is 17810 and TURN uses 13478. The
@@ -121,8 +119,7 @@ The harbour checks the captain's authenticated ship generation for every
 signaling request. The gateway retires seats after five seconds without
 a fresh authorized heartbeat. TURN credentials last five minutes.
 
-For the two-browser voyage, put two distinct captain invites in
-`ocean-config/north.jwt` and `ocean-config/south.jwt`. Build the harbour
+Build the harbour
 with permission to listen on loopback ports 0–65535 so the harness can
 request an ephemeral port. From the Fleet checkout run:
 
@@ -137,36 +134,10 @@ The harness creates a fresh ocean and two browser profiles for each route.
 Each captain's screenshots and decoder statistics are under `direct/` and
 `tcp/` in the evidence directory.
 
-## Raft handover and stage
-
-Choose **Disposable disk for handover** when entering the harbour. Share that
-guest and anchor within 30 m of another anchored captain. The viewer watches
-the publication and chooses **Request control**. Select their name and choose
-**Hand over**. Both captains see the controller and expiry. The viewer can
-open **Use keyboard**. Either captain can release control. A handover lasts
-15 seconds and requires a new request after expiry or reconnect. The
-persistent disk and Boat desktops stay under owner control.
-
-To vet a stage publisher, write the exact authenticated subject into
-`ocean-config/stage-subject` before starting the ocean (for example,
-`printf %s south > ocean-config/stage-subject`). That captain can choose
-**Show on stage** while sharing at lighthouse berth 3. Each nearby viewer
-chooses **Watch stage**. **Mute sail** removes the display locally. **Block**
-applies to the selected captain in both directions and persists across
-reconnects. **Report sail** records the two ship IDs, publication identity,
-time and reason in Store. Repeated reports for the same publication count
-once.
-
-Run the Boat voyage command above with `--route raft-stage`, four invites
-named `north.jwt`, `south.jwt`, `east.jwt` and `west.jwt`, and the vetted
-subject `south`. Its measurements are in `raft-stage/ending-check.json`.
-
 ## Multi-sail voyage
 
 The multi-sail voyage uses `--route multi` and a test build with
-`MAX_WATCHES` set to four in `harbour/media/admission.hirsel`. Give
-`viewer.jwt` and `paint0.jwt` through `paint4.jwt` distinct captain
-subjects. Run the viewer and five publisher tabs together on Boat.
+`MAX_WATCHES` set to four in `harbour/media/admission.hirsel`. Run the viewer and five publisher profiles together on Boat.
 Each publisher captures a different animated canvas. The voyage checks
 the colors and decoded sizes on the viewer, the fifth hull's pennant,
 and the remaining textures when a publisher leaves.

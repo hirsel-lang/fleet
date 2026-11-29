@@ -6,14 +6,11 @@ pub type Policy: send {
     tick: u64,
     fleet: List[ocean.world.Ship],
     captains: List[ocean.world.Captain],
-    restricted: List[u32],
-    stage: Option[ocean.world.Sail],
 }
 
 pub fn policy(image: ocean.world.Snapshot) -> Policy {
     Policy(ship: image.ship, generation: image.generation, tick: image.tick, fleet: clone(
-        image.fleet), captains: clone(image.captains), restricted: clone(image.social.restricted),
-        stage: image.social.stage)
+        image.fleet), captains: clone(image.captains))
 }
 
 pub type Watch: codec + send {
@@ -32,7 +29,6 @@ pub type Ice: codec + send {
 pub type LayerRequest: codec + send {
     publication: u64,
     layer: u8,
-    ceiling: u8,
 }
 
 pub type Offer: codec + send {
@@ -40,11 +36,8 @@ pub type Offer: codec + send {
     sdp: String,
 }
 
-pub type Device: codec + send = Desktop | Phone | Measurement
-
-pub type Action: codec + send = Join(bool, Device) | Offer(String) | Answer(u64, String) | Pulse(
-    List[LayerRequest]) | WatchSail(ocean.world.Sail) | WatchStage(ocean.world.Sail) | Hide(
-    ocean.world.Sail) | Leave
+pub type Action: codec + send = Join(bool) | Offer(String) | Answer(u64, String) | Pulse(List[
+    LayerRequest]) | Leave
 
 pub type Request: codec + send {
     generation: u64,
@@ -61,7 +54,6 @@ pub type State: codec + send {
     limit: u8,
     offer: Option[Offer],
     own: Option[ocean.world.Sail],
-    stage: Option[ocean.world.Sail],
 }
 
 fn distance2(image: Policy, a: u32, b: u32) -> Option[i64] {
@@ -162,7 +154,7 @@ fn receive_slots(text: Bytes, publish: bool) -> Option[u8] {
             _ => return None,
         }
     }
-    if receives == 0 && !publish || receives > MAX_WATCHES || sends != (if publish {
+    if receives == 0 || receives > MAX_WATCHES || sends != (if publish {
         1u8
     } else {
         0u8

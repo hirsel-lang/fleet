@@ -5,11 +5,6 @@ const encoding = [
   { rid: 'f', scaleResolutionDownTo: { maxWidth: 640, maxHeight: 480 }, maxBitrate: 1000000, maxFramerate: 15 },
 ];
 
-export function deviceClass() {
-  return (navigator.userAgentData?.mobile ?? /Android.*Mobile|iPhone|iPod|Mobile.*Firefox/i.test(navigator.userAgent))
-    ? 'phone' : 'desktop';
-}
-
 export function sameSail(a, b) {
   return a && b && a.ship === b.ship && a.generation === b.generation &&
     a.admission === b.admission && a.publication === b.publication;
@@ -69,8 +64,14 @@ export class SailMedia {
     this.admission = state.admission;
     this.sails = state.sails;
     this.own = state.own;
-    this.stage = state.stage;
-    this.limit = this.publisherOnly ? 0 : state.limit;
+    for (const row of state.watches) {
+      const existing = this.watches.get(row.sail.ship);
+      if (sameSail(existing?.sail, row.sail)) continue;
+      if (existing) this.clear(existing);
+      this.watches.set(row.sail.ship, { sail: row.sail, previous: new Map(this.sources),
+        last: 0, started: performance.now() });
+    }
+    this.limit = state.limit;
     if (this.ready && state.offer) {
       const {version, sdp} = state.offer;
       await this.pc.setRemoteDescription({ type: 'offer', sdp });
@@ -89,7 +90,7 @@ export class SailMedia {
         // This publication needs an offer newer than its SFU subscription receipt.
         if (source && this.version > BigInt(watch.after) && source !== w.previous.get(watch.mid)) {
           w.source = source;
-          if (!w.muted && !w.video) this.bind(w, watch.mid);
+          if (!w.video) this.bind(w, watch.mid);
         }
       }
     }
@@ -97,16 +98,10 @@ export class SailMedia {
     return state;
   }
 
-  async start(canvas, tcpOnly, {publisherOnly = false, measure = false} = {}) {
+  async start(canvas, tcpOnly) {
     return this.serial(async () => {
-      this.publisherOnly = publisherOnly;
       const until = performance.now() + 15000;
-      const device = measure ? 'Measurement' : deviceClass() === 'phone' ? 'Phone' : 'Desktop';
-      let state = await this.exchange({ Join: [Boolean(canvas), device] });
-      if (!canvas && !this.limit) {
-        this.close('Device cap reached');
-        return;
-      }
+      let state = await this.exchange({ Join: Boolean(canvas) });
       const wait = async predicate => {
         while (!predicate(state)) {
           if (performance.now() >= until) throw Error('SFU did not answer');
@@ -133,7 +128,7 @@ export class SailMedia {
         vp8(pc.addTransceiver(track,
           { direction: 'sendonly', sendEncodings: encoding }));
       }
-      for (let i = 0; i < this.limit; i++) {
+      for (let i = 0; i < state.limit; i++) {
         vp8(pc.addTransceiver('video', { direction: 'recvonly' }));
       }
       await pc.setLocalDescription(await pc.createOffer());
@@ -156,55 +151,10 @@ export class SailMedia {
 
   requests() {
     return Array.from(this.watches.values(), w =>
-      ({publication: w.sail.publication, layer: this.view.requestedSailLayer(w.sail.ship),
-        ceiling: this.view.sailLayerCeiling?.(w.sail.ship) ?? 2}));
-  }
-
-  watch(sail, stage = false) {
-    return this.serial(async () => {
-      if (!this.sails.some(s => sameSail(s, sail))) throw Error('This publication has ended');
-      if (this.watches.has(sail.ship) || this.watches.size >= this.limit) throw Error('Watch limit reached');
-      const w = { sail, stage, previous: new Map(this.sources), last: 0, started: performance.now() };
-      this.watches.set(sail.ship, w);
-      try {
-        await this.exchange(stage ? { WatchStage: sail } : { WatchSail: sail });
-      } catch (error) {
-        this.clear(w);
-        this.update(this);
-        throw error;
-      }
-    });
-  }
-
-  hide(sail) {
-    const w = this.watches.get(sail.ship);
-    if (w && sameSail(w.sail, sail)) {
-      this.clear(w);
-      this.update(this);
-    }
-    return this.serial(() => this.exchange({ Hide: sail }));
-  }
-
-  mute(w) {
-    if (!w || this.watches.get(w.sail.ship) !== w) return;
-    w.muted = !w.muted;
-    if (w.muted) this.detach(w);
-    this.update(this);
-  }
-
-  reconcile(policy) {
-    for (const w of this.watches.values()) {
-      if (policy.restricted.includes(w.sail.ship) || w.stage && !sameSail(policy.stage, w.sail)) {
-        this.clear(w);
-        this.update(this);
-      }
-    }
+      ({publication: w.sail.publication, layer: this.view.requestedSailLayer(w.sail.ship)}));
   }
 
   currentCaptain(sail) {
-    const policy = this.session.prediction.current?.social;
-    if (!sail || policy?.restricted.includes(sail.ship) ||
-        this.watches.get(sail.ship)?.stage && !sameSail(policy?.stage, sail)) return false;
     return this.session.prediction.current?.captains.some(c =>
       c.ship === sail.ship && c.attached && c.generation === sail.generation);
   }
@@ -248,7 +198,7 @@ export class SailMedia {
     };
     w.frame = video.requestVideoFrameCallback(decoded);
     video.play().catch(() => {
-      if (this.watches.get(w.sail.ship) === w && w.video === video) void this.hide(w.sail).catch(() => {});
+      if (this.watches.get(w.sail.ship) === w && w.video === video) this.close('Video playback failed');
     });
   }
 
@@ -257,7 +207,7 @@ export class SailMedia {
       if (!this.currentCaptain(w.sail)) {
         this.clear(w);
         this.update(this);
-      } else if (!w.muted && !w.stale && performance.now() - (w.last || w.started) >= 2000) {
+      } else if (!w.stale && performance.now() - (w.last || w.started) >= 2000) {
         w.stale = true;
         if (w.last) this.view.setSailSource(w.sail.ship, w.canvas, { stale: true, ageMs: performance.now() - w.last });
         this.update(this);

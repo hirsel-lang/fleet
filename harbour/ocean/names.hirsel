@@ -1,0 +1,113 @@
+// Unicode normalization form KC. Table entries contain the full compatibility
+// decomposition. Hangul syllables use the algorithm in Unicode section 3.12.
+fn search(n: u64, target: u64, element: scoped fn(u64) -> u64) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if element(m) < target {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    if lo < n && element(lo) == target {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+fn combining(c: u32) -> u32 {
+    match search(MARKS_COUNT, int.widen(c), scoped fn(i: u64) -> u64 {
+        int.widen(MARKS[i])
+    }) {
+        Some(i) => CLASSES[i],
+        None => 0,
+    }
+}
+
+fn append_ordered(mut out: List[u32], c: u32) {
+    let rank = combining(c)
+    let mut i = list.len(out)
+    list.push(mut out, c)
+    while rank != 0 && i > 0 && combining(out[i - 1]) > rank {
+        out[i] = out[i - 1]
+        i -= 1
+    }
+    out[i] = c
+}
+
+fn compose(a: u32, b: u32) -> Option[u32] {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return Some(0xac00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+    }
+    if a >= 0xac00 && a < 0xd7a4 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return Some(a + (b - 0x11a7))
+    }
+    let pair: u64 = (int.widen(a) : u64) * 2097152 + int.widen(b)
+    match search(PAIRS_COUNT, pair, scoped fn(i: u64) -> u64 {
+        PAIRS[i]
+    }) {
+        Some(i) => Some(COMPOSED[i]),
+        None => None,
+    }
+}
+
+pub fn key(name: String) -> Option[Bytes] {
+    let mut at = 0u64
+    let mut count = 0u64
+    let mut parts: List[u32] = list.new()
+    while let Some((ch, next)) = string.next_scalar(name, at) {
+        at = next
+        count += 1
+        if count > 24 {
+            return None
+        }
+        let c = char.to_u32(ch)
+        if c >= 0xac00 && c < 0xd7a4 {
+            let s = c - 0xac00
+            append_ordered(mut parts, 0x1100 + s / 588)
+            append_ordered(mut parts, 0x1161 + s % 588 / 28)
+            if s % 28 != 0 {
+                append_ordered(mut parts, 0x11a7 + s % 28)
+            }
+        } else if let Some(i) = search(DECOMPS_COUNT, int.widen(c), scoped fn(j: u64) -> u64 {
+            int.widen(DECOMPS[j])
+        }) {
+            let entry: u64 = int.widen(OFFSETS[i])
+            for j in 0u64 .. entry % 32 {
+                append_ordered(mut parts, SCALARS[entry / 32 + j])
+            }
+        } else {
+            append_ordered(mut parts, c)
+        }
+    }
+    if count == 0 {
+        return None
+    }
+    let mut chars: List[u32] = list.new()
+    let mut starter: Option[u64] = None
+    let mut last = 0u32
+    for c in parts {
+        let rank = combining(c)
+        if let Some(i) = starter {
+            if last == 0 || last < rank {
+                if let Some(joined) = compose(chars[i], c) {
+                    chars[i] = joined
+                    continue
+                }
+            }
+        }
+        if rank == 0 {
+            starter = Some(list.len(chars))
+        }
+        list.push(mut chars, c)
+        last = rank
+    }
+    let mut normalized = string.new()
+    for c in chars {
+        string.push_char(mut normalized, option.unwrap(char.from_u32(c)))
+    }
+    Some(clone(string.as_bytes(std.string.case_fold(normalized))))
+}

@@ -16,9 +16,6 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
     c.go(origin)
     viewer = c.tab()
 
-    def token(name):
-        return (args.ocean_dir / "ocean-config" / (name + ".jwt")).read_text().strip()
-
     def until(predicate):
         wait(c, predicate)
 
@@ -81,30 +78,24 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
                   width:src?.width, color, last:viewer.watches.get(id)?.last};
         });
       };
-      document.querySelector('#ticket').value=args[0]; document.querySelector('#join').requestSubmit();
-    """, token("viewer"))
+      document.querySelector('#name').value=args[0]; document.querySelector('#join').requestSubmit();
+    """, "viewer")
     until("window.viewer?.ready && viewer.pc.connectionState === 'connected'")
     print("Viewer connected", flush=True)
-    ships, tabs = [], []
+    ships, publishers = [], []
+    def paint(index):
+        directory = profiles / f"paint-{index}"
+        directory.mkdir()
+        peer = Chrome(driver, args, directory, directory / "profile", netlog=False)
+        stack.callback(peer.quit)
+        publishers.append(peer)
+        return publisher(peer, origin, f"paint{index}", COLORS[index])
     for index, color in enumerate(COLORS[:4]):
-        tab, ship = publisher(c, origin, token(f"paint{index}"), color)
+        _, ship = paint(index)
         print(f"Publisher {index + 1} connected, ship {ship}", flush=True)
-        tabs.append(tab)
         ships.append(ship)
     c.switch(viewer)
     c.evaluate("window.names=arguments[0]", ships)
-
-    def choose(ship):
-        until(f"viewer.sails.some(s => s.ship === {ship})")
-        c.evaluate("""const sel=document.querySelector('#nearby');
-          sel.value=Array.from(sel.options).find(o=>JSON.parse(o.value).ship===arguments[0]).value;
-          sel.dispatchEvent(new Event('change'));""", ship)
-
-    def watch(ship):
-        choose(ship)
-        c.evaluate("""const b=document.querySelector('#watch'); if (b.disabled) throw Error('Watch disabled');
-          b.click();""")
-        until(f"viewer.watches.get({ship})?.video")
 
     def receipt(stage):
         rows = c.evaluate("return sailSamples()")
@@ -122,32 +113,14 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
                 assert distance(rgb) < 45**2, row
         return rows
 
-    for ship in ships:
-        watch(ship)
     until("sailSamples().every(s => s.lod === 'near' && s.width === 640)")
     receipt("four-near")
     (evidence / "four-near.png").write_bytes(base64.b64decode(c.call("GET", "/screenshot")))
-    choose(ships[1])
-    c.evaluate("document.querySelector('#mute').click()")
-    until("sailSamples()[1].lod === 'pennant'")
-    muted = receipt("one-muted")
-    assert [s["lod"] for s in muted] == ["near", "pennant", "near", "near"]
-    assert c.evaluate("return viewer.watches.size") == 4
-    c.evaluate("document.querySelector('#mute').click()")
-    until("sailSamples().every(s => s.lod === 'near' && s.width === 640)")
-    receipt("unmuted")
-    tab, fifth = publisher(c, origin, token("paint4"), COLORS[4])
-    tabs.append(tab)
+    _, fifth = paint(4)
     ships.append(fifth)
     c.switch(viewer)
     c.evaluate("window.names=arguments[0]", ships)
-    choose(fifth)
-    assert c.evaluate("return document.querySelector('#watch').disabled")
-    refusal = c.guest("""try {
-      await viewer.session.media(viewer.admission,{WatchSail:viewer.sails.find(s => s.ship === args[0])});
-      return 200;
-    } catch(e) {return e.status}""", fifth)
-    assert refusal == 409, refusal
+    until(f"viewer.sails.some(s => s.ship === {fifth})")
     assert receipt("fifth-pennant")[4]["lod"] == "pennant"
 
     # Sail the viewer west, then stop within each distance band. The server computes AOI.
@@ -166,29 +139,26 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
         if tier == "mid":
             steer(0)
     previous = rows
-    c.switch(tabs[1])
-    c.guest("publisher.close(); await publisher.session.close()")
+    publishers[1].guest("publisher.close(); await publisher.session.close()")
     c.switch(viewer)
     until("sailSamples()[1].lod === 'pennant' && !textures.has(names[1])")
     until("sailSamples().every((s,i) => i === 1 || i === 4 || s.last > " +
           str(max(row.get("last") or 0 for row in previous)) + ")")
-    assert [s["lod"] for s in receipt("one-left")] == ["far", "pennant", "far", "far", "pennant"]
-    watch(fifth)
     until("sailSamples()[4].lod === 'far' && sailSamples()[4].width === 160")
     assert [s["lod"] for s in receipt("replacement")] == ["far", "pennant", "far", "far", "far"]
     offers = c.evaluate("return negotiations")
-    assert all(row["sections"] == 4 and row["bytes"] <= 32000 for row in offers), offers
+    assert all(row["sections"] == 5 and row["bytes"] <= 32000 for row in offers), offers
     assert any(row["type"] == "offer" for row in offers), offers
     (evidence / "negotiations.json").write_text(json.dumps(offers, indent=2))
     print("multi passed", flush=True)
 
 
-def publisher(c, origin, credential, color):
+def publisher(c, origin, name, color):
     tab = c.new_tab(origin + "/net/session.js")
     ship = c.guest("""
       const {HarbourSession} = await import('/net/session.js');
       const {SailMedia} = await import('/net/media.js');
-      const session = await HarbourSession.open({credential:()=>args[0]});
+      const session = await HarbourSession.open({name:args[0]});
       const media = session.media.bind(session);
       session.media = async (admission, action) => {
         try { return await media(admission,action); }
@@ -206,5 +176,5 @@ def publisher(c, origin, credential, color):
       paint(); setInterval(paint,66);
       await publisher.start(canvas,false);
       return session.prediction.current.ship;
-    """, credential, color)
+    """, name, color)
     return tab, ship

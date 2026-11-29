@@ -3,13 +3,12 @@
 The generated Place client exposes Room membership in plain browser JavaScript.
 Fleet's native world peer still sends addressed snapshots because the native
 Room client cannot publish current peer state. The browser posts to
-`/harbour/session` on the page origin. Each POST requires a captain bearer
-and the configured loopback origin. The site joins the captain's private Room.
+`/ocean/session` on the page origin. Each POST uses the device credential and the configured origin. The site joins the captain's private Room.
 
 ```js
 import { HarbourSession } from '/net/session.js';
 
-const session = await HarbourSession.open({ credential: getCaptainToken, onError });
+const session = await HarbourSession.open({ name: "Morgan", onError });
 await session.intent({ Steer: { turn: 1, sheet: -1, anchored: false } });
 harbourView.applyFrame(session.snapshot());
 await session.intent({ Moor: 3 });
@@ -17,7 +16,7 @@ await session.reconnect();
 await session.close();
 ```
 
-The credential function runs on each open. A successful open supplies the
+Returning browsers open with the stored device credential. A successful open supplies the
 current image, ship and control generation. For an overlapping open, the
 site requests a fresh Room grant with the newly verified credential while the
 previous native membership is still open. The ocean fences the old generation

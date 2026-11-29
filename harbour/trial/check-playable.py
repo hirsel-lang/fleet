@@ -1,4 +1,4 @@
-"""Exchange Glimmer frames in two invite sessions, then repeat with Chromium's UDP disabled."""
+"""Exchange Glimmer frames in two ocean sessions, then repeat with Chromium's UDP disabled."""
 import argparse
 import base64
 import copy
@@ -16,7 +16,7 @@ import multi_sail
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start
-import raft_stage
+
 
 # Observe the production page's actual peer and last authoritative ocean image.
 # Never retain request headers, SDP or TURN credentials in evidence.
@@ -40,14 +40,17 @@ HTMLVideoElement.prototype.play = function () { window.remoteSail = this; return
 const send = window.fetch;
 window.fetch = async (...args) => {
   const r = await send(...args);
-  if (r.url.endsWith('/harbour/media') || r.url.endsWith('/harbour/session')) {
+  if (r.url.endsWith('/ocean/media') || r.url.endsWith('/ocean/session')) {
     const packet = JSON.parse(args[1].body);
     const action = packet.action ?? packet;
-    if (r.ok && action.WatchSail) window.selection = action.WatchSail;
+    if (r.ok && r.url.endsWith('/ocean/media')) {
+      const state = await r.clone().json();
+      window.selection = state.watches[0]?.sail;
+    }
     const kind = typeof action === 'string' ? action : Object.keys(action)[0];
     if (!r.ok || !['Pulse', 'Snapshot'].includes(kind)) trace({kind, status:r.status});
   }
-  if (r.ok && r.url.endsWith('/harbour/session')) {
+  if (r.ok && r.url.endsWith('/ocean/session')) {
     const image = await r.clone().json();
     if (!window.ocean || BigInt(image.tick) >= BigInt(ocean.tick)) {
       window.ocean = image;
@@ -55,11 +58,6 @@ window.fetch = async (...args) => {
     }
   }
   return r;
-};
-window.canWatch = () => {
-  const status = document.querySelector('#media-state').textContent;
-  if (/refused|did not answer|expired|closed|disconnected|unknown video/i.test(status)) throw Error(status);
-  return !document.querySelector('#watch').disabled;
 };
 window.own = () => ocean.fleet.find(s => s.hull.id === ocean.ship);
 window.separation = () => {
@@ -167,7 +165,7 @@ def capture(c, target, stage):
 
 
 def run(args, driver, origin, stack, profiles, route, browsers):
-    names = ("north", "south", "east", "west") if route == "raft-stage" else ("north", "south")
+    names = ("north", "south")
     for name in names:
         evidence = args.evidence / route / name
         evidence.mkdir(parents=True, exist_ok=True)
@@ -181,29 +179,12 @@ def run(args, driver, origin, stack, profiles, route, browsers):
         stack.callback(c.quit)
         c.call("POST", "/timeouts", {"script": None})
         c.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
-                                            "params": {"source": OBSERVE + (raft_stage.FAULTS if route == "raft-stage" else "")}})
+                                            "params": {"source": OBSERVE}})
         c.go(origin)
-        token = (args.ocean_dir / "ocean-config" / (name + ".jwt")).read_text().strip()
         c.evaluate("""document.querySelector('#tcp').checked=arguments[1];
-            if (arguments[2]) document.querySelector('#disk').value=arguments[2];
-            document.querySelector('#ticket').value=arguments[0]; document.querySelector('#join').requestSubmit()""",
-                   token, route == "tcp", ("disposable" if name == "south" else "none") if route == "raft-stage" else None)
+            document.querySelector('#name').value=arguments[0]; document.querySelector('#join').requestSubmit()""",
+                   name, route == "tcp")
         browsers.append((c, evidence))
-        if route == "raft-stage":
-            wait(c, "window.ocean && pcs.at(-1)?.connectionState === 'connected'")
-    if route == "raft-stage":
-        raft_stage.run(browsers, click, wait)
-        return
-    for c, _ in browsers:
-        wait(c, "!document.querySelector('#share').disabled")
-        click(c, "share")
-    for c, evidence in browsers:
-        wait(c, "canWatch() && pcs.at(-1)?.connectionState === 'connected'")
-        # A declined, in-range publication has no decoder traffic.
-        stats = c.guest("return rtc()")
-        assert stats["bytes"] == 0 and stats["frames"] == 0, stats
-        capture(c, evidence, "before-consent")
-        click(c, "watch")
     for c, evidence in browsers:
         wait(c, "window.remoteSail?.videoWidth > 0")
         assert not c.evaluate("return hearts()")
@@ -229,17 +210,9 @@ def run(args, driver, origin, stack, profiles, route, browsers):
         wait(c, "window.remoteSail?.videoWidth === 640")
         capture(c, evidence, "near")
 
-    for c, _ in browsers:
-        click(c, "hide")
-    for c, evidence in browsers:
-        wait(c, "!remoteSail.srcObject && document.querySelector('#hide').disabled")
-        capture(c, evidence, "consent-refused")
     previous = [c.evaluate("return selection.admission") for c, _ in browsers]
     for c, _ in browsers:
         click(c, "rejoin")
-    for c, _ in browsers:
-        wait(c, "canWatch()")
-        click(c, "watch")
     for i, (c, evidence) in enumerate(browsers):
         wait(c, "remoteSail?.srcObject && remoteSail.videoWidth === 640")
         fresh = capture(c, evidence, "fresh-exchange")
@@ -317,7 +290,7 @@ def run(args, driver, origin, stack, profiles, route, browsers):
     for c, _ in browsers:
         click(c, "rejoin")
     for c, evidence in browsers:
-        wait(c, "pcs.at(-1)?.connectionState === 'connected' && document.querySelector('#watch').disabled")
+        wait(c, "pcs.at(-1)?.connectionState === 'connected' && !window.selection")
         s = capture(c, evidence, "rejoin")
         assert s["route"]["frames"] == 0 and s["distance"] >= 280
     print(route + " passed", flush=True)
@@ -327,7 +300,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for exe in ("harbour", "ocean", "sfu", "chromedriver", "chrome"):
         p.add_argument("--" + exe, required=True)
-    p.add_argument("--route", choices=("direct", "tcp", "both", "raft-stage", "multi"), default="both")
+    p.add_argument("--route", choices=("direct", "tcp", "both", "multi"), default="both")
     p.add_argument("--chrome-arg", action="append", default=[])
     p.add_argument("--ocean-dir", type=Path, required=True)
     p.add_argument("--evidence", type=Path, required=True)

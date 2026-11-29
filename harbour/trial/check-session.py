@@ -29,7 +29,7 @@ def ocean(args):
                 raise RuntimeError(f"Ocean exited with status {process.returncode}")
 
 
-def open_captain(chrome, origin, token):
+def open_captain(chrome, origin, name):
     chrome.go(origin + "/licenses")
     return chrome.guest("""
         const { HarbourSession } = await import('/net/session.js');
@@ -37,16 +37,14 @@ def open_captain(chrome, origin, token):
         const canvas = document.createElement('canvas');
         document.body.replaceChildren(canvas);
         window.sea = createHarbourView(canvas, { reducedMotion: true });
-        window.ticket = args[0];
+        const name = args[0];
         window.opens = 0;
-        window.openCaptain = () => HarbourSession.open({
-          credential: () => { ++opens; return ticket; }
-        });
+        window.openCaptain = () => { ++opens; return HarbourSession.open({name}); };
         window.session = await openCaptain();
         window.image = () => session.signal('resync');
         window.helm = (turn, anchored) => session.intent({Steer: {turn, sheet: -1, anchored}});
         window.own = f => f.fleet.find(s => s.hull.id === f.ship);
-        window.send = (packet, token = ticket) => fetch('/harbour/session', {
+        window.send = (packet, token = localStorage.getItem("fleet-device")) => fetch('/ocean/session', {
           method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
           body: JSON.stringify(packet)
         }).then(r => r.status);
@@ -68,19 +66,19 @@ def open_captain(chrome, origin, token):
         };
         sea.applyFrame(session.snapshot());
         return image();
-    """, token.read_text().strip())
+    """, name)
 
 
 def run_pair(a, b, origin, config):
-    first = open_captain(a, origin, config / "north.jwt")
-    second = open_captain(b, origin, config / "south.jwt")
+    first = open_captain(a, origin, "north")
+    second = open_captain(b, origin, "south")
     assert first["ship"] != second["ship"]
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"
 
     for headers in ({}, {"Origin": "http://invalid.example"}):
-        req = Request(origin + "/harbour/session", data=b'"Open"', headers={
-            **headers, "Authorization": "Bearer " + (config / "north.jwt").read_text().strip()})
+        req = Request(origin + "/ocean/session", data=b'"Open"', headers={
+            **headers, "Authorization": "Bearer " + "00" * 32})
         try:
             with urlopen(req):
                 raise AssertionError("wrong origin opened a captain attachment")
@@ -88,7 +86,7 @@ def run_pair(a, b, origin, config):
             assert error.code == 403
 
     # The HTTP caller cannot supply a pose, or spend a different captain's authority.
-    assert a.guest("return send('Open', 'invalid')") == 401
+    assert a.guest("return send({Open:'north'}, 'invalid')") == 401
     assert a.guest("""return send({Intent: [(await image()).generation, '1',
         {Steer: {turn: 0, sheet: 100, anchored: false, x: -23393, z: 7283}}]})""") == 400
     assert a.guest("try { await session.intent({Moor: 3}) } catch (e) { return e.status }") == 422
@@ -191,7 +189,7 @@ def check(args):
             north, south = browser("north"), browser("south")
             last = run_pair(north, south, origin, config)
         with ocean(args):
-            recovered = open_captain(south, origin, config / "south.jwt")
+            recovered = open_captain(south, origin, "south")
             assert recovered["ship"] == last["ship"] and int(recovered["generation"]) > int(last["generation"])
             assert any(s["hull"]["id"] == last["ship"] and s["berth"] == 3 and
                        (s["hull"]["x"], s["hull"]["z"]) == (-23393, 7283) for s in recovered["fleet"])

@@ -18,7 +18,8 @@ pub type Membership {
     next: u64,
 }
 
-pub fn connect(ports: Ports, token: Bytes) -> Result[Membership, berths.Refusal] waits {
+pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membership,
+    berths.Refusal] waits {
     let socket = runner.wire_defaults(65536).socket
     let mut client = runner.client.client_at(ports.net, ports.clock, ports.random, ports.keys,
         socket, ports.address, ocean_route.authority(), Some(clone(token)), None,
@@ -29,7 +30,7 @@ pub fn connect(ports: Ports, token: Bytes) -> Result[Membership, berths.Refusal]
     }
     let who = runner.client.bound_caller(client)
     let opening = runner.client.call(mut client, runner.client.granted_entry(code.describe(
-        main.open)), (), 3000)
+        main.open)), clone(name), 3000)
     runner.client.close(take client)
     let Ok(take response) = take opening else {
         return Error(Storage)

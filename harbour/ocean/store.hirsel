@@ -3,32 +3,20 @@ pub type Ownership: codec + send {
     generation: u64,
     last_safe: Option[u32],
     occupied: Option[u32],
-    blocked: List[u32],
-    last_report: u64,
+    name: String,
 }
 
-pub type Reason: codec + send = Abuse | PrivateInformation | Other
+pub type Change: codec + send = Attach(Bytes, Option[String], bool) | Berth(Bytes, u32, u64, Option[
+    u32])
 
-pub type Report: codec + send {
-    reporter: u32,
-    publisher: u32,
-    generation: u64,
-    admission: u64,
-    publication: u64,
-    time_ms: u64,
-    reason: Reason,
-}
-
-pub type Change: codec + send = Attach(Bytes, bool) | Berth(Bytes, u32, u64, Option[u32]) | Block(
-    Bytes, u64, u32) | FileReport(Bytes, u64, Report)
-
-pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage
+pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage | NameTaken
+    | Queued(u32)
 
 pub type Tables: shareable + send {
     captains: store.Table[Bytes, Ownership],
     rings: store.Table[u32, u32],
     serial: store.Cell[u32],
-    reports: store.Table[Bytes, Report],
+    names: store.Table[Bytes, u32],
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -36,14 +24,31 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let captains = store.declare_table(mut d, "captains", std.codec.key_bytes(), codec)?
     let rings = store.declare_table(mut d, "berths", std.codec.key_u32(), std.codec.of_u32())?
     let serial = store.declare_cell(mut d, "ship-serial", std.codec.of_u32())?
-    let report_codec: std.codec.Codec[Report] = std.codec.of()
-    let reports = store.declare_table(mut d, "reports", std.codec.key_bytes(), report_codec)?
+    let names = store.declare_table(mut d, "names", std.codec.key_bytes(), std.codec.of_u32())?
     Ok(Tables(captains: store.finish(mut d, take captains)?, rings: store.finish(mut d,
-        take rings)?, serial: take serial, reports: store.finish(mut d, take reports)?))
+        take rings)?, serial: take serial, names: store.finish(mut d, take names)?))
 }
 
 pub fn service(caller: runner.Caller) -> bool {
     caller.issuer == 2 && caller.subject == b"fleet.world"
+}
+
+// The device keeps 256 random bits. Only the digest identifies it in the Place.
+pub fn device(token: Bytes) -> Option[runner.Caller] {
+    if list.len(token) != 64 {
+        return None
+    }
+    let Some(raw) = std.hex.decode(token) else {
+        return None
+    }
+    let digest = std.sha256.hash(raw)
+    let mut subject = std.http.copy_bytes(b"device/")
+    let mut fingerprint: Bytes = list.with_capacity(32)
+    for byte in digest {
+        list.push(mut fingerprint, byte)
+    }
+    std.base64.encode(fingerprint, mut subject)
+    Some(store.Caller(issuer: 2, subject: take subject))
 }
 
 pub fn captain(caller: runner.Caller) -> bool {
@@ -58,20 +63,30 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
         return Error(Forbidden)
     }
     match take request {
-        Attach(take owner, recovering) => {
+        Attach(take owner, take chosen, recovering) => {
             if list.len(owner) == 0 || owner == b"fleet.world" {
                 return Error(Invalid)
             }
             let mut current = match store.fetch(tx, tables.captains, owner) ?=> |_| Storage {
                 Some(previous) => previous,
                 None => {
+                    let Some(take name) = take chosen else {
+                        return Error(Invalid)
+                    }
+                    let Some(take key) = names.key(name) else {
+                        return Error(Invalid)
+                    }
+                    if let Some(_) = store.fetch(tx, tables.names, key) ?=> |_| Storage {
+                        return Error(NameTaken)
+                    }
                     let next = match store.cell_fetch(tx, tables.serial) ?=> |_| Storage {
                         Some(id) => id + 1,
                         None => 1,
                     }
                     store.cell_set(mut tx, tables.serial, next) ?=> |_| Storage
+                    store.put(mut tx, tables.names, key, next) ?=> |_| Storage
                     Ownership(ship: next, generation: 0, last_safe: None, occupied: None,
-                        blocked: list.new(), last_report: 0)
+                        name: take name)
                 },
             }
             if recovering && current.occupied == None {
@@ -86,46 +101,6 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
             current.generation += 1
             store.put(mut tx, tables.captains, owner, current) ?=> |_| Storage
             Ok(current)
-        },
-        Block(take owner, gen, other) => {
-            let Some(prior) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {
-                return Error(Stale)
-            }
-            let mut current: Ownership = clone(prior)
-            if current.generation != gen || current.ship == other {
-                return Error(Stale)
-            }
-            if !list.contains(current.blocked, other) {
-                if list.len(current.blocked) >= 256 {
-                    return Error(Occupied)
-                }
-                list.push(mut current.blocked, other)
-                store.put(mut tx, tables.captains, owner, current) ?=> |_| Storage
-            }
-            Ok(take current)
-        },
-        FileReport(take owner, gen, take report) => {
-            let Some(prior) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {
-                return Error(Stale)
-            }
-            let mut current: Ownership = clone(prior)
-            if current.generation != gen || current.ship != report.reporter {
-                return Error(Stale)
-            }
-            let codec: std.codec.Codec[(u32, u32, u64, u64, u64)] = std.codec.of()
-            let mut key: Bytes = list.new()
-            std.codec.encode(codec, (report.reporter, report.publisher, report.generation,
-                report.admission, report.publication), mut key) ?=> |_| Invalid
-            if let Some(_) = store.fetch(tx, tables.reports, key) ?=> |_| Storage {
-                return Ok(take current)
-            }
-            if report.time_ms < current.last_report + 10000 {
-                return Error(Occupied)
-            }
-            store.put(mut tx, tables.reports, key, report) ?=> |_| Storage
-            current.last_report = report.time_ms
-            store.put(mut tx, tables.captains, owner, current) ?=> |_| Storage
-            Ok(take current)
         },
         Berth(take owner, ship, gen, ring) => {
             let Some(previous) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {

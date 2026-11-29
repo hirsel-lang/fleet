@@ -32,7 +32,7 @@ SETUP = """
     canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh';
     document.body.replaceChildren(canvas);
     window.sea = createHarbourView(canvas, { reducedMotion: true });
-    window.session = await HarbourSession.open({ credential: () => args[0] });
+    window.session = await HarbourSession.open({ name: "South" });
     window.own = f => f.fleet.find(s => s.hull.id === f.ship);
     window.helm = (turn, anchored) => session.intent({Steer: {turn, sheet: -1, anchored}});
     window.samples = [];
@@ -77,7 +77,6 @@ def click(chrome):
 
 def check(args):
     results = {}
-    token = (args.ocean_dir / "ocean-config" / "south.jwt").read_text().strip()
     args.evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
         path = Path(scratch)
@@ -94,7 +93,7 @@ def check(args):
         assert links == [f"https://github.com/hirsel-lang/fleet/releases/tag/{RELEASE['release']}"]
 
         # 1. Nothing plays before a gesture; the sailing theme plays after it.
-        before = chrome.guest(SETUP, token)
+        before = chrome.guest(SETUP)
         time.sleep(1.5)
         idle = chrome.guest("return { started: __fleetAudio.started, gains: __fleetAudio.gains(),"
                             " media: document.querySelectorAll('audio').length }")
@@ -189,7 +188,7 @@ def check(args):
         assert saved["gains"]["master"] < 0.01
         chrome.guest("clearInterval(pump); await session.close(); sea.dispose()")
         chrome.go(origin + "/licenses")
-        reloaded = chrome.guest(SETUP, token)
+        reloaded = chrome.guest(SETUP)
         assert reloaded["isolated"] is True and reloaded["started"] is False
         assert reloaded["settings"] == saved["settings"]
         ui = chrome.guest("""const b = document.querySelector('.fs-panel');

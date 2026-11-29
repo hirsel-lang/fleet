@@ -12,8 +12,8 @@ pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[()
     runner.granted(mut entries, code.describe(open), 65536, runner.DEFAULT_STEPS)
 }
 
-pub fn open(grant: Grant, caller: runner.Caller, take input: ()) -> Result[Result[peers.Opened,
-    berths.Refusal], Capacity] waits {
+pub fn open(grant: Grant, caller: runner.Caller, take name: Option[String]) -> Result[Result[
+    peers.Opened, berths.Refusal], Capacity] waits {
     let Opening(to) = view grant else {
         return Ok(Error(Forbidden))
     }
@@ -22,7 +22,7 @@ pub fn open(grant: Grant, caller: runner.Caller, take input: ()) -> Result[Resul
     }
     let (reply, result): (Sender[Result[peers.Opened, berths.Refusal]], Receiver[Result[
         peers.Opened, berths.Refusal]]) = channel.new(1)
-    if let Error(_) = channel.try_send(to, peers.Request(caller: clone(caller),
+    if let Error(_) = channel.try_send(to, peers.Request(caller: clone(caller), name: take name,
         reply: take reply)) {
         return Ok(Error(Occupied))
     }
@@ -102,9 +102,9 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let world = task.spawn(tasks, bytes 134217728, peers.Job(env: take env,
             opens: take requests, stop: take stop, drained: take drain, seed: 8004,
-            vetted: match std.file.read_bounded(config, "stage-subject", 256) {
-            Ok(take name) => take name,
-            Error(_) => b""
+            cap: match std.file.read_string_bounded(config, "ocean-cap", 16) {
+            Ok(n) => int.parse(std.string.trim_ascii(n)) ?=> |_| Usage(Exit(status: 64)),
+            Error(_) => ocean_route.CAPACITY,
         }), peers.run)
         let host = task.spawn(tasks, bytes 1342177280, Host(place: take place, stop: take drained,
             errors), run_host)
@@ -117,6 +117,9 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
 fn verify(grant: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
     let Binding(key) = view grant else {
         return Error(Rejected)
+    }
+    if let Some(caller) = berths.device(credential) {
+        return Ok(runner.BoundCaller(caller: take caller, expires_at_ms: None))
     }
     jwtbind.bind(key, credential)
 }

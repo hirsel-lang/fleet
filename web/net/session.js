@@ -1,9 +1,10 @@
 import { loadPrediction } from './prediction.js';
 
 class Refused extends Error {
-  constructor(status) {
+  constructor(status, ahead) {
     super(`Harbour request refused (HTTP ${status})`);
     this.status = status;
+    this.ahead = ahead;
   }
 }
 
@@ -11,28 +12,38 @@ async function post(url, link, packet, limit = 4096) {
   const body = JSON.stringify(packet);
   if (new TextEncoder().encode(body).length > limit) throw new RangeError(`Harbour packet exceeds ${limit} bytes`);
   const reply = await fetch(url, {
-    method: 'POST', credentials: link.cookies, mode: 'same-origin', redirect: 'error', cache: 'no-store',
+    method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + link.token },
     body, signal: link.controller.signal,
   });
-  if (!reply.ok) throw new Refused(reply.status);
+  if (!reply.ok) throw new Refused(reply.status, reply.headers.get("Ocean-Queue-Ahead"));
   return reply.json();
 }
 
+async function deviceCredential() {
+  return navigator.locks.request('fleet-device', () => {
+    let secret = localStorage.getItem('fleet-device');
+    if (!secret) {
+      secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem('fleet-device', secret);
+    }
+    return secret;
+  });
+}
+
 export class HarbourSession {
-  static async open({ url = '/harbour/session', credential, onError, onFrame, onRetired, cookies = 'same-origin' } = {}) {
+  static async open({ url = '/ocean/session', name = null, onQueue, onError, onFrame, onRetired } = {}) {
     const endpoint = new URL(url, location.href);
     if (endpoint.origin !== location.origin) throw new Error('Harbour must share the page origin');
-    if (typeof credential !== 'function') throw new TypeError('A captain credential is required');
-    const session = new HarbourSession(endpoint, credential, await loadPrediction(), onError, onFrame, onRetired);
-    session.cookies = cookies;
+    const session = new HarbourSession(endpoint, name, onQueue, await loadPrediction(), onError, onFrame, onRetired);
     await session.reconnect();
     return session;
   }
 
-  constructor(url, credential, prediction, onError, onFrame, onRetired) {
+  constructor(url, name, onQueue, prediction, onError, onFrame, onRetired) {
     this.url = url;
-    this.credential = credential;
+    this.name = name;
+    this.onQueue = onQueue;
     this.prediction = prediction;
     this.onError = onError;
     this.onFrame = onFrame;
@@ -54,11 +65,21 @@ export class HarbourSession {
   async reconnect() {
     if (this.link?.opening) throw new Error('Already opening the harbour');
     this.detach();
-    const link = { opening: true, cookies: this.cookies, controller: new AbortController(), sequence: 0n };
+    const link = { opening: true, controller: new AbortController(), sequence: 0n };
     this.link = link;
     try {
-      link.token = await this.credential();
-      const frame = await post(this.url, link, 'Open');
+      link.token = await deviceCredential();
+      let frame;
+      while (this.link === link) {
+        try {
+          frame = await post(this.url, link, { Open: this.name });
+          break;
+        } catch (e) {
+          if (e.status !== 429 || e.ahead == null) throw e;
+          this.onQueue?.(Number(e.ahead));
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+      }
       if (this.link !== link) throw new Error('Harbour session closed');
       this.prediction.correct(frame);
       link.generation = frame.generation;
@@ -155,7 +176,7 @@ export class HarbourSession {
     const link = this.detach();
     if (link?.generation) {
       try {
-        await post(this.url, { token: link.token, cookies: link.cookies, controller: new AbortController() }, { Close: link.generation });
+        await post(this.url, { token: link.token, controller: new AbortController() }, { Close: link.generation });
       } catch (error) {
         if (error.status !== 409) throw error;
       }

@@ -1,9 +1,8 @@
 pub type Call: send {
     image: Policy,
-    action: Operation,
+    request: Request,
+    reply: Sender[Result[State, u16]],
 }
-
-pub type Operation: send = Exchange(Request, u8, Sender[Result[State, u16]]) | Apply(Sender[()])
 
 pub type Service: send {
     dial: runner.room_client.Dial,
@@ -14,8 +13,6 @@ type Subscription {
     sail: ocean.world.Sail,
     tier: u8,
     requested: u8,
-    ceiling: u8,
-    stage: bool,
     mid: Option[String],
     after: u64,
 }
@@ -26,15 +23,10 @@ type Seat {
     admission: u64,
     deadline: u64,
     publish: bool,
-    restricted: List[u32],
-    policy_tick: u64,
-    stage: Option[ocean.world.Sail],
     room: runner.room_client.Room[Bytes],
     service: Option[u32],
     ice: Option[Ice],
     slots: u8,
-    limit: u8,
-    offered: bool,
     version: u64,
     offer: Option[Offer],
     answered: bool,
@@ -150,24 +142,9 @@ fn retire(mut seats: List[Seat], index: u64) waits {
     let _ = runner.room_client.leave(take room)
 }
 
-fn staged(seats: List[Seat]) -> Option[ocean.world.Sail] {
-    for s in seats {
-        if let Some(stage) = s.stage {
-            if s.publication == Some(stage.publication) && s.admission == stage.admission {
-                return Some(stage)
-            }
-        }
-    }
-    None
-}
-
-fn publications(seats: List[Seat], viewer: u64) -> List[ocean.world.Sail] {
+fn publications(seats: List[Seat]) -> List[ocean.world.Sail] {
     let mut live: List[ocean.world.Sail] = list.new()
     for s in seats {
-        if list.contains(s.restricted, seats[viewer].ship) || list.contains(
-            seats[viewer].restricted, s.ship) {
-            continue
-        }
         if let Some(id) = s.publication {
             list.push(mut live, ocean.world.Sail(ship: s.ship, generation: s.generation,
                 admission: s.admission, publication: id))
@@ -192,8 +169,7 @@ fn hide(mut seat: Seat, i: u64) -> Result[(), u16] waits {
     Ok(())
 }
 
-fn refresh(mut seat: Seat, sea: Policy, stage_sail: Option[ocean.world.Sail], live: List[
-    ocean.world.Sail]) -> Result[(), u16] waits {
+fn refresh(mut seat: Seat, sea: Policy, live: List[ocean.world.Sail]) -> Result[(), u16] waits {
     let mut i = list.len(seat.watches)
     while i > 0 {
         i -= 1
@@ -202,12 +178,11 @@ fn refresh(mut seat: Seat, sea: Policy, stage_sail: Option[ocean.world.Sail], li
             hide(mut seat, i)?
             continue
         }
-        if !list.contains(live, sail) || seat.watches[i].stage && stage_sail != Some(sail) {
+        if !list.contains(live, sail) {
             hide(mut seat, i)?
             continue
         }
-        let layer = order.min(seat.watches[i].ceiling, order.max(distance_layer,
-            seat.watches[i].requested))
+        let layer = order.max(distance_layer, seat.watches[i].requested)
         if layer != seat.watches[i].tier {
             signal(mut seat, Target(sail.publication, Layer(encoding: layer, spatial: 0,
                 temporal: 255)))?
@@ -217,8 +192,8 @@ fn refresh(mut seat: Seat, sea: Policy, stage_sail: Option[ocean.world.Sail], li
     Ok(())
 }
 
-fn subscribe(mut seat: Seat, sail: ocean.world.Sail, stage: bool, sea: Policy, live: List[
-    ocean.world.Sail]) -> Result[(), u16] waits {
+fn subscribe(mut seat: Seat, sail: ocean.world.Sail, sea: Policy, live: List[ocean.world.Sail]) ->
+    Result[(), u16] waits {
     if sail.ship == seat.ship || !list.contains(live, sail) {
         return Error(403)
     }
@@ -231,27 +206,23 @@ fn subscribe(mut seat: Seat, sail: ocean.world.Sail, stage: bool, sea: Policy, l
     }
     signal(mut seat, Subscribe(sail.publication, Layer(encoding: layer, spatial: 0,
         temporal: 255)))?
-    list.push(mut seat.watches, Subscription(sail, tier: layer, requested: 0, ceiling: 2, stage,
-        mid: None, after: seat.version))
+    list.push(mut seat.watches, Subscription(sail, tier: layer, requested: 0, mid: None,
+        after: seat.version))
     Ok(())
 }
 
-fn act(mut seat: Seat, action: Action, sea: Policy, stage_sail: Option[ocean.world.Sail],
-    live: List[ocean.world.Sail]) -> Result[State, u16] waits {
+fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]) -> Result[State,
+    u16] waits {
     match action {
         Offer(text) => {
             let Some(count) = receive_slots(string.as_bytes(text), seat.publish) else {
                 return Error(422)
             }
-            if count > seat.limit {
-                return Error(422)
-            }
-            if seat.offered {
+            if seat.slots != 0 {
                 return Error(409)
             }
             signal(mut seat, Offer(1, clone(string.as_bytes(text))))?
             seat.slots = count
-            seat.offered = true
         },
         Answer(version, text) => {
             let pending = match view seat.offer {
@@ -264,35 +235,29 @@ fn act(mut seat: Seat, action: Action, sea: Policy, stage_sail: Option[ocean.wor
             signal(mut seat, Answer(version, clone(string.as_bytes(text))))?
             seat.offer = None
         },
-        WatchSail(sail) => {
-            subscribe(mut seat, sail, false, sea, live)?
-        },
-        WatchStage(sail) => {
-            if stage_sail != Some(sail) {
-                return Error(403)
-            }
-            subscribe(mut seat, sail, true, sea, live)?
-        },
         Pulse(requested) => {
             if list.len(requested) > int.widen(MAX_WATCHES) {
                 return Error(422)
             }
             for r in requested {
-                if r.layer > 2 || r.ceiling > 2 {
+                if r.layer > 2 {
                     return Error(422)
+                }
+            }
+            if seat.answered {
+                for sail in live {
+                    if list.len(seat.watches) >= int.widen(seat.slots) {
+                        break
+                    }
+                    if sail.ship != seat.ship && watching(seat, sail.publication) == None && tier(
+                        sea, seat.ship, sail.ship, false) != None {
+                        subscribe(mut seat, sail, sea, live)?
+                    }
                 }
             }
             for r in requested {
                 if let Some(i) = watching(seat, r.publication) {
                     seat.watches[i].requested = r.layer
-                    seat.watches[i].ceiling = r.ceiling
-                }
-            }
-        },
-        Hide(sail) => {
-            if let Some(i) = watching(seat, sail.publication) {
-                if seat.watches[i].sail == sail {
-                    hide(mut seat, i)?
                 }
             }
         },
@@ -309,19 +274,16 @@ fn act(mut seat: Seat, action: Action, sea: Policy, stage_sail: Option[ocean.wor
         list.push(mut watches, Watch(sail: w.sail, tier: w.tier, mid: clone(w.mid), after: w.after))
     }
     Ok(State(admission: seat.admission, ice: clone(seat.ice), answer: replace(mut seat.answer,
-        None), sails: take nearby, watches: take watches, limit: seat.limit, offer: clone(
+        None), sails: take nearby, watches: take watches, limit: MAX_WATCHES, offer: clone(
         seat.offer), own: match seat.publication {
         Some(id) => Some(ocean.world.Sail(ship: seat.ship, generation: seat.generation,
             admission: seat.admission, publication: id)),
         None => None
-    }, stage: match stage_sail {
-        Some(s) if list.contains(live, s) => Some(s),
-        _ => None
     }))
 }
 
 fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request, image: Policy,
-    sea: Policy, limit: u8, serial: u64, now: u64) -> Result[State, u16] waits {
+    sea: Policy, serial: u64, now: u64) -> Result[State, u16] waits {
     if image.generation != request.generation || !attached(sea, image.ship, request.generation) {
         return Error(409)
     }
@@ -331,7 +293,7 @@ fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request
             found = Some(i)
         }
     }
-    if let Join(publish, _) = request.action {
+    if let Join(publish) = request.action {
         if request.admission != 0 {
             return Error(409)
         }
@@ -345,21 +307,19 @@ fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request
             dial)) ?=> |_| 503u16
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
-            admission: serial, deadline: now + 5000000000, publish, restricted: clone(
-            image.restricted), policy_tick: image.tick, stage: None, room: take room, service: None,
-            ice: None, slots: 0, limit, offered: false, version: 0, offer: None, answered: false,
-            answer: None, publication: None, watches: list.new()))
+            admission: serial, deadline: now + 5000000000, publish, room: take room, service: None,
+            ice: None, slots: 0, version: 0, offer: None, answered: false, answer: None,
+            publication: None, watches: list.new()))
         found = Some(i)
     }
     let Some(i) = found else {
         return Error(409)
     }
-    if let Join(_, _) = request.action {} else if seats[i].admission != request.admission {
+    if let Join(_) = request.action {} else if seats[i].admission != request.admission {
         return Error(409)
     }
-    let live = publications(seats, i)
-    let stage = staged(seats)
-    let state = act(mut seats[i], request.action, sea, stage, live)?
+    let live = publications(seats)
+    let state = act(mut seats[i], request.action, sea, live)?
     if let Leave = request.action {
         retire(mut seats, i)
     } else {
@@ -377,17 +337,6 @@ pub fn serve(take service: Service) waits {
         let now = host.mono_ns(service.dial.clock)
         let call = channel.try_receive(service.calls)
         if let Ok(c) = view call {
-            for k in 0u64 .. list.len(seats) {
-                if seats[k].ship == c.image.ship && seats[k].generation == c.image.generation &&
-                    c.image.tick >= seats[k].policy_tick {
-                    seats[k].restricted = clone(c.image.restricted)
-                    seats[k].policy_tick = c.image.tick
-                    seats[k].stage = match c.image.stage {
-                        Some(s) if s.ship == seats[k].ship => Some(s),
-                        _ => None
-                    }
-                }
-            }
             let newer = now >= fresh || match view ocean {
                 Some(s) => c.image.tick > s.tick,
                 None => true
@@ -412,25 +361,16 @@ pub fn serve(take service: Service) waits {
             let mut j = list.len(seats)
             while j > 0 {
                 j -= 1
-                let stage = staged(seats)
-                let live = publications(seats, j)
-                if let Error(_) = refresh(mut seats[j], current, stage, live) {
+                let live = publications(seats)
+                if let Error(_) = refresh(mut seats[j], current, live) {
                     retire(mut seats, j)
                 }
             }
             if let Ok(take c) = take call {
-                let Call(image: take image, action: take operation) = take c
-                match take operation {
-                    Apply(take done) => {
-                        let _ = channel.try_send(done, ())
-                    },
-                    Exchange(take request, limit, take reply) => {
-                        serial += 1
-                        let answer = handle(mut seats, service.dial, request, image, current, limit,
-                            serial, now)
-                        let _ = channel.try_send(reply, take answer)
-                    }
-                }
+                serial += 1
+                let answer = handle(mut seats, service.dial, c.request, c.image, current, serial,
+                    now)
+                let _ = channel.try_send(c.reply, take answer)
                 continue
             }
         }

@@ -53,17 +53,15 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         },
         Error(_) => None,
     }
-    let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
-    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
-        media_to), calls: take boat_calls), serve_boats)
     let plan: scoped[view] fn() -> std.http.ConnectionPlan[Harbour, Receiver[mcp.server.Invocation[
         ocean.agents.Principal]]] = fn() -> std.http.ConnectionPlan[Harbour, Receiver[
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
+        if let Some(_) = view gateway {
+            state.browser = Some(BrowserSite(requests: channel.sender(requests), origin: clone(
+                origin), media: channel.sender(media_to)))
+        }
         if let Some(keys) = view verifier {
-            state.browser = Some(BrowserSite(private_dir, random, auth: ocean.agents.Params(
-                verifier: jwtbind.grant(keys), requests: channel.sender(requests)), origin: clone(
-                origin), media: channel.sender(media_to), boats: channel.sender(boats)))
             let params = ocean.agents.Params(verifier: jwtbind.grant(keys),
                 requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
@@ -82,7 +80,6 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     if let Some(take media_worker) = take gateway {
         let _ = std.task.cancel_join(take media_worker)
     }
-    let _ = std.task.cancel_join(take guests)
     let _ = std.task.cancel_join(take hub)
     let _ = std.task.cancel_join(take sessions)
     served

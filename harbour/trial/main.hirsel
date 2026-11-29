@@ -25,6 +25,8 @@ fn reason(problem: ocean.berths.Refusal) -> u8 {
         Stale => 3,
         Invalid => 4,
         Storage => 5,
+        NameTaken => 6,
+        Queued(_) => 7,
     }
 }
 
@@ -36,10 +38,10 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout
         net, clock, tasks, random)
     let token_a = std.file.read_bounded(config, "north.jwt", 8192) ?=> |_| bad
     let token_b = std.file.read_bounded(config, "south.jwt", 8192) ?=> |_| bad
-    let mut a = ocean.bridge.connect(ports, token_a) ?=> |problem| Exit(status: 10 + reason(
-        problem))
-    let mut b = ocean.bridge.connect(ports, token_b) ?=> |problem| Exit(status: 20 + reason(
-        problem))
+    let mut a = ocean.bridge.connect(ports, token_a, Some("North")) ?=> |problem| Exit(status: 10 +
+        reason(problem))
+    let mut b = ocean.bridge.connect(ports, token_b, Some("South")) ?=> |problem| Exit(status: 20 +
+        reason(problem))
     if !caught_up(mut a, clock, 0) || !caught_up(mut b, clock, 0) || a.ticket.ship ==
         b.ticket.ship || a.principal.subject == b.principal.subject {
         return Error(bad)
@@ -79,8 +81,8 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout
     }
     let old = b.ticket
     ocean.bridge.close(take b)
-    let mut again = ocean.bridge.connect(ports, token_b) ?=> |problem| Exit(status: 50 + reason(
-        problem))
+    let mut again = ocean.bridge.connect(ports, token_b, Some("South")) ?=> |problem| Exit(
+        status: 50 + reason(problem))
     if !caught_up(mut again, clock, 0) || again.ticket.ship != old.ship ||
         again.ticket.generation <= old.generation {
         return Error(bad)

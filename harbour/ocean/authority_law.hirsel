@@ -19,7 +19,7 @@ fn persist(mut db: store.Db, tables: berths.Tables, request: berths.Change) -> R
 fn provision(mut db: store.Db, caller: runner.Caller, tables: berths.Tables, mut sea: Ocean) ->
     Session waits {
     let (vessel, revision) = result.unwrap(persist(mut db, tables, Attach(clone(caller.subject),
-        true)))
+        Some(result.unwrap(string.from_utf8(clone(caller.subject)))), true)))
     result.unwrap(attach(mut sea, caller, vessel, revision))
 }
 

@@ -9,6 +9,7 @@ pub type Opened: codec + send {
 
 pub type Request: send {
     caller: runner.Caller,
+    name: Option[String],
     reply: Sender[Result[Opened, berths.Refusal]],
 }
 
@@ -35,7 +36,7 @@ pub type Job: send {
     stop: Receiver[()],
     drained: Sender[()],
     seed: u64,
-    vetted: Bytes,
+    cap: u64,
 }
 
 fn pump(take peer: Peer) waits {
@@ -162,8 +163,14 @@ type Connection {
     task: Task[()],
 }
 
+type Waiting {
+    owner: Bytes,
+    expires: u64
+}
+
 fn open_seat(mut sea: world.Ocean, mut link: Writer, env: Environment, caller: runner.Caller,
-    mut peers: List[Connection]) -> Result[Opened, berths.Refusal] waits {
+    mut peers: List[Connection], name: Option[String], cap: u64, mut queue: List[Waiting]) ->
+    Result[Opened, berths.Refusal] waits {
     if !berths.captain(caller) {
         return Error(Forbidden)
     }
@@ -173,10 +180,33 @@ fn open_seat(mut sea: world.Ocean, mut link: Writer, env: Environment, caller: r
             old = Some(i)
         }
     }
-    if old == None && list.len(sea.seats) >= 12 {
-        return Error(Occupied)
+    if old == None {
+        let now = host.mono_ns(env.clock)
+        list.retain(mut queue, scoped fn(w: Waiting) -> bool {
+            w.expires > now
+        })
+        let mut place = list.len(queue)
+        for i in 0u64 .. list.len(queue) {
+            if queue[i].owner == caller.subject {
+                place = i
+                break
+            }
+        }
+        if place != 0 || list.len(sea.seats) >= cap {
+            if place == list.len(queue) {
+                list.push(mut queue, Waiting(owner: clone(caller.subject), expires: now +
+                    15000000000))
+            } else {
+                queue[place].expires = now + 15000000000
+            }
+            return Error(Queued(int.narrow(place)))
+        }
+        if list.len(queue) > 0 {
+            let _ = list.remove(mut queue, 0)
+        }
     }
-    let (vessel, revision) = persist(mut link, env, Attach(clone(caller.subject), old == None))?
+    let (vessel, revision) = persist(mut link, env, Attach(clone(caller.subject), clone(name),
+        old == None))?
     let session = world.attach(mut sea, caller, vessel, revision)?
     if let Some(i) = old {
         for p in 0u64 .. list.len(peers) {
@@ -202,10 +232,10 @@ fn open_seat(mut sea: world.Ocean, mut link: Writer, env: Environment, caller: r
 }
 
 pub fn run(take job: Job) waits {
-    let Job(env: take env, opens: take opens, stop: take stop, drained: take drained, seed,
-        vetted: take vetted) = take job
+    let Job(env: take env, opens: take opens, stop: take stop, drained: take drained, seed, cap) =
+        take job
     let mut ocean = world.ocean(seed)
-    ocean.vetted = take vetted
+    let mut queue: List[Waiting] = list.new()
     let mut peers: List[Connection] = list.new()
     let mut active: Option[Writer] = None
     let mut resume: Option[runner.wire_client.Resume] = None
@@ -271,10 +301,10 @@ pub fn run(take job: Job) waits {
         }
         if let Some(mut link) = active {
             if let Ok(take request) = channel.try_receive(opens) {
-                let result = open_seat(mut ocean, mut link, env, request.caller, mut peers)
+                let result = open_seat(mut ocean, mut link, env, request.caller, mut peers,
+                    request.name, cap, mut queue)
                 let _ = channel.try_send(request.reply, take result)
             }
-            ocean.wall_ms = host.wall_ms(env.clock)
             world.advance(mut ocean, scoped fn(request: berths.Change) -> Result[(berths.Ownership,
                 u64), berths.Refusal] waits {
                 persist(mut link, env, request)
