@@ -1,0 +1,31 @@
+FROM ubuntu:24.04 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates clang gcc git libc6-dev lld && rm -rf /var/lib/apt/lists/*
+COPY toolchain/ /opt/hirsel/
+ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2
+WORKDIR /srv/fleet
+COPY source/ ./
+RUN mkdir -p ocean-config ocean-volume web vm/dist
+RUN mkdir -p bin && \
+    hirsel build harbour/ocean --locked -o bin/ocean
+RUN hirsel build harbour/sfu --locked -o bin/sfu --dir ocean-config \
+      --grant Clock --grant Tasks --grant Random --grant Stdout \
+      --grant 'Net=Connect 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 18005-18005;Listen 0.0.0.0/0 13478-13478;UdpBind 0.0.0.0/0 1-65535;UdpSend 0.0.0.0/0 1-65535' \
+      --set build.root_limit=1610612736
+RUN hirsel build harbour --locked -o bin/harbour --dir web --dir vm/dist --dir ocean-config \
+      --grant Clock --grant Tasks --grant Random --grant Stdout \
+      --grant 'Net=Listen 127.0.0.1/32 8080-8080;Connect 127.0.0.1/32 18004-18005' \
+      --set build.root_limit=536870912
+
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends nginx openssl python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home fleet
+WORKDIR /srv/fleet
+COPY --from=build /srv/fleet/bin/ bin/
+COPY runtime/web/ web/
+COPY runtime/dist/ vm/dist/
+COPY runtime/nginx.conf /etc/nginx/fleet.conf
+COPY runtime/start.py runtime/invites.py bin/
+RUN mkdir ocean-config ocean-volume
+ENTRYPOINT ["python3", "-E", "/srv/fleet/bin/start.py"]

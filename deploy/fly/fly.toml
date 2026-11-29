@@ -1,0 +1,51 @@
+app = "hirsel-fleet"
+primary_region = "fra"
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[env]
+  PUBLIC_HOST = "fleet.hirsel.ai"
+  PUBLIC_IPV4 = "37.16.18.194"
+
+[mounts]
+  source = "fleet_store"
+  destination = "/srv/fleet/ocean-volume"
+
+[http_service]
+  internal_port = 8081
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/licenses"
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "30s"
+
+[[services]]
+  protocol = "udp"
+  internal_port = 17810
+
+  [[services.ports]]
+    port = 17810
+
+[[services]]
+  protocol = "udp"
+  internal_port = 13478
+
+  [[services.ports]]
+    port = 13478
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 13478
+
+  [[services.ports]]
+    port = 13478
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 2
+  memory = "4gb"

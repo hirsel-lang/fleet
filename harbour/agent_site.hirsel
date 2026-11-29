@@ -23,8 +23,12 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         },
         Error(_) => None,
     }
-    let mut origin = string.from("http://127.0.0.1:")
-    string.push_u64(mut origin, int.widen(port))
+    let mut loopback = string.from("http://127.0.0.1:")
+    string.push_u64(mut loopback, int.widen(port))
+    let origin = match std.file.read_string_bounded(private_dir, "origin", 512) {
+        Ok(take external) => take external,
+        Error(_) => take loopback,
+    }
     let mut origins: List[String] = list.new()
     list.push(mut origins, clone(origin))
     let server = arc.new(mcp.server.Server(identity: mcp.rpc.Identity(name: "Fleet Harbour",
