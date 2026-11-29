@@ -72,7 +72,10 @@ def main():
                 assert b.evaluate("""
                     const log = document.querySelector('aside').getBoundingClientRect();
                     const view = document.querySelector('#harbour').getBoundingClientRect();
-                    return (log.top >= view.bottom || log.left >= view.right) &&
+                    const gear = document.querySelector('.fs-gear').getBoundingClientRect();
+                    return (log.top >= view.bottom || log.right <= view.left) &&
+                      (log.top >= 60 || log.right <= innerWidth - 60) &&
+                      gear.left >= innerWidth - 60 && gear.bottom <= 60 &&
                       document.documentElement.scrollWidth === innerWidth;
                 """), width
             if i == 1:
@@ -88,6 +91,9 @@ def main():
             except Exception:
                 print('join status', b.evaluate("return document.querySelector('#status').textContent"), flush=True)
                 raise
+            b.evaluate("document.querySelector('.fs-gear').click()")
+            assert b.evaluate("return document.querySelector('.fs-captain dd').textContent") == name
+            b.evaluate("document.querySelector('.fs-close').click()")
             browsers.append(b)
             print('joined', name, b.evaluate('return image.ship'), flush=True)
         ships = []

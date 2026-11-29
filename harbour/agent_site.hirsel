@@ -10,19 +10,6 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     random: Random, take cfg: std.http.Config, take routing: std.router.Router[Harbour],
     make: scoped[view] fn() -> Harbour, config: Dir, private_dir: Dir, port: u16) -> Result[(),
     std.http.ServeError] waits {
-    // Only the issuer's public key set belongs in the harbour distribution directory.
-    let verifier: Option[jwtbind.Verifier] = match std.file.read_string_bounded(config,
-        "harbour-jwks.json", 65536) {
-        Ok(take keys) => {
-            let issuer = jwtbind.issuer_defaults("fleet.harbour", "ocean", 2, std.jwt.allow(EdDsa))
-            match jwtbind.verifier(take issuer, Static(take keys), net, System, clock, random,
-                tasks) {
-                Ok(take seeded) => Some(take seeded),
-                Error(_) => None,
-            }
-        },
-        Error(_) => None,
-    }
     let mut loopback = string.from("http://127.0.0.1:")
     string.push_u64(mut loopback, int.widen(port))
     let origin = match std.file.read_string_bounded(private_dir, "origin", 512) {
@@ -60,10 +47,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         if let Some(_) = view gateway {
             state.browser = Some(BrowserSite(requests: channel.sender(requests), origin: clone(
                 origin), media: channel.sender(media_to)))
-        }
-        if let Some(keys) = view verifier {
-            let params = ocean.agents.Params(verifier: jwtbind.grant(keys),
-                requests: channel.sender(requests))
+            let params = ocean.agents.Params(requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
                 mcp.server.connection(server, registry, take params, ocean.agents.verify)
             state.agent = Some(take endpoint)

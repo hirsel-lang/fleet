@@ -64,9 +64,11 @@ with path.open("w") as out:
         ("PAIRS", sorted(pairs), 64), ("COMPOSED", [pairs[k] for k in sorted(pairs)], 32),
     ]:
         values = list(items)
+        if name != "DECOMPS":
+            out.write("\n")
         if name in ("DECOMPS", "MARKS", "PAIRS"):
-            out.write(f"const {name}_COUNT: u64 = {len(values)}\n")
+            out.write(f"const {name}_COUNT: u64 = {len(values)}\n\n")
         out.write(f"const {name}: Inline[u{width}, {len(values)}] =[\n")
-        for i in range(0, len(values), 12):
-            out.write("    " + ", ".join(str(v) for v in values[i:i+12]) + ",\n")
+        for value in values:
+            out.write(f"    {value},\n")
         out.write("]\n")

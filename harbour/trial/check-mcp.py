@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -63,6 +64,13 @@ class Captain:
 
 
 def check(url, first, second):
+    origin = urlsplit(url)._replace(path="", query="", fragment="").geturl()
+    for credential, name in ((first, "North"), (second, "South")):
+        claim = Request(origin + "/ocean/session", data=json.dumps({"Open": name}).encode(),
+                        headers={"Origin": origin, "Content-Type": "application/json",
+                                 "Authorization": "Bearer " + credential.read_text().strip()})
+        with urlopen(claim, timeout=20) as reply:
+            assert reply.status == 200
     north = Captain(url, first)
     listed = north.request("tools/list", {})
     assert {row["name"] for row in listed["tools"]} == {"observe", "helm", "trim", "follow", "moor"}

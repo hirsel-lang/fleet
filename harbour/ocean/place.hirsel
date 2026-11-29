@@ -121,5 +121,9 @@ fn verify(grant: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.
     if let Some(caller) = berths.device(credential) {
         return Ok(runner.BoundCaller(caller: take caller, expires_at_ms: None))
     }
-    jwtbind.bind(key, credential)
+    let verified = jwtbind.bind(key, credential)?
+    if !berths.service(verified.caller) {
+        return Error(Rejected)
+    }
+    Ok(take verified)
 }

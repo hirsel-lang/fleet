@@ -1,5 +1,4 @@
 pub type Params: send {
-    verifier: jwtbind.Grant,
     requests: Sender[Call],
 }
 
@@ -29,14 +28,11 @@ pub fn verify(token: Option[String], app: Params) -> Option[Principal] {
         return None
     }
     let credential = string.as_bytes(text)
-    let Ok(verified) = jwtbind.bind(app.verifier, credential) else {
+    let Some(who) = berths.device(credential) else {
         return None
     }
-    if !berths.captain(verified.caller) {
-        return None
-    }
-    Some(Principal(token: clone(credential), captain: clone(verified.caller.subject),
-        requests: channel.sender(app.requests)))
+    Some(Principal(token: clone(credential), captain: clone(who.subject), requests: channel.sender(
+        app.requests)))
 }
 
 type ObserveArgs: codec + send {}
@@ -199,7 +195,7 @@ fn dispatch(mut session: bridge.Membership, image: world.Snapshot, ask: Call, fr
 fn opening_name(call: Call) -> Option[String] {
     match view call.operation {
         Open(name) => clone(name),
-        _ => Some(result.unwrap(string.from_utf8(clone(call.captain)))),
+        _ => None,
     }
 }
 
