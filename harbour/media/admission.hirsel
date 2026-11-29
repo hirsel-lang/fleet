@@ -29,6 +29,7 @@ pub type Ice: codec + send {
 pub type LayerRequest: codec + send {
     publication: u64,
     layer: u8,
+    ceiling: u8,
 }
 
 pub type Offer: codec + send {
@@ -36,8 +37,10 @@ pub type Offer: codec + send {
     sdp: String,
 }
 
-pub type Action: codec + send = Join(bool) | Offer(String) | Answer(u64, String) | Pulse(List[
-    LayerRequest]) | Leave
+pub type Device: codec + send = Desktop | Phone | Measurement
+
+pub type Action: codec + send = Join(bool, Device) | Offer(String) | Answer(u64, String) | Pulse(
+    List[LayerRequest]) | Leave
 
 pub type Request: codec + send {
     generation: u64,
@@ -154,7 +157,7 @@ fn receive_slots(text: Bytes, publish: bool) -> Option[u8] {
             _ => return None,
         }
     }
-    if receives == 0 || receives > MAX_WATCHES || sends != (if publish {
+    if receives == 0 && !publish || receives > MAX_WATCHES || sends != (if publish {
         1u8
     } else {
         0u8

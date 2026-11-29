@@ -34,7 +34,7 @@ def service_credentials(config, public, owner):
             audience = "ocean" if name == "world" else "fleet.media"
             token = sign(key, local["kid"], "fleet." + name, audience, 3600)
             write_private(config, name + ".jwt", token.encode(), owner)
-        prepare_measurement(config, key, local["kid"], [*public, local], owner)
+        prepare_measurement(config, owner)
 
 
 def terminate(processes):
@@ -75,7 +75,7 @@ def main():
     try:
         public = json.loads(keys)["keys"]
         if not isinstance(public, list) or not public:
-            sys.exit("FLEET_JWKS must contain the public invite verification keys")
+            sys.exit("FLEET_JWKS must contain the public operator verification keys")
     except (ValueError, KeyError, TypeError):
         sys.exit("FLEET_JWKS must be a public JWKS")
 

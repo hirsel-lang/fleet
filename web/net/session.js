@@ -12,7 +12,7 @@ async function post(url, link, packet, limit = 4096) {
   const body = JSON.stringify(packet);
   if (new TextEncoder().encode(body).length > limit) throw new RangeError(`Harbour packet exceeds ${limit} bytes`);
   const reply = await fetch(url, {
-    method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+    method: 'POST', credentials: link.cookies, mode: 'same-origin', redirect: 'error', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + link.token },
     body, signal: link.controller.signal,
   });
@@ -32,10 +32,12 @@ async function deviceCredential() {
 }
 
 export class HarbourSession {
-  static async open({ url = '/ocean/session', name = null, onQueue, onError, onFrame, onRetired } = {}) {
+  static async open({ url = '/ocean/session', name = null, credential = deviceCredential, cookies = 'same-origin', onQueue, onError, onFrame, onRetired } = {}) {
     const endpoint = new URL(url, location.href);
     if (endpoint.origin !== location.origin) throw new Error('Harbour must share the page origin');
     const session = new HarbourSession(endpoint, name, onQueue, await loadPrediction(), onError, onFrame, onRetired);
+    session.credential = credential;
+    session.cookies = cookies;
     await session.reconnect();
     return session;
   }
@@ -65,10 +67,10 @@ export class HarbourSession {
   async reconnect() {
     if (this.link?.opening) throw new Error('Already opening the harbour');
     this.detach();
-    const link = { opening: true, controller: new AbortController(), sequence: 0n };
+    const link = { opening: true, cookies: this.cookies, controller: new AbortController(), sequence: 0n };
     this.link = link;
     try {
-      link.token = await deviceCredential();
+      link.token = await this.credential();
       let frame;
       while (this.link === link) {
         try {
@@ -176,7 +178,7 @@ export class HarbourSession {
     const link = this.detach();
     if (link?.generation) {
       try {
-        await post(this.url, { token: link.token, controller: new AbortController() }, { Close: link.generation });
+        await post(this.url, { token: link.token, cookies: link.cookies, controller: new AbortController() }, { Close: link.generation });
       } catch (error) {
         if (error.status !== 409) throw error;
       }

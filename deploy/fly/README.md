@@ -32,3 +32,10 @@ The public page asks first-time captains for a name. Nearby screens stream
 automatically. Issue an operator credential with `issuer.py --key
 /private/issuer.pem owner /private/operator.jwt`. The operator credential
 expires in one hour. The `/licenses` page links to the matching VM sources.
+
+Captains can open `/measure` after claiming a name. Signed records in
+`ocean-volume/harbour-private/measure-results` include the captain and
+device class. Set `FLEET_REFERENCE_CAPTAINS` in fly.toml to a JSON array
+of display names. The harbour and `python3 measure/report.py PRIVATE_DIR`
+use records whose captain matches a listed name. The default list is
+`["Sam"]`. Software-rendered measurements are recorded under `PROXY`.

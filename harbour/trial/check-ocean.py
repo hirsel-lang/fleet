@@ -78,6 +78,8 @@ def main():
                       gear.left >= innerWidth - 60 && gear.bottom <= 60 &&
                       document.documentElement.scrollWidth === innerWidth;
                 """), width
+            b.call('POST', '/goog/cdp/execute', {'cmd': 'Emulation.setDeviceMetricsOverride',
+                   'params': {'width': 640, 'height': 480, 'deviceScaleFactor': 1, 'mobile': False}})
             if i == 1:
                 for duplicate in (names[0], names[0].swapcase(), names[0].replace('F','Ｆ')):
                     submit(b, duplicate)

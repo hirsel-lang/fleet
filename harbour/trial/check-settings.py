@@ -17,7 +17,7 @@ SIZES = [("phone", 360, 780, 2, True), ("tablet", 768, 1024, 2, True), ("desktop
 
 # Every visible control must be the topmost element at its own centre (nothing covers it), and
 # the gear and the open panel must not intersect any other visible HUD control. Intersections
-# with the invite page's entry panel (`aside`, owned by the start flow) are reported apart.
+# with the captain entry panel are recorded separately.
 LAYOUT = """
     const root = document.querySelector('.fs-root');
     const panel = root.querySelector('.fs-panel');
@@ -120,7 +120,7 @@ def check(args):
             chrome.screenshot(shots / f"{name}-open.png")
             results["layout"][name] = {"closed": closed, "open": opened}
             for state in (closed, opened):
-                assert not state["covered"] and not state["clash"] and not state["scroll"], (name, state)
+                assert not state["page_clash"] and not state["covered"] and not state["clash"] and not state["scroll"], (name, state)
             assert opened["open"] and not closed["open"]
             print(f"{name} {width}px: gear {closed['rect']}, panel {opened['rect']}, nothing covered."
                   + (f" Gear meets the start flow's entry panel: {closed['page_clash']}" if closed["page_clash"] else ""),
@@ -179,8 +179,9 @@ def check(args):
         # 4. Volume and quality apply at once and survive a reload.
         before = chrome.guest("return { w: document.querySelector('canvas').width, dpr: devicePixelRatio }")
         metrics(chrome, 1280, 800, 2, False)
-        time.sleep(0.5)
-        high = chrome.guest("return document.querySelector('canvas').width")
+        # The automatic default can be Low on a two-core device.
+        chrome.evaluate("document.querySelector('.fs-seg input[value=high]').click()")
+        high = chrome.wait_js("devicePixelRatio === 2 && document.querySelector('canvas').width === 2560 && 2560")
         chrome.guest("""
             const [music, fx] = document.querySelectorAll('.fs-panel input[type=range]');
             music.value = '0.25'; music.dispatchEvent(new Event('input', { bubbles: true }));

@@ -1,18 +1,11 @@
 # Device sail caps
 
-The ocean admits up to eight remote sails on one peer connection. Other ships show pennants. The server advertises its provisional limit when the viewer joins. [Admission limit](../harbour/media/admission.hirsel)
+The provisional limit is eight remote sails. A measured class uses the lowest cap recorded by a configured reference captain for that class. Software GL runs are listed separately.
 
-| Device class | Measured remote-sail cap |
-| --- | --- |
-| Apple Silicon Mac with integrated GPU | UNMEASURED |
-| Chrome mobile emulation with 4× CPU throttle (PROXY) | UNMEASURED (PROXY) |
-| Real phone | UNMEASURED |
+| Device class | Frame p95 target | Remote sail cap |
+| --- | ---: | ---: |
+| desktop | 16.7 ms | UNMEASURED |
+| phone | 33.3 ms | UNMEASURED |
+| PROXY | by device class | UNMEASURED |
 
-Daytona could not provision the Mac for this run. Qualification requires 32 hulls, a local VM publishing a framebuffer terminal through the SFU, and a hidden tab returned to the foreground. The p95 frame-time targets are 16.7 ms on desktop and 33.3 ms on the phone proxy, with no memory-driven tab reload in either case.
-
-The ocean admits nine ships by default. On a Fly shared-cpu-2x Machine with
-4 GiB RAM, 12 moving ships sustained a median 29.90 observed ticks/s over 20 s.
-Each device polled snapshots and changed helm once per second. This measures
-the world and its private Rooms. The nine-ship limit also fits one publisher
-and eight remote screens per viewer. Operators can exercise smaller queues by
-writing the desired ship count to `ocean-config/ocean-cap` before startup.
+A named captain runs [/measure](https://fleet.hirsel.ai/measure) with a scrolling Linux terminal and 32 rendered hulls. The viewer publishes while decoding distinct VP8 tracks through the SFU. The same device also encodes the test publishers. The eight-track mix is two near, four mid and two far.

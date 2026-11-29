@@ -85,7 +85,7 @@ The ocean, SFU and harbour run on the same host. Create the private
 [the ocean instructions](harbour/ocean/README.md). Keep `world.jwt` in
 the private directory. Use the same issuer to sign two service credentials
 with audience `fleet.media`. Put subject `fleet.gateway` in `gateway.jwt`
-and subject `fleet.sfu` in `sfu.jwt`. Only the public verification keys go in `vm/dist`.
+and subject `fleet.sfu` in `sfu.jwt`.
 Build and run the three programs from the Fleet checkout:
 
 ```sh

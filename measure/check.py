@@ -1,4 +1,4 @@
-"""Drive the owner page through one complete software-GL run on an isolated harbour."""
+"""Drive the captain measurement page through one complete software-GL run on an isolated harbour."""
 import json
 import os
 import pwd
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / 'deploy' / 'fly'))
-from invites import compact, new_key, public_jwk, sign
+from issuer import compact, new_key, public_jwk, sign
 from install import provision as prepare_measurement
 from report import verify
 sys.path.insert(0, str(ROOT / 'vm'))
@@ -47,7 +47,7 @@ def main():
             return sign(key, jwk['kid'], name, audience, 3600)
         for name in ('world', 'gateway', 'sfu'):
             (config / (name + '.jwt')).write_text(ticket('fleet.' + name, 'ocean' if name == 'world' else 'fleet.media'))
-        prepare_measurement(config, key, jwk['kid'], [jwk], pwd.getpwuid(os.getuid()))
+        prepare_measurement(config, pwd.getpwuid(os.getuid()))
         private = volume / 'harbour-private'
         ocean = subprocess.Popen([ROOT / '.local/ocean'], cwd=ROOT, stdout=subprocess.DEVNULL)
         def stop():
@@ -67,34 +67,35 @@ def main():
         c.call('POST', '/timeouts', {'script': 360000})
         origin = f'http://127.0.0.1:{port}'
         c.go(origin + '/net/session.js')
-        def login(name):
-            return c.guest("""const {HarbourSession} = await import('/net/session.js');
-                const session = await HarbourSession.open({credential: () => args[0]});
-                await session.close();""", ticket(name))
-        login('Visitor')
         refusals = c.guest("""return await Promise.all(['/measure','/measure/run.js','/measure/setup'].map(async u => (await fetch(u)).status))""")
-        print('Non-owner page, publisher code and setup:', refusals, flush=True)
         assert refusals == [403] * 3, refusals
-        login('Sam')
+        c.guest("""const {HarbourSession} = await import('/net/session.js');
+            const session = await HarbourSession.open({name:'Visitor'});
+            await session.close();""")
+        allowed = c.guest("""return (await (await fetch('/measure/setup')).json()).captain""")
+        assert allowed == 'Visitor', allowed
         tampered = c.guest("""const {run} = await (await fetch('/measure/setup')).json();
             return (await fetch('/measure/result', {method:'POST', body:'{}',headers:{'X-Measure-Run':run,'X-Measure-Signature':'0'.repeat(64)}})).status""")
         assert tampered == 403
         # Exercise a capped class on this disposable server. This fixture is never
         # included in the signed measurements or hardware report.
         fixture = private / 'measure-results' / 'phone-1-admission-fixture.json'
-        fixture.write_text('{}')
+        fixture.write_text(json.dumps({'scope':'phone', 'device':'phone', 'captain':'Sam', 'cap':1, 'details':'{}'}))
+        other = private / 'measure-results' / 'phone-0-nonreference-fixture.json'
+        other.write_text(json.dumps({'scope':'phone', 'device':'phone', 'captain':'Visitor', 'cap':0, 'details':'{}'}))
         try:
             admission = c.guest("""
               const {HarbourSession} = await import('/net/session.js');
-              const s = await HarbourSession.open({credential: () => args[0], cookies:'omit'});
+              const s = await HarbourSession.open({cookies:'omit'});
               let seat;
               const pc = new RTCPeerConnection();
               const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter(
                 c => ['video/vp8','video/rtx'].includes(c.mimeType.toLowerCase()));
               try {
-                let forbidden = 0, over = 0;
-                try { await s.media('0',{Join:[false,'Measurement']}); }
-                catch (e) { forbidden = e.status; }
+                let over = 0;
+                seat = await s.media('0',{Join:[false,'Measurement']});
+                const measurement = seat.limit;
+                await s.media(seat.admission,'Leave');
                 seat = await s.media('0',{Join:[false,'Desktop']});
                 const desktop = seat.limit;
                 await s.media(seat.admission,'Leave');
@@ -103,16 +104,17 @@ def main():
                 await pc.setLocalDescription(await pc.createOffer());
                 try { await s.media(seat.admission, {Offer:pc.localDescription.sdp}); }
                 catch (e) { over = e.status; }
-                return {desktop, phone:seat.limit, over, forbidden};
+                return {desktop, phone:seat.limit, over, measurement};
               } finally {
                 pc.close();
                 if (seat) await s.media(seat.admission,'Leave');
                 await s.close();
-              }""", ticket('Visitor'))
-            assert admission == {'desktop': 8, 'phone': 1, 'over': 422, 'forbidden': 403}, admission
+              }""")
+            assert admission == {'desktop': 8, 'phone': 1, 'over': 422, 'measurement': 8}, admission
             (evidence / 'admission-fixture.json').write_text(json.dumps(admission))
         finally:
             fixture.unlink()
+            other.unlink()
         c.go(origin + '/measure')
         state = c.evaluate("""const done = arguments[0], status = document.querySelector('#status');
             if (!status) return done(document.body.innerText.slice(0,100));
@@ -128,12 +130,16 @@ def main():
         files = list((private / 'measure-results').glob('*.json'))
         assert len(files) == 1
         record = verify(files[0], (private / 'measure.key').read_bytes())
-        scope, cap, run, details = record
+        scope, cap, run, details, name = record
+        assert name == "Visitor"
         assert scope == 'PROXY'
         line = c.evaluate("return document.querySelector('#result').textContent")
         assert run in line
-        (evidence / 'receipt.json').write_text(json.dumps({'line': line, 'nonOwner': refusals, 'tampered': tampered, 'details': details}, indent=2))
+        (evidence / 'receipt.json').write_text(json.dumps({'line': line, 'unclaimed': refusals, 'tampered': tampered, 'details': details}, indent=2))
         docs = evidence / 'device-caps.md'
+        subprocess.run([sys.executable, HERE / 'report.py', private, '--output', docs], check=True)
+        assert run not in docs.read_text()
+        (private / 'measure-references.json').write_text('["Visitor"]')
         subprocess.run([sys.executable, HERE / 'report.py', private, '--output', docs], check=True)
         assert run in docs.read_text()
         shutil.copyfile(files[0], evidence / files[0].name)

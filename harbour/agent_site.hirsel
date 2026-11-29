@@ -45,8 +45,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
         if let Some(_) = view gateway {
-            state.browser = Some(BrowserSite(requests: channel.sender(requests), origin: clone(
-                origin), media: channel.sender(media_to)))
+            state.browser = Some(BrowserSite(private_dir, random, requests: channel.sender(
+                requests), origin: clone(origin), media: channel.sender(media_to)))
             let params = ocean.agents.Params(requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
                 mcp.server.connection(server, registry, take params, ocean.agents.verify)

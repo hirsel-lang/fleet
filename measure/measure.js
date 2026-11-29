@@ -31,8 +31,8 @@ async function until(predicate, label) {
   }
 }
 
-async function connect(ticket, source, outlet, options) {
-  const session = await HarbourSession.open({credential: () => ticket, cookies: 'omit', onError: fail});
+async function connect(identity, source, outlet, options) {
+  const session = await HarbourSession.open({...identity, cookies: 'omit', onError: fail, onQueue: n => { status.textContent = 'Ocean full, ' + n + ' ahead'; }});
   sessions.push(session);
   const peer = new SailMedia(session, outlet, () => {});
   peers.push(peer);
@@ -41,7 +41,7 @@ async function connect(ticket, source, outlet, options) {
   return peer;
 }
 
-async function publisher(ticket, guest, n) {
+async function publisher(identity, guest, n) {
   const source = document.createElement('canvas');
   source.width = 640;
   source.height = 480;
@@ -56,7 +56,7 @@ async function publisher(ticket, guest, n) {
   }
   draw();
   timers.push(setInterval(draw, 1000 / 15));
-  const peer = await connect(ticket, source, {}, {publisherOnly: true});
+  const peer = await connect(identity, source, {}, {publisherOnly: true});
   return peer.own;
 }
 
@@ -143,9 +143,8 @@ async function run() {
   }
   sessionStorage.setItem('fleet-measure-running', '1');
   const response = await fetch('/measure/setup', {cache: 'no-store'});
-  if (!response.ok) throw Error('Owner measurement setup unavailable (HTTP ' + response.status + ')');
-  const {tickets, run, key} = await response.json();
-  if (tickets.length !== 9) throw Error('Nine distinct captain tickets are required');
+  if (!response.ok) throw Error('Captain measurement setup unavailable (HTTP ' + response.status + ')');
+  const {captain, run, key} = await response.json();
   const device = deviceClass();
   const target = device === 'phone' ? 33.3 : 16.7;
   let battery = null;
@@ -170,17 +169,17 @@ async function run() {
     onDisplay(on) { localDisplay = on; }});
   await until(() => localDisplay, 'the scrolling Linux framebuffer');
   const bootMs = performance.now() - boot;
-  const viewer = await connect(tickets[0], guest, {...view, sailLayerCeiling: id => requested.get(id)}, {measure: true});
+  const viewer = await connect({}, guest, {...view, sailLayerCeiling: id => requested.get(id)}, {measure: true});
   view.setSailSource(viewer.own.ship, guest);
   const rows = [];
   for (const count of stages) {
     status.textContent = 'Connecting ' + count + ' remote sails…';
     while (requested.size < count) {
       const i = requested.size;
-      const sail = await publisher(tickets[i + 1], guest, i);
+      const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      const sail = await publisher({name: 'Probe ' + run.slice(0, 14) + '-' + i, credential: () => secret}, guest, i);
       requested.set(sail.ship, tiers[i]);
       await until(() => viewer.sails.some(s => s.publication === sail.publication) && viewer.currentCaptain(sail), 'remote sail ' + (i + 1));
-      await viewer.watch(sail);
     }
     await until(() => [...requested].every(([id, tier]) => {
       const w = viewer.watches.get(id);
@@ -195,7 +194,7 @@ async function run() {
   const cap = Math.max(0, ...stages.filter(n => rows.filter(r => r.count <= n).every(r => r.p95 <= target)));
   const details = {device, target, gpu, bootMs, deviceMemoryGiB: navigator.deviceMemory ?? null,
     thermalState: navigator.thermalState ?? null, publishers: 'same-device SFU loopback', rows};
-  const body = JSON.stringify({scope, cap, details: JSON.stringify(details)});
+  const body = JSON.stringify({captain, device, scope, cap, details: JSON.stringify(details)});
   const bytes = Uint8Array.from(key.match(/../g), byte => parseInt(byte, 16));
   const signingKey = await crypto.subtle.importKey('raw', bytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
   const tag = await crypto.subtle.sign('HMAC', signingKey, new TextEncoder().encode(body));

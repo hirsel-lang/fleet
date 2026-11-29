@@ -20,6 +20,8 @@ def verify(path, root):
         raise ValueError(f'Invalid signature for {run}')
     record = json.loads(body)
     details = json.loads(record['details'])
+    if record['device'] != details['device'] or scope not in ('PROXY', record['device']):
+        raise ValueError(f'Device class disagrees with samples for {run}')
     rows = details['rows']
     counts = [0, 1, 4, 8]
     target = {'desktop': 16.7, 'phone': 33.3}[details['device']]
@@ -31,25 +33,25 @@ def verify(path, root):
     measured = max([0] + [n for n in counts if all(r['p95'] <= target for r in rows if r['count'] <= n)])
     if (scope, int(cap), measured, target) != (record['scope'], record['cap'], record['cap'], details['target']):
         raise ValueError(f'Cap disagrees with samples for {run}')
-    return scope, measured, run, details
+    return scope, measured, run, details, record['captain']
 
 
 def generate(records):
     lines = ['# Device sail caps', '',
-             'The provisional limit is eight remote sails. A measured class uses the lowest cap recorded for that class. Software GL runs are listed separately.', '',
+             'The provisional limit is eight remote sails. A measured class uses the lowest cap recorded by a configured reference captain for that class. Software GL runs are listed separately.', '',
              '| Device class | Frame p95 target | Remote sail cap |', '| --- | ---: | ---: |']
     for scope in GROUPS:
-        caps = [cap for group, cap, _, _ in records if scope == group]
+        caps = [cap for group, cap, _, _, _ in records if scope == group]
         target = {'desktop': '16.7 ms', 'phone': '33.3 ms', 'PROXY': 'by device class'}[scope]
         lines.append(f'| {scope} | {target} | {min(caps) if caps else "UNMEASURED"} |')
     if records:
         lines += ['', 'Each row shows the worse p95 across the stationary view and sail-by, in milliseconds.', '',
                   '| Run | Class | 0 sails | 1 sail | 4 sails | 8 sails |',
                   '| --- | --- | ---: | ---: | ---: | ---: |']
-        for scope, _, run, details in records:
+        for scope, _, run, details, captain in records:
             values = [max(r['p95'] for r in details['rows'] if r['count'] == n) for n in (0, 1, 4, 8)]
             lines.append('| ' + ' | '.join([run, scope, *(f'{v:.2f}' for v in values)]) + ' |')
-    lines += ['', 'The owner runs [/measure](https://fleet.hirsel.ai/measure) with a scrolling Linux terminal and 32 rendered hulls. The viewer publishes while decoding distinct VP8 tracks through the SFU. The same device also encodes the test publishers. The eight-track mix is two near, four mid and two far.', '']
+    lines += ['', 'A named captain runs [/measure](https://fleet.hirsel.ai/measure) with a scrolling Linux terminal and 32 rendered hulls. The viewer publishes while decoding distinct VP8 tracks through the SFU. The same device also encodes the test publishers. The eight-track mix is two near, four mid and two far.', '']
     return '\n'.join(lines)
 
 
@@ -63,7 +65,8 @@ def main():
     if not results.is_dir() or len(key) != 32:
         parser.error('Invalid measurement directory')
     records = [verify(p, key) for p in sorted(results.glob('*.json'))]
-    args.output.write_text(generate(records))
+    references = json.loads((args.private / 'measure-references.json').read_text())
+    args.output.write_text(generate([r for r in records if r[4] in references]))
 
 
 if __name__ == '__main__':

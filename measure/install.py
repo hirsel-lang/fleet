@@ -1,13 +1,13 @@
 """Provision private measurements when the native service credentials rotate."""
 import os
+import json
 from pathlib import Path
 import secrets
 import tempfile
 
-from invites import compact, sign
 
 
-def provision(config, signing_key, kid, verification_keys, owner):
+def provision(config, owner):
     private = Path('ocean-volume/harbour-private')
     results = private / 'measure-results'
     for directory in (private, results):
@@ -26,8 +26,10 @@ def provision(config, signing_key, kid, verification_keys, owner):
     if key.stat().st_size != 32:
         raise ValueError('Invalid measurement signing key')
 
-    tickets = [sign(signing_key, kid, 'fleet.measure.' + str(i), 'ocean', 3600) for i in range(9)]
-    files = {'measure-owner': b'Sam', 'measure-tickets.json': compact(tickets)}
+    references = json.loads(os.environ.get('FLEET_REFERENCE_CAPTAINS', '["Sam"]'))
+    if not isinstance(references, list) or not all(isinstance(n, str) and 1 <= len(n) <= 24 for n in references):
+        raise ValueError('FLEET_REFERENCE_CAPTAINS must be a JSON array of captain names')
+    files = {'measure-references.json': json.dumps(references).encode()}
     for name in ('measure.js', 'measure.html'):
         files[name] = Path(__file__).with_name(name).read_bytes()
     for name in ('origin', 'gateway.jwt'):
@@ -40,7 +42,3 @@ def provision(config, signing_key, kid, verification_keys, owner):
             os.fchmod(out.fileno(), 0o400)
             os.fchown(out.fileno(), owner.pw_uid, owner.pw_gid)
             out.write(data)
-
-    verifier = Path('vm/dist/harbour-jwks.json')
-    verifier.write_bytes(compact({'keys': verification_keys}))
-    verifier.chmod(0o644)
