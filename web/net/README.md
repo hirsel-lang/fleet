@@ -19,8 +19,9 @@ await session.close();
 
 The credential function runs on each open. A successful open supplies the
 current image, ship and control generation. For an overlapping open, the
-site first retires the previous native Room, then opens the replacement with
-the newly verified credential. The ocean anchors a detached hull and retains
+site requests a fresh Room grant with the newly verified credential while the
+previous native membership is still open. The ocean fences the old generation
+when it attaches the replacement. The ocean anchors a detached hull and retains
 its authoritative pose for the ten-second attachment window. A later return
 uses the Store's safe berth. The client polls at 10 Hz with one
 snapshot request outstanding. Commands carry that generation and a strictly

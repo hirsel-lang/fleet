@@ -291,19 +291,16 @@ fn drive(take job: Agent) waits {
                             pending = Some(take p)
                         },
                         Reopening => {
-                            // The verified replacement owns this worker. Release the old Room
-                            // before asking Runner for call credit under the same principal.
-                            bridge.close(take session)
-                            session = match bridge.connect(job.ports, call.token) {
-                                Ok(take next) => take next,
+                            match bridge.connect(job.ports, call.token) {
+                                Ok(take next) => {
+                                    bridge.close(replace(mut session, take next))
+                                    pending = Some(Pending(sequence: 0, after: 0,
+                                        reply: channel.sender(call.reply)))
+                                },
                                 Error(problem) => {
-                                    latest.publish(job.live, arc.new(false))
                                     let _ = channel.try_send(call.reply, Error(problem))
-                                    return
                                 },
                             }
-                            pending = Some(Pending(sequence: 0, after: 0, reply: channel.sender(
-                                call.reply)))
                         },
                         Closing => {
                             bridge.close(take session)
