@@ -211,6 +211,7 @@ export function createHarbourView(canvas, opts = {}) {
       if (e) {
         if (e.layer >= 0) { clearLayer(e.layer); freeLayers.push(e.layer); }
         sails.delete(shipId);
+        if (F.id === shipId && F.mode === 'focused') controls.drawFocus({ owner: ships.get(shipId)?.data.owner, isSelf: !!ships.get(shipId)?.data.isSelf, source: null });
       }
       return;
     }

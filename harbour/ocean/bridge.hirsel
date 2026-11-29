@@ -93,7 +93,7 @@ pub fn send_intent(mut joined: Membership, sequence: u64, action: world.Action) 
         return Error(Stale)
     }
     let command = world.Intent(captain: clone(joined.principal.subject), ship: joined.ticket.ship,
-        generation: joined.ticket.generation, sequence, action: action)
+        generation: joined.ticket.generation, sequence, action: clone(action))
     let codec: std.codec.Codec[world.Intent] = std.codec.of()
     let mut payload: Bytes = list.new()
     result.unwrap(std.codec.encode(codec, command, mut payload))

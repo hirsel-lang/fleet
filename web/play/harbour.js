@@ -1,17 +1,79 @@
 import { HarbourSession } from '../net/session.js';
 import { SailMedia, sameSail } from '../net/media.js';
 import { createHarbourView } from '../game/harbour.js';
+import { RaftControl } from './raft.js';
 import { SailVm } from '../vm/sail.js';
 
 const el = id => document.getElementById(id);
 const view = createHarbourView(el('water'), { hudRoot: el('harbour') });
 const canvas = document.createElement('canvas');
 let session, media, vm, ship, display = false, publishing = false;
+let raft, registered = null;
 let helm, sent, course, trimRate = 0, busy = false, timer;
 const status = text => { el('status').textContent = text; };
 const error = e => status(e.message);
+function socialState() {
+  const image = session?.prediction.current;
+  if (!image || !raft) return;
+  const policy = image.social;
+  const crew = el('crew');
+  const members = image.captains.filter(c => c.ship !== ship && c.attached && !policy.restricted.includes(c.ship));
+  if (crew.length !== members.length || members.some((c, i) => crew.options[i]?.value !== String(c.ship))) {
+    const old = crew.value;
+    crew.replaceChildren(...members.map(c => new Option(c.name, c.ship)));
+    if (members.some(c => String(c.ship) === old)) crew.value = old;
+  }
+  const g = raft.active;
+  const name = id => image.captains.find(c => c.ship === id)?.name || String(id);
+  el('control-state').textContent = g
+    ? `${name(g.controller.ship)} controls ${name(g.sail.ship)}'s guest until ${new Date(Number(g.expires)).toLocaleTimeString()}${raft.ready ? '' : ' · awaiting publisher'}`
+    : policy.grant ? 'Revocation pending' : 'Owner controls the guest';
+  el('block').disabled = !crew.value;
+  el('raft').disabled = !media?.consent || !media?.binding || !!g;
+  el('give').disabled = !!g || !vm?.disposable || !registered || !policy.requests.some(m => m.ship === Number(crew.value));
+  el('release').disabled = !g;
+  el('focus-guest').disabled = !g || raft.publisher || !raft.ready;
+  el('mute').disabled = !media?.consent;
+  el('mute').textContent = media?.muted ? 'Unmute sail' : 'Mute sail';
+  el('report').disabled = !media?.consent;
+  el('stage').disabled = !policy.vetted || !registered || image.fleet.find(s => s.hull.id === ship)?.berth !== 3;
+  el('stage').textContent = sameSail(policy.stage, registered) ? 'Leave stage' : 'Show on stage';
+  el('watch-stage').disabled = !media?.active || !media.ready || !!media.consent || !media.stage ||
+    media.stage.ship === ship || !sameSail(policy.stage, media.stage);
+}
+el('crew').onchange = socialState;
+el('give').onclick = () => {
+  const who = session.prediction.current.social.requests.find(m => m.ship === Number(el('crew').value));
+  if (who) raft.handover(who).catch(error);
+};
+el('raft').onclick = () => raft.send({ RequestRaft: media.consent }).catch(error);
+el('release').onclick = () => raft.release('local takeover');
+el('focus-guest').onclick = () => { if (raft.live()) view.focusSail(raft.active.sail.ship); };
+el('stage').onclick = () => raft.send({ Stage: !sameSail(session.prediction.current.social.stage, registered) }).catch(error);
+el('watch-stage').onclick = async () => {
+  const stage = media.stage;
+  try {
+    const m = media.spent ? await openMedia(publishing) : media;
+    if (sameSail(m?.stage, stage)) await m.watch(stage, true);
+  } catch (e) { error(e); }
+};
+el('block').onclick = () => {
+  const target = session.prediction.current.captains.find(c => c.ship === Number(el('crew').value));
+  if (target) raft.send({ BlockShip: { ship: target.ship, generation: target.generation } }).catch(error);
+};
+el('report').onclick = () => raft.send({ ReportSail: [media.consent, 'Abuse'] })
+  .then(() => status('Report received')).catch(error);
+el('mute').onclick = () => media.mute();
+
 function renderMedia(m) {
   if (m !== media) return;
+  const current = m.active && m.own || null;
+  if (current && !sameSail(current, registered) || !current && registered) {
+    void raft?.release('publication retired');
+    registered = current;
+    if (raft) raft.send({ Display: [current, !!vm?.disposable] }).catch(error);
+  }
+  socialState();
   const select = el('nearby');
   const entries = m.sails.map(s => [JSON.stringify(s),
     session.prediction.current?.captains.find(c => c.ship === s.ship)?.name || String(s.ship)]);
@@ -65,7 +127,7 @@ async function runDisplay(workload) {
     return;
   }
   const owner = ship;
-  vm = await SailVm.boot({ canvas, workload, diskKey: 'ship/' + owner,
+  vm = await SailVm.boot({ canvas, workload, disposable: el('disk').value === 'disposable', diskKey: 'ship/' + owner,
     report(topic, text) { if (['boot', 'disk'].includes(topic)) el('guest').textContent = text; },
     onDisplay(on) {
       display = on; view.setSailSource(owner, on ? canvas : null); el('share').disabled = !on;
@@ -103,9 +165,15 @@ view.onIntent(it => {
     case 'anchor': helm.anchored = !helm.anchored; break;
     case 'lash': if (it.on) { helm.anchored = true; helm.turn = 0; course = null; } break;
     case 'course': course = it.heading; helm.anchored = false; break;
-    case 'sail-key': if (display && it.shipId === ship) vm?.key(it.code, it.down); break;
-    case 'sail-pointer': if (display && it.shipId === ship) vm?.pointer(it); break;
-    case 'sail-release-all': vm?.releaseAll(); break;
+    case 'sail-key':
+    case 'sail-pointer':
+    case 'sail-release-all':
+      if (it.shipId !== ship) { raft?.input(it); break; }
+      if (raft?.publisher && raft.active) void raft.release('local takeover');
+      if (it.kind === 'sail-key' && display && it.shipId === ship) vm?.key(it.code, it.down);
+      if (it.kind === 'sail-pointer' && display) vm?.pointer(it);
+      if (it.kind === 'sail-release-all') vm?.releaseAll();
+      break;
   }
 });
 
@@ -132,30 +200,52 @@ async function tick() {
   }
 }
 
+el('reconnect').onclick = () => {
+  clearInterval(timer);
+  raft?.stop('generation changed');
+  media?.close('Harbour reconnecting');
+  session?.detach();
+  el('join').requestSubmit();
+};
 el('join').onsubmit = async event => {
   event.preventDefault();
   el('join').querySelector('button').disabled = true;
   try {
+    raft?.stop('generation changed');
+    registered = null;
     session = await HarbourSession.open({ credential: () => el('ticket').value.trim(),
+      onRetired: frame => {
+        if (frame.ship === ship && frame.social.events.length)
+          el('control-receipt').textContent = 'Refused delayed input from a retired generation';
+      },
+      onFrame: frame => { media?.reconcile(frame.social); raft?.receive(frame); socialState(); },
       onError: e => {
+        raft?.stop('disconnected');
         media?.close('Harbour disconnected'); clearInterval(timer); vm?.releaseAll();
         el('join').hidden = false; el('aboard').hidden = true; error(e);
       } });
+    raft = new RaftControl(session, () => vm, () => media?.active && display && registered,
+      text => { el('control-receipt').textContent = text; }, socialState);
     const initial = session.prediction.current;
     const prior = ship;
     ship = initial.ship;
-    if (prior !== ship && vm) { await vm.close(); view.setSailSource(prior, null); vm = null; }
+    if ((prior !== ship || el('disk').value === 'none' || vm?.disposable !== (el('disk').value === 'disposable')) && vm) { await vm.close(); view.setSailSource(prior, null); vm = null; }
     helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
     sent = JSON.stringify(helm);
     el('join').hidden = true; el('aboard').hidden = false;
     status(initial.captains.find(c => c.ship === ship).name);
     await tick(); timer = setInterval(() => void tick().catch(error), 100);
     void openMedia(false).catch(error);
-    await changeDisplay(() => runDisplay(el('sail-workload').value));
+    if (el('disk').value !== 'none') await changeDisplay(() => runDisplay(el('sail-workload').value));
   } catch (e) { error(e); }
   finally { el('join').querySelector('button').disabled = false; }
 };
+window.addEventListener('blur', () => { void raft?.release('window blurred'); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) void raft?.release('page hidden');
+});
 window.addEventListener('pagehide', () => {
+  raft?.stop('page closed');
   clearInterval(timer); media?.close(); void vm?.close().catch(() => {});
   void session?.close().catch(() => {}); view.dispose();
 }, { once: true });

@@ -101,7 +101,11 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             random, tasks)
         let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let world = task.spawn(tasks, bytes 134217728, peers.Job(env: take env,
-            opens: take requests, stop: take stop, drained: take drain, seed: 8004), peers.run)
+            opens: take requests, stop: take stop, drained: take drain, seed: 8004,
+            vetted: match std.file.read_bounded(config, "stage-subject", 256) {
+            Ok(take name) => take name,
+            Error(_) => b""
+        }), peers.run)
         let host = task.spawn(tasks, bytes 1342177280, Host(place: take place, stop: take drained,
             errors), run_host)
         let ended = result.unwrap(task.join(take host))

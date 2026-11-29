@@ -30,6 +30,10 @@ fn session_request(req: std.http.Request, _scratch: Region, mut out: std.http.Re
     let Ok(take packet) = std.json.decode_typed(wire, take data, 4096) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
+    let blocking = match view packet {
+        Intent(_, _, Social(BlockShip(_))) => true,
+        _ => false
+    }
     let command: ocean.agents.Operation = match take packet {
         Open => Open,
         Snapshot(gen) => Observe(Some(gen)),
@@ -54,6 +58,19 @@ fn session_request(req: std.http.Request, _scratch: Region, mut out: std.http.Re
             }
             return Ok(Reply(std.http.response(status, b"", false)?))
         },
+    }
+    if blocking {
+        let Some(site) = view state.browser else {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
+        let (ack, applied): (Sender[()], Receiver[()]) = channel.new(1)
+        if let Error(_) = channel.try_send(site.media, media.seats.Call(image: media.seats.policy(
+            image), action: Apply(take ack))) {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
+        if let Error(_) = channel.receive(applied) {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
     }
     let frames: std.json.Format[ocean.world.Snapshot] = result.unwrap(std.json.typed())
     let mut reply = result.unwrap(std.http.response_typed(200, frames, image))
@@ -138,8 +155,8 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     }
     let (reply, response_from): (Sender[Result[media.seats.State, u16]], Receiver[Result[
         media.seats.State, u16]]) = channel.new(1)
-    if let Error(_) = channel.try_send(site.media, media.seats.Call(request: take request,
-        image: take image, reply: take reply)) {
+    if let Error(_) = channel.try_send(site.media, media.seats.Call(image: media.seats.policy(
+        image), action: Exchange(take request, take reply))) {
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
     let answer = match channel.receive(response_from) {

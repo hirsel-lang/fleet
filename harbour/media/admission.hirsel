@@ -1,13 +1,22 @@
 // The invite harbour admits one receiving sail until the device-cap trial.
-pub type Sail: key + codec + send {
+pub type Policy: send {
     ship: u32,
     generation: u64,
-    admission: u64,
-    publication: u64,
+    tick: u64,
+    fleet: List[ocean.world.Ship],
+    captains: List[ocean.world.Captain],
+    restricted: List[u32],
+    stage: Option[ocean.world.Sail],
+}
+
+pub fn policy(image: ocean.world.Snapshot) -> Policy {
+    Policy(ship: image.ship, generation: image.generation, tick: image.tick, fleet: clone(
+        image.fleet), captains: clone(image.captains), restricted: clone(image.social.restricted),
+        stage: image.social.stage)
 }
 
 pub type Watch: codec + send {
-    sail: Sail,
+    sail: ocean.world.Sail,
     tier: u8,
     mid: String,
 }
@@ -18,8 +27,8 @@ pub type Ice: codec + send {
     password: String,
 }
 
-pub type Action: codec + send = Join(bool) | Offer(String) | Pulse(u8) | WatchSail(Sail) | Hide
-    | Leave
+pub type Action: codec + send = Join(bool) | Offer(String) | Pulse(u8) | WatchSail(ocean.world.Sail)
+    | WatchStage(ocean.world.Sail) | Hide | Leave
 
 pub type Request: codec + send {
     generation: u64,
@@ -31,12 +40,14 @@ pub type State: codec + send {
     admission: u64,
     ice: Option[Ice],
     answer: Option[String],
-    sails: List[Sail],
+    sails: List[ocean.world.Sail],
     watch: Option[Watch],
     spent: bool,
+    own: Option[ocean.world.Sail],
+    stage: Option[ocean.world.Sail],
 }
 
-fn distance2(image: ocean.world.Snapshot, a: u32, b: u32) -> Option[i64] {
+fn distance2(image: Policy, a: u32, b: u32) -> Option[i64] {
     let mut x: Option[Point] = None
     let mut y: Option[Point] = None
     for ship in image.fleet {
@@ -64,7 +75,7 @@ type Point {
     z: i32
 }
 
-fn tier(image: ocean.world.Snapshot, a: u32, b: u32, holding: bool) -> Option[u8] {
+fn tier(image: Policy, a: u32, b: u32, holding: bool) -> Option[u8] {
     let Some(d) = distance2(image, a, b) else {
         return None
     }
@@ -80,7 +91,7 @@ fn tier(image: ocean.world.Snapshot, a: u32, b: u32, holding: bool) -> Option[u8
     }
 }
 
-fn attached(image: ocean.world.Snapshot, ship: u32, generation: u64) -> bool {
+fn attached(image: Policy, ship: u32, generation: u64) -> bool {
     for captain in image.captains {
         if captain.ship == ship {
             return captain.attached && captain.generation == generation

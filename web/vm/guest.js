@@ -4,11 +4,11 @@ import {
   createKernel,
   domButtonToLinux,
   domCodeToLinux,
-} from "./assets/unkernel-0.2.0-261128-df6d726-fleet.1/web.mjs";
+} from "./assets/unkernel-0.2.0-261128-df6d726-fleet.2/web.mjs";
 
 export { domButtonToLinux, domCodeToLinux };
 
-const assets = new URL("./assets/unkernel-0.2.0-261128-df6d726-fleet.1/", import.meta.url);
+const assets = new URL("./assets/unkernel-0.2.0-261128-df6d726-fleet.2/", import.meta.url);
 const distro = new URL("alpine.erofs", assets);
 const terminalDir = "/tmp/fleet-display";
 const terminalName = "fleet-terminal";
@@ -29,14 +29,15 @@ async function writableDisk(name) {
   });
 }
 
-export async function openGuest({ diskKey, report }) {
+export async function openGuest({ diskKey, disposable, report }) {
   const support = await checkSupport();
   report("jspi", support.jspi ? "JSPI available." : "JSPI unavailable. This browser cannot boot a local sail.");
   report("isolation", crossOriginIsolated ? "Cross-origin isolated." : "Cross-origin isolation unavailable.");
   if (!support.ok) throw new Error(support.problems.join("\n"));
 
-  const name = `data:${diskKey}`;
-  const { release, reason } = await writableDisk(name);
+  const name = disposable ? `raft:${crypto.randomUUID()}` : `data:${diskKey}`;
+  const { release, reason } = disposable
+    ? { release: null, reason: "Disposable guest." } : await writableDisk(name);
   let persistent = Boolean(release);
   let flushError;
   let kernel;

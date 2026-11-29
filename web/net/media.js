@@ -51,6 +51,8 @@ export class SailMedia {
     this.lease = setTimeout(() => this.close('Media admission expired'), 5000);
     this.admission = state.admission;
     this.sails = state.sails;
+    this.own = state.own;
+    this.stage = state.stage;
     this.spent = state.spent;
     this.applyWatch(state.watch);
     this.update(this);
@@ -106,10 +108,12 @@ export class SailMedia {
     }, 200);
   }
 
-  async watch(sail) {
+  async watch(sail, stage = false) {
     this.consent = sail;
+    this.muted = false;
+    this.watchingStage = stage;
     this.update(this);
-    try { await this.serial(() => this.exchange({ WatchSail: sail })); }
+    try { await this.serial(() => this.exchange(stage ? { WatchStage: sail } : { WatchSail: sail })); }
     catch (error) {
       this.consent = null;
       this.clear();
@@ -125,7 +129,24 @@ export class SailMedia {
     return this.serial(() => this.exchange('Hide'));
   }
 
+  mute() {
+    this.muted = !this.muted;
+    if (this.muted) this.clear();
+    this.update(this);
+  }
+
+  reconcile(policy) {
+    if (!this.consent || !policy.restricted.includes(this.consent.ship) &&
+        (!this.watchingStage || sameSail(policy.stage, this.consent))) return;
+    this.consent = null;
+    this.clear();
+    this.update(this);
+  }
+
   currentCaptain(sail) {
+    const policy = this.session.prediction.current?.social;
+    if (!sail || policy?.restricted.includes(sail.ship) ||
+        this.watchingStage && !sameSail(policy?.stage, sail)) return false;
     return this.session.prediction.current?.captains.some(c =>
       c.ship === sail.ship && c.attached && c.generation === sail.generation);
   }
@@ -142,7 +163,7 @@ export class SailMedia {
       return;
     }
     this.tier = layers[watch.tier];
-    if (this.binding) return;
+    if (this.binding || this.muted) return;
     const receiver = this.pc.getTransceivers().find(t => t.mid === watch.mid)?.receiver;
     if (!receiver) throw Error('SFU admitted an unknown video section');
     const video = document.createElement('video');

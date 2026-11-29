@@ -15,7 +15,7 @@ type Harbour: send {
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
 
-const VERSION: String = "unkernel-0.2.0-261128-df6d726-fleet.1"
+const VERSION: String = "unkernel-0.2.0-261128-df6d726-fleet.2"
 
 const STREAMS_MAX: u64 = 16
 

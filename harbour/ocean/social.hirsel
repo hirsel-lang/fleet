@@ -1,0 +1,284 @@
+pub type Sail: key + codec + send {
+    ship: u32,
+    generation: u64,
+    admission: u64,
+    publication: u64,
+}
+
+pub type Member: key + codec + send {
+    ship: u32,
+    generation: u64
+}
+
+pub type DeviceEvent: codec + shareable + send = Key(String, bool) | Pointer(u16, u16, u8)
+
+pub type InputGrant: key + codec + send {
+    sail: Sail,
+    controller: Member,
+    epoch: u64,
+    expires: u64
+}
+
+pub type Stroke: codec + shareable + send {
+    sequence: u64,
+    event: DeviceEvent
+}
+
+pub type Command: codec + send = Display(Option[Sail], bool) | RequestRaft(Sail) | Handover(Member)
+    | Ready(InputGrant) | Release(InputGrant) | Heartbeat(InputGrant) | InputBatch(InputGrant, u64,
+    List[DeviceEvent]) | Stage(bool) | BlockShip(Member) | ReportSail(Sail, berths.Reason)
+
+pub type SocialView: codec + shareable + send {
+    requests: List[Member],
+    grant: Option[InputGrant],
+    ready: bool,
+    events: List[Stroke],
+    restricted: List[u32],
+    stage: Option[Sail],
+    vetted: bool,
+}
+
+pub type SocialSeat: send {
+    blocked: List[u32],
+    display: Option[Sail],
+    disposable: bool,
+    stage: bool,
+    request: Option[Sail],
+    grant: Option[InputGrant],
+    ready: bool,
+    heartbeat: u64,
+    events: List[Stroke],
+    sequence: u64,
+}
+
+fn social_seat(blocked: List[u32]) -> SocialSeat {
+    SocialSeat(blocked: clone(blocked), display: None, disposable: false, stage: false,
+        request: None, grant: None, ready: false, heartbeat: 0, events: list.new(), sequence: 0)
+}
+
+fn member(seat: Seat) -> Member {
+    Member(ship: seat.ship.hull.id, generation: seat.generation)
+}
+
+fn restricted(a: Seat, b: Seat) -> bool {
+    list.contains(a.social.blocked, b.ship.hull.id) || list.contains(b.social.blocked,
+        a.ship.hull.id)
+}
+
+fn raft(owner: Seat, guest: Seat) -> bool {
+    if owner.detached_until != None || guest.detached_until != None || !owner.ship.helm.anchored ||
+        !guest.ship.helm.anchored || restricted(owner, guest) {
+        return false
+    }
+    let dx = (int.widen(owner.ship.hull.x) : i64) - (int.widen(guest.ship.hull.x) : i64)
+    let dz = (int.widen(owner.ship.hull.z) : i64) - (int.widen(guest.ship.hull.z) : i64)
+    int.abs(dx) <= 30000 && int.abs(dz) <= 30000 && dx * dx + dz * dz <= 900000000
+}
+
+fn clear_grant(mut social: SocialSeat) {
+    social.grant = None
+    social.ready = false
+    social.sequence = 0
+    list.clear(mut social.events)
+}
+
+fn prune_handover(mut sea: Ocean) {
+    for i in 0u64 .. list.len(sea.seats) {
+        if sea.seats[i].ship.berth != Some(3u32) || sea.seats[i].detached_until != None {
+            sea.seats[i].social.stage = false
+        }
+        if let Some(request) = sea.seats[i].social.request {
+            let keep = match ship_index(sea, request.ship) {
+                Some(j) => sea.seats[j].social.display == Some(request) && raft(sea.seats[j],
+                    sea.seats[i]),
+                None => false
+            }
+            if !keep {
+                sea.seats[i].social.request = None
+            }
+        }
+        let Some(g) = sea.seats[i].social.grant else {
+            continue
+        }
+        let keep = match ship_index(sea, g.controller.ship) {
+            Some(j) => member(sea.seats[j]) == g.controller && raft(sea.seats[i], sea.seats[j]),
+            None => false
+        }
+        if !keep || sea.wall_ms >= g.expires || sea.wall_ms >= sea.seats[i].social.heartbeat {
+            clear_grant(mut sea.seats[i].social)
+        }
+    }
+}
+
+fn social_view(sea: Ocean, id: u32) -> SocialView {
+    let mut v = SocialView(requests: list.new(), grant: None, ready: false, events: list.new(),
+        restricted: list.new(), stage: None, vetted: false)
+    let Some(i) = ship_index(sea, id) else {
+        return take v
+    }
+    let me = view sea.seats[i]
+    v.vetted = me.owner == sea.vetted
+    for other in sea.seats {
+        if restricted(me, other) {
+            list.push(mut v.restricted, other.ship.hull.id)
+            continue
+        }
+        if other.social.stage {
+            v.stage = other.social.display
+        }
+        if let Some(request) = other.social.request {
+            if me.social.display == Some(request) {
+                list.push(mut v.requests, member(other))
+            }
+        }
+        if let Some(g) = other.social.grant {
+            if other.ship.hull.id == id || g.controller == member(me) {
+                v.grant = Some(g)
+                v.ready = other.social.ready
+                if other.ship.hull.id == id {
+                    v.events = clone(other.social.events)
+                }
+            }
+        }
+    }
+    take v
+}
+
+fn social_action(mut sea: Ocean, i: u64, seq: u64, cmd: Command, save: scoped fn(berths.Change) ->
+    Result[(berths.Ownership, u64), berths.Refusal] waits) -> bool waits {
+    let actor = member(sea.seats[i])
+    match cmd {
+        Display(sail, disposable) => {
+            if let Some(s) = sail {
+                if s.ship != actor.ship || s.generation != actor.generation || s.admission == 0 {
+                    return false
+                }
+            }
+            clear_grant(mut sea.seats[i].social)
+            sea.seats[i].social.display = sail
+            sea.seats[i].social.disposable = disposable
+            sea.seats[i].social.stage = false
+        },
+        RequestRaft(sail) => {
+            let Some(j) = ship_index(sea, sail.ship) else {
+                return false
+            }
+            if i == j || !raft(sea.seats[j], sea.seats[i]) || sea.seats[j].social.display != Some(
+                sail) || !sea.seats[j].social.disposable {
+                return false
+            }
+            sea.seats[i].social.request = Some(sail)
+        },
+        Handover(controller) => {
+            let Some(j) = ship_index(sea, controller.ship) else {
+                return false
+            }
+            let Some(sail) = sea.seats[i].social.display else {
+                return false
+            }
+            if member(sea.seats[j]) != controller || !raft(sea.seats[i], sea.seats[j]) ||
+                sea.seats[j].social.request != Some(sail) || !sea.seats[i].social.disposable {
+                return false
+            }
+            for seat in sea.seats {
+                if let Some(g) = seat.social.grant {
+                    if g.controller == controller || g.controller == actor || g.sail.ship ==
+                        controller.ship || g.sail.ship == actor.ship {
+                        return false
+                    }
+                }
+            }
+            sea.seats[j].social.request = None
+            sea.seats[i].social.grant = Some(InputGrant(sail, controller, epoch: seq,
+                expires: sea.wall_ms + 15000))
+            sea.seats[i].social.heartbeat = sea.wall_ms + 4000
+        },
+        Stage(show) => {
+            if show && (sea.seats[i].owner != sea.vetted || sea.seats[i].ship.berth != Some(3u32) ||
+                sea.seats[i].social.display == None) {
+                return false
+            }
+            sea.seats[i].social.stage = show
+        },
+        BlockShip(target) => {
+            let Some(j) = ship_index(sea, target.ship) else {
+                return false
+            }
+            if member(sea.seats[j]) != target || i == j {
+                return false
+            }
+            let Ok((record, _)) = save(Block(clone(sea.seats[i].owner), actor.generation,
+                target.ship)) else {
+                return false
+            }
+            sea.seats[i].social.blocked = clone(record.blocked)
+        },
+        ReportSail(sail, reason) => {
+            let Some(j) = ship_index(sea, sail.ship) else {
+                return false
+            }
+            if i == j || sea.seats[j].social.display != Some(sail) {
+                return false
+            }
+            let report = berths.Report(reporter: actor.ship, publisher: sail.ship,
+                generation: sail.generation, admission: sail.admission,
+                publication: sail.publication, time_ms: sea.wall_ms, reason)
+            if let Error(_) = save(FileReport(clone(sea.seats[i].owner), actor.generation,
+                take report)) {
+                return false
+            }
+        },
+        _ => {
+            let g: InputGrant = match cmd {
+                Ready(grant) => grant,
+                Release(grant) => grant,
+                Heartbeat(grant) => grant,
+                InputBatch(grant, _, _) => grant,
+                _ => return false
+            }
+            let Some(j) = ship_index(sea, g.sail.ship) else {
+                return false
+            }
+            if sea.seats[j].social.grant != Some(g) || sea.wall_ms >= g.expires || sea.wall_ms >=
+                sea.seats[j].social.heartbeat {
+                return false
+            }
+            match cmd {
+                Ready(_) if i == j => {
+                    sea.seats[j].social.ready = true
+                },
+                Release(_) if i == j || g.controller == actor => clear_grant(
+                    mut sea.seats[j].social),
+                Heartbeat(_) if g.controller == actor => {
+                    sea.seats[j].social.heartbeat = sea.wall_ms + 4000
+                },
+                InputBatch(_, first, events) if g.controller == actor &&
+                    sea.seats[j].social.ready => {
+                    if !raft(sea.seats[j], sea.seats[i]) || first != sea.seats[j].social.sequence +
+                        1 || list.len(events) == 0 || list.len(events) > 16 {
+                        clear_grant(mut sea.seats[j].social)
+                        return false
+                    }
+                    for e in events {
+                        match e {
+                            Key(code, _) if string.byte_len(code) > 32 => return false,
+                            Pointer(_, _, buttons) if buttons > 7 => return false,
+                            _ => {}
+                        }
+                    }
+                    for e in events {
+                        sea.seats[j].social.sequence += 1
+                        if list.len(sea.seats[j].social.events) == 32 {
+                            let _ = list.remove(mut sea.seats[j].social.events, 0)
+                        }
+                        let stroke = Stroke(sequence: sea.seats[j].social.sequence, event: clone(e))
+                        list.push(mut sea.seats[j].social.events, take stroke)
+                    }
+                    sea.seats[j].social.heartbeat = sea.wall_ms + 4000
+                },
+                _ => return false
+            }
+        }
+    }
+    true
+}

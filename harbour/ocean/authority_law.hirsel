@@ -9,7 +9,7 @@ fn persist(mut db: store.Db, tables: berths.Tables, request: berths.Change) -> R
     match store.run(mut db, None, context, disk_change) ?=> |_| Storage {
         Committed(done) => {
             store.durable(mut db, done.ticket) ?=> |_| Storage
-            Ok((done.value, store.version(store.snapshot(db))))
+            Ok((clone(done.value), store.version(store.snapshot(db))))
         },
         Aborted(undone) => Error(undone.value),
         _ => Error(Storage),
@@ -25,7 +25,7 @@ fn provision(mut db: store.Db, caller: runner.Caller, tables: berths.Tables, mut
 
 fn enqueue(s: Session, name: Bytes, seq: u64, action: Action) {
     let command = Intent(captain: clone(name), ship: s.ship, generation: s.generation,
-        sequence: seq, action: action)
+        sequence: seq, action: clone(action))
     result.unwrap(channel.try_send(s.input, Input(length: 128, intent: take command)))
 }
 

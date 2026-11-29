@@ -35,6 +35,7 @@ pub type Job: send {
     stop: Receiver[()],
     drained: Sender[()],
     seed: u64,
+    vetted: Bytes,
 }
 
 fn pump(take peer: Peer) waits {
@@ -149,7 +150,7 @@ fn persist(mut link: Writer, env: Environment, request: berths.Change) -> Result
     }
     link.renew_at = renew_at(env)
     match got.answer {
-        Returned(Ok(record)) => Ok((record, got.version)),
+        Returned(Ok(record)) => Ok((clone(record), got.version)),
         Returned(Error(problem)) => Error(problem),
         _ => Error(Storage),
     }
@@ -201,9 +202,10 @@ fn open_seat(mut sea: world.Ocean, mut link: Writer, env: Environment, caller: r
 }
 
 pub fn run(take job: Job) waits {
-    let Job(env: take env, opens: take opens, stop: take stop, drained: take drained, seed) =
-        take job
+    let Job(env: take env, opens: take opens, stop: take stop, drained: take drained, seed,
+        vetted: take vetted) = take job
     let mut ocean = world.ocean(seed)
+    ocean.vetted = take vetted
     let mut peers: List[Connection] = list.new()
     let mut active: Option[Writer] = None
     let mut resume: Option[runner.wire_client.Resume] = None
@@ -272,6 +274,7 @@ pub fn run(take job: Job) waits {
                 let result = open_seat(mut ocean, mut link, env, request.caller, mut peers)
                 let _ = channel.try_send(request.reply, take result)
             }
+            ocean.wall_ms = host.wall_ms(env.clock)
             world.advance(mut ocean, scoped fn(request: berths.Change) -> Result[(berths.Ownership,
                 u64), berths.Refusal] waits {
                 persist(mut link, env, request)

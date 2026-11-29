@@ -32,9 +32,10 @@ export class SailVm {
   #starting = false;
 
   static async boot({ canvas = document.createElement("canvas"), diskKey = "local/sail",
-    report = () => {}, onDisplay = () => {}, workload = "glimmer" } = {}) {
+    disposable = false, report = () => {}, onDisplay = () => {}, workload = "glimmer" } = {}) {
     const sail = new SailVm(canvas, report, onDisplay);
-    sail.#guest = await openGuest({ diskKey, report });
+    sail.#guest = await openGuest({ diskKey, disposable, report });
+    sail.disposable = disposable;
     const { kernel } = sail.#guest;
     try {
       await sail.start(workload);
@@ -157,15 +158,17 @@ export class SailVm {
 
   key(code, down) {
     const key = domCodeToLinux(code);
-    if (key !== undefined) this.#guest.kernel.evdev.key(key, down);
+    return key !== undefined && this.#guest.kernel.evdev.key(key, down);
   }
 
   pointer({ x, y, buttons }) {
     const input = this.#guest.kernel.evdev;
     input.moveTo(x, y);
+    let held = 0;
     for (const [button, mask] of [[0, 1], [1, 4], [2, 2]]) {
-      input.tabletButton(domButtonToLinux(button), Boolean(buttons & mask));
+      if (input.tabletButton(domButtonToLinux(button), Boolean(buttons & mask))) held |= buttons & mask;
     }
+    return held;
   }
 
   focus({ target = this.canvas, projectPointer = canvasPoint } = {}) {

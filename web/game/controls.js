@@ -243,10 +243,12 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
   screen.addEventListener('pointerdown', onSPDown);
   screen.addEventListener('pointermove', onSPMove);
   screen.addEventListener('pointerup', onSPUp);
+  screen.addEventListener('pointercancel', () => releaseAll('drag cancelled'));
+  screen.addEventListener('lostpointercapture', e => { if (e.buttons) releaseAll('drag cancelled'); });
   screen.addEventListener('wheel', onSPWheel, { passive: false });
   screen.addEventListener('keydown', onScreenKeyDown);
   screen.addEventListener('keyup', onScreenKeyUp);
-  screen.addEventListener('blur', () => { if (focusId != null && pressed.size) releaseAll('blur'); });
+  screen.addEventListener('blur', () => { if (focusId != null) releaseAll('blur'); });
   screen.addEventListener('contextmenu', (e) => e.preventDefault());
 
   for (const [code, b] of modBtns) {

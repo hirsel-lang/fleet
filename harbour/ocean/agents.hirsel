@@ -72,7 +72,7 @@ fn command(who: Principal, action: Option[world.Action]) -> Result[world.Snapsho
     berths.Refusal] waits {
     match action {
         None => submit(who, Observe(None)),
-        Some(a) => submit(who, Act(None, a)),
+        Some(a) => submit(who, Act(None, clone(a))),
     }
 }
 

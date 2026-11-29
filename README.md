@@ -131,3 +131,27 @@ python3 harbour/trial/check-playable.py --ocean .local/ocean --sfu .local/sfu \
 The harness creates a fresh ocean and two browser profiles for each route.
 Each captain's screenshots and decoder statistics are under `direct/` and
 `tcp/` in the evidence directory.
+
+## Raft handover and stage
+
+Choose **Disposable disk for handover** when entering the harbour. Share that
+guest and anchor within 30 m of another anchored captain. The viewer watches
+the publication and chooses **Request control**. Select their name and choose
+**Hand over**. Both captains see the controller and expiry. The viewer can
+open **Use keyboard**. Either captain can release control. A handover lasts
+15 seconds and requires a new request after expiry or reconnect. The
+persistent disk and Boat desktops stay under owner control.
+
+To vet a stage publisher, write the exact authenticated subject into
+`ocean-config/stage-subject` before starting the ocean (for example,
+`printf %s south > ocean-config/stage-subject`). That captain can choose
+**Show on stage** while sharing at lighthouse berth 3. Each nearby viewer
+chooses **Watch stage**. **Mute sail** removes the display locally. **Block**
+applies to the selected captain in both directions and persists across
+reconnects. **Report sail** records the two ship IDs, publication identity,
+time and reason in Store. Repeated reports for the same publication count
+once.
+
+Run the Boat voyage command above with `--route raft-stage`, four invites
+named `north.jwt`, `south.jwt`, `east.jwt` and `west.jwt`, and the vetted
+subject `south`. Its measurements are in `raft-stage/ending-check.json`.

@@ -14,6 +14,7 @@ import re
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start
+import raft_stage
 
 # Observe the production page's actual peer and last authoritative ocean image.
 # Never retain request headers, SDP or TURN credentials in evidence.
@@ -164,7 +165,8 @@ def capture(c, target, stage):
 
 
 def run(args, driver, origin, stack, profiles, route, browsers):
-    for name in ("north", "south"):
+    names = ("north", "south", "east", "west") if route == "raft-stage" else ("north", "south")
+    for name in names:
         evidence = args.evidence / route / name
         evidence.mkdir(parents=True, exist_ok=True)
         options = copy.copy(args)
@@ -177,13 +179,19 @@ def run(args, driver, origin, stack, profiles, route, browsers):
         stack.callback(c.quit)
         c.call("POST", "/timeouts", {"script": None})
         c.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
-                                            "params": {"source": OBSERVE}})
+                                            "params": {"source": OBSERVE + (raft_stage.FAULTS if route == "raft-stage" else "")}})
         c.go(origin)
         token = (args.ocean_dir / "ocean-config" / (name + ".jwt")).read_text().strip()
         c.evaluate("""document.querySelector('#tcp').checked=arguments[1];
+            if (arguments[2]) document.querySelector('#disk').value=arguments[2];
             document.querySelector('#ticket').value=arguments[0]; document.querySelector('#join').requestSubmit()""",
-                   token, route == "tcp")
+                   token, route == "tcp", ("disposable" if name == "south" else "none") if route == "raft-stage" else None)
         browsers.append((c, evidence))
+        if route == "raft-stage":
+            wait(c, "window.ocean && pcs.at(-1)?.connectionState === 'connected'")
+    if route == "raft-stage":
+        raft_stage.run(browsers, click, wait)
+        return
     for c, _ in browsers:
         wait(c, "!document.querySelector('#share').disabled")
         click(c, "share")
@@ -317,7 +325,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for exe in ("harbour", "ocean", "sfu", "chromedriver", "chrome"):
         p.add_argument("--" + exe, required=True)
-    p.add_argument("--route", choices=("direct", "tcp", "both"), default="both")
+    p.add_argument("--route", choices=("direct", "tcp", "both", "raft-stage"), default="both")
     p.add_argument("--chrome-arg", action="append", default=[])
     p.add_argument("--ocean-dir", type=Path, required=True)
     p.add_argument("--evidence", type=Path, required=True)

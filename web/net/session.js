@@ -20,20 +20,22 @@ async function post(url, link, packet, limit = 4096) {
 }
 
 export class HarbourSession {
-  static async open({ url = '/harbour/session', credential, onError } = {}) {
+  static async open({ url = '/harbour/session', credential, onError, onFrame, onRetired } = {}) {
     const endpoint = new URL(url, location.href);
     if (endpoint.origin !== location.origin) throw new Error('Harbour must share the page origin');
     if (typeof credential !== 'function') throw new TypeError('A captain credential is required');
-    const session = new HarbourSession(endpoint, credential, await loadPrediction(), onError);
+    const session = new HarbourSession(endpoint, credential, await loadPrediction(), onError, onFrame, onRetired);
     await session.reconnect();
     return session;
   }
 
-  constructor(url, credential, prediction, onError) {
+  constructor(url, credential, prediction, onError, onFrame, onRetired) {
     this.url = url;
     this.credential = credential;
     this.prediction = prediction;
     this.onError = onError;
+    this.onFrame = onFrame;
+    this.onRetired = onRetired;
     this.link = null;
   }
 
@@ -84,20 +86,28 @@ export class HarbourSession {
 
   async request(link, packet, resync = false) {
     const frame = await post(this.url, link, packet);
-    if (this.link !== link || frame.generation !== link.generation) throw new Error('Retired harbour session');
+    if (this.link !== link || frame.generation !== link.generation) {
+      this.onRetired?.(frame);
+      throw new Error('Retired harbour session');
+    }
     const accepted = BigInt(frame.accepted);
     if (accepted > link.sequence) link.sequence = accepted;
     if (resync && BigInt(frame.tick) >= BigInt(this.prediction.current.tick)) this.prediction.reset();
     this.prediction.correct(frame);
+    if (this.prediction.current === frame) this.onFrame?.(frame);
     return frame;
   }
 
   async intent(action) {
     const link = this.link;
     if (!link?.generation) throw new Error('Harbour disconnected');
-    if (link.sending) throw new Error('Helm command outstanding');
+    const previous = link.commands || Promise.resolve();
+    let done;
+    link.commands = new Promise(resolve => { done = resolve; });
+    await previous;
+    if (this.link !== link) { done(); throw new Error('Retired harbour session'); }
     const sequence = ++link.sequence;
-    link.sending = true;
+
     try {
       if (action.Steer) this.prediction.helm(sequence, action.Steer);
       return await this.request(link, { Intent: [link.generation, String(sequence), action] });
@@ -105,7 +115,7 @@ export class HarbourSession {
       if (this.link === link) this.prediction.pending = this.prediction.pending.filter(input => input.sequence !== sequence);
       throw error;
     } finally {
-      link.sending = false;
+      done();
     }
   }
 

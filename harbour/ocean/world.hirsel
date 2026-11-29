@@ -1,5 +1,5 @@
 pub type Action: codec + send = Steer(sailing.Helm) | Follow(u32, sailing.Formation) | Moor(u32)
-    | CastOff
+    | CastOff | Social(Command)
 
 pub type Intent: codec + send {
     captain: Bytes,
@@ -39,6 +39,7 @@ pub type Snapshot: codec + shareable + send {
     accepted: u64,
     fleet: List[Ship],
     captains: List[Captain],
+    social: SocialView,
 }
 
 pub type Input: send {
@@ -48,6 +49,7 @@ pub type Input: send {
 
 pub type Seat: send {
     owner: Bytes,
+    social: SocialSeat,
     detached_until: Option[u64],
     generation: u64,
     accepted: u64,
@@ -66,11 +68,13 @@ pub type Session: send {
 pub type Ocean: send {
     seed: u64,
     tick: u64,
+    wall_ms: u64,
+    vetted: Bytes,
     seats: List[Seat],
 }
 
 pub fn ocean(seed: u64) -> Ocean {
-    Ocean(seed: seed, tick: 0, seats: list.new())
+    Ocean(seed: seed, tick: 0, wall_ms: 0, vetted: b"", seats: list.new())
 }
 
 fn image(sea: Ocean) -> List[Ship] {
@@ -90,7 +94,7 @@ fn snapshot(sea: Ocean, id: u32, generation: u64, accepted: u64, ships: List[Shi
             generation: seat.generation, attached: seat.detached_until == None, agent))
     }
     Snapshot(seed: sea.seed, tick: sea.tick, ship: id, generation, accepted, fleet: clone(ships),
-        captains: take captains)
+        captains: take captains, social: social_view(sea, id))
 }
 
 fn ship_index(sea: Ocean, id: u32) -> Option[u64] {
@@ -133,8 +137,8 @@ pub fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, r
         sea))))
     let session = Session(ship: vessel.ship, generation: vessel.generation, input: take to,
         snapshots: latest.handle(latest_image))
-    let seat = Seat(owner: clone(caller.subject), detached_until: None,
-        generation: vessel.generation, accepted: 0, ship, inbox: take inbox,
+    let seat = Seat(owner: clone(caller.subject), social: social_seat(vessel.blocked),
+        detached_until: None, generation: vessel.generation, accepted: 0, ship, inbox: take inbox,
         snapshots: take latest_image)
     if let Some(i) = index {
         sea.seats[i] = take seat
@@ -205,6 +209,7 @@ fn apply(mut seat: Seat, ships: List[Ship], intent: Intent, save: scoped fn(bert
         return false
     }
     match intent.action {
+        Social(_) => return false,
         Steer(helm) => {
             if seat.ship.berth != None || helm.turn < -1 || helm.turn > 1 || helm.sheet < -1 ||
                 helm.sheet > 100 {
@@ -274,7 +279,15 @@ pub fn advance(mut sea: Ocean, save: scoped fn(berths.Change) -> Result[(berths.
                 break
             }
             remaining -= input.length
-            if apply(mut sea.seats[i], ships, input.intent, save) {
+            if let Social(command) = input.intent.action {
+                let intent = view input.intent
+                if intent.captain == sea.seats[i].owner && intent.ship ==
+                    sea.seats[i].ship.hull.id && intent.generation == sea.seats[i].generation &&
+                    intent.sequence > sea.seats[i].accepted && social_action(mut sea, i,
+                    intent.sequence, command, save) {
+                    sea.seats[i].accepted = intent.sequence
+                }
+            } else if apply(mut sea.seats[i], ships, input.intent, save) {
                 ships[i] = sea.seats[i].ship
             }
         }
@@ -304,6 +317,7 @@ pub fn advance(mut sea: Ocean, save: scoped fn(berths.Change) -> Result[(berths.
         sea.seats[i].ship.helm = helm
         sea.seats[i].ship.hull = sailing.step(sea.seed, sea.tick, ship.hull, helm, hulls)
     }
+    prune_handover(mut sea)
     sea.tick += 1
     if sea.tick % 3 == 0 {
         let fleet = image(sea)

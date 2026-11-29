@@ -4,6 +4,8 @@
 <body><main id="harbour"><canvas id="water" aria-label="Invite harbour"></canvas></main>
 <aside aria-label="Captain's log"><h1>Invite harbour</h1>
 <form id="join"><label>Captain invite <input id="ticket" type="password" required autocomplete="off"></label>
+<label>Guest <select id="disk"><option value="persistent">My disk</option>
+<option value="disposable">Disposable disk for handover</option><option value="none">Spectate without a guest</option></select></label>
 <button>Enter harbour</button></form><p id="status" role="status"></p>
 <div id="aboard" hidden><div class="row"><button id="moor">Moor</button><button id="cast">Cast off</button>
 <button id="anchor">Weigh anchor</button></div>
@@ -14,7 +16,13 @@
 <option value="scroll">Scrolling text</option></select></label><button id="run-vm" disabled>Run</button></div>
 <p id="guest" role="status"></p><div class="row"><select id="nearby" aria-label="Nearby sails"></select>
 <button id="watch" disabled>Watch</button><button id="hide" disabled>Hide</button></div>
-<p id="media-state" role="status">Sailcloth</p><button id="rejoin">Reconnect media</button>
+<div class="row"><button id="stage" disabled>Show on stage</button><button id="watch-stage" disabled>Watch stage</button>
+<button id="mute" disabled>Mute sail</button><button id="report" disabled>Report sail</button></div>
+<label>Captain <select id="crew"></select></label><button id="block" disabled>Block</button>
+<div class="row"><button id="raft" disabled>Request control</button><button id="give" disabled>Hand over</button>
+<button id="release" disabled>Release control</button><button id="focus-guest" disabled>Use keyboard</button></div>
+<p id="control-state" role="status"></p><p id="control-receipt" role="status"></p>
+<p id="media-state" role="status">Sailcloth</p><button id="rejoin">Reconnect media</button><button id="reconnect">Reconnect harbour</button>
 <label><input type="checkbox" id="tcp"> TCP relay only</label>
 <details><summary>Helm controls</summary><p>A/D steer. W/S trim. Space anchors. Enter focuses your sail. Double Shift returns to helm.</p></details>
 </div></aside><script type="module" src="./harbour.js"></script></body></html>
