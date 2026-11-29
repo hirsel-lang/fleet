@@ -2,15 +2,30 @@ import { SailVm } from "./sail.js";
 
 const canvas = document.querySelector("#sail");
 const stop = document.querySelector("#stop");
+const run = document.querySelector("#run");
+const choice = document.querySelector("#workload");
 const report = (topic, text) => { document.getElementById(topic).textContent = text; };
 
 try {
-  const sail = await SailVm.boot({ canvas, report });
+  const workload = new URLSearchParams(location.search).get("workload") ?? choice.value;
+  const sail = await SailVm.boot({ canvas, report, workload });
+  choice.value = workload;
   canvas.addEventListener("click", () => sail.focus());
   canvas.addEventListener("focus", () => sail.focus());
+  run.disabled = false;
   stop.disabled = false;
+  run.addEventListener("click", async () => {
+    run.disabled = stop.disabled = true;
+    try {
+      await sail.start(choice.value);
+    } catch (error) {
+      report("boot", error.message);
+    } finally {
+      run.disabled = stop.disabled = false;
+    }
+  });
   stop.addEventListener("click", async () => {
-    stop.disabled = true;
+    run.disabled = stop.disabled = true;
     report("boot", "Closing sail…");
     try {
       await sail.close();

@@ -1,5 +1,11 @@
 import { domButtonToLinux, domCodeToLinux, openGuest } from "./guest.js";
 
+export const workloadLabels = Object.freeze({
+  glimmer: "Glimmer Meadow",
+  terminal: "Framebuffer terminal",
+  scroll: "Scrolling text",
+});
+
 function canvasPoint(event, canvas) {
   const box = canvas.getBoundingClientRect();
   const x = (event.clientX - box.left) / box.width;
@@ -21,21 +27,17 @@ export class SailVm {
   #closingTask;
   #hasFrame = false;
   #display;
+  #program;
+  #workload;
+  #starting = false;
 
   static async boot({ canvas = document.createElement("canvas"), diskKey = "local/sail",
-    report = () => {}, onDisplay = () => {} } = {}) {
+    report = () => {}, onDisplay = () => {}, workload = "glimmer" } = {}) {
     const sail = new SailVm(canvas, report, onDisplay);
     sail.#guest = await openGuest({ diskKey, report });
     const { kernel } = sail.#guest;
     try {
-      report("boot", "Alpine booted. Starting glimmer…");
-      const game = await kernel.spawn("glimmer", ["--no-sound"], { pty: false });
-      const errors = new Response(game.stderr).text();
-      void Promise.all([game.ended, errors, game.stdout.cancel()]).then(([end, stderr]) => {
-        if (!sail.#closing) report("boot", stderr.trim() || `Glimmer ended (${end.kind}).`);
-      }).catch(error => {
-        if (!sail.#closing) report("boot", error.message);
-      });
+      await sail.start(workload);
       kernel.exited.then(exit => {
         if (!sail.#closing) report("boot", `Linux worker stopped (${exit.reason}).`);
         sail.#clear();
@@ -58,6 +60,54 @@ export class SailVm {
     if (!this.#context) throw new Error("Cannot open the sail canvas.");
   }
 
+  async start(workload) {
+    if (!Object.hasOwn(workloadLabels, workload)) throw new Error(`Unknown sail workload: ${workload}.`);
+    if (this.#closing) throw new Error("The sail is closed.");
+    if (this.#starting) throw new Error("The sail is already changing displays.");
+    if (this.#program && workload === this.#workload) return;
+    this.#starting = true;
+    const label = workloadLabels[workload];
+    this.#report("boot", `Starting ${label}…`);
+    try {
+      const { kernel } = this.#guest;
+      const isGlimmer = workload === "glimmer";
+      const file = isGlimmer ? "glimmer" : await this.#guest.mountTerminal();
+      const args = isGlimmer ? ["--no-sound"] : workload === "scroll" ? ["scroll"] : [];
+      if (this.#closing) return;
+      const previous = this.#program;
+      this.#program = undefined;
+      if (previous) {
+        this.releaseAll();
+        previous.kill("TERM");
+        await previous.ended;
+      }
+      this.#hideFrame();
+      if (this.#closing) return;
+      this.#sequence = kernel.frameSeq;
+      const program = await kernel.spawn(file, args, { pty: false });
+      if (this.#closing) {
+        program.kill("TERM");
+        return;
+      }
+      this.#workload = workload;
+      this.#program = program;
+      const detach = () => {
+        if (this.#closing || this.#program !== program) return false;
+        this.#program = undefined;
+        this.#hideFrame();
+        return true;
+      };
+      void Promise.all([program.ended, new Response(program.stderr).text(), program.stdout.cancel()])
+        .then(([end, stderr]) => {
+          if (detach()) this.#report("boot", stderr.trim() || `${label} ended (${end.kind}).`);
+        }).catch(error => {
+          if (detach()) this.#report("boot", error.message);
+        });
+    } finally {
+      this.#starting = false;
+    }
+  }
+
   #clear() {
     cancelAnimationFrame(this.#frame);
     this.blur();
@@ -73,9 +123,8 @@ export class SailVm {
 
   #paint = () => {
     const { kernel } = this.#guest;
-    const mode = kernel.display?.mode;
+    const mode = this.#program && kernel.display?.mode;
     if (!mode) {
-      this.#sequence = -1;
       this.#hideFrame();
     } else {
       kernel.requestFrame();
@@ -97,7 +146,7 @@ export class SailVm {
           this.#context.putImageData(this.#image, 0, 0);
           if (!this.#hasFrame) {
             this.#hasFrame = true;
-            this.#report("boot", "Alpine · Glimmer Meadow");
+            this.#report("boot", `Alpine · ${workloadLabels[this.#workload]}`);
             this.#display(true);
           }
         }

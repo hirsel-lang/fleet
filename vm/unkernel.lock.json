@@ -1,5 +1,5 @@
 {
-  "release": "unkernel-0.2.0-261128-df6d726",
+  "release": "unkernel-0.2.0-261128-df6d726-fleet.1",
   "commit": "df6d726178d9f37b141a8f3af5f355cc36590f67",
   "kernel_commit": "7595a62d45ee1a2297eafa5f2ef5d0a45142d84d",
   "inputs": {
@@ -18,7 +18,17 @@
     "linux-source.tar.gz": [
       "https://codeload.github.com/gregkh/linux/tar.gz/7595a62d45ee1a2297eafa5f2ef5d0a45142d84d",
       "0f1c3ae0e3e1efcd6943156cb37daa53a52bcb3f9fa281eda1a38de1d03dd8b0"
+    ],
+    "libvterm-0.3.3.tar.gz": [
+      "https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz",
+      "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0"
     ]
+  },
+  "guest_terminal": {
+    "binary": "fleet-terminal",
+    "guest_path": "/tmp/fleet-display/fleet-terminal",
+    "libvterm": "libvterm-0.3.3.tar.gz",
+    "sha256": "cf2b07886b7720439b7f7143beee173d462e2358702653a9b8abc48562e36ae4"
   },
   "published_modules": {
     "web.mjs": "83c973c3ffc832065825935c7c9f9fcae101f9d2449f412831d655d45fde9374",

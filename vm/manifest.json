@@ -3,35 +3,41 @@
     "_chunks/core.mjs": {
       "bytes": 832064,
       "sha256": "09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/_chunks/core.mjs"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/_chunks/core.mjs"
     },
     "alpine.erofs": {
       "bytes": 4046848,
       "sha256": "9d6c94d4bede21d514c1648d82a148b9033445de5e9cf2016ac1ba272b8ce961",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/alpine.erofs"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/alpine.erofs"
+    },
+    "fleet-terminal": {
+      "bytes": 73200,
+      "sha256": "cf2b07886b7720439b7f7143beee173d462e2358702653a9b8abc48562e36ae4",
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/fleet-terminal"
     },
     "unkernel.wasm": {
       "bytes": 11878570,
       "sha256": "820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/unkernel.wasm"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/unkernel.wasm"
     },
     "web.mjs": {
       "bytes": 502392,
       "sha256": "83c973c3ffc832065825935c7c9f9fcae101f9d2449f412831d655d45fde9374",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/web.mjs"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/web.mjs"
     }
   },
   "corresponding_source": {
-    "bytes": 333455360,
+    "bytes": 333568000,
     "index": {
       "binaries": {
         "_chunks/core.mjs": "09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a",
         "alpine.erofs": "9d6c94d4bede21d514c1648d82a148b9033445de5e9cf2016ac1ba272b8ce961",
+        "fleet-terminal": "cf2b07886b7720439b7f7143beee173d462e2358702653a9b8abc48562e36ae4",
         "unkernel.wasm": "820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12",
         "web.mjs": "83c973c3ffc832065825935c7c9f9fcae101f9d2449f412831d655d45fde9374"
       },
       "files": {
-        "BUILDING.md": "7990e42105fa4fe0b9517d02de6157e93f58b149543d2dde69fd0fa61908cb8c",
+        "BUILDING.md": "d4a73dc803157c3ef80ea33a74b27ecb4956e8ea91101b9ac79ad1ac1de69efd",
         "COPYING": "231f7edcc7352d7734a96eef0b8030f77982678c516876fcb81e25b32d68564c",
         "LICENSE-MIT": "e2aa219a64c76b5bd06d177c4229a95edfff44a0276af9eb4b4b8e20c613e05e",
         "THIRD-PARTY.md": "3aaf44e8680f98a5c37918f47397b3b68a5ba426b5ccce21a059b04f7cc1dab4",
@@ -197,15 +203,33 @@
         "alpine/zlib/CVE-2026-85091.patch": "110ff14375733173d8aa54574473424fbd7dfe4b81f1ca34a759c6fe14b15b14",
         "alpine/zlib/zlib-1.3.2.tar.gz": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
         "linux-source.tar.gz": "0f1c3ae0e3e1efcd6943156cb37daa53a52bcb3f9fa281eda1a38de1d03dd8b0",
+        "pack.py": "cc414bf607febf666ded49a6be945ded570f5ebb29911b256971a3b7258ce873",
+        "terminal/build.py": "c4d0aadd91a9a0b34d4a14d5b8f3443f504f929bcdaa92a48c8a5a7a35d80ebf",
+        "terminal/guest.js": "15397a49dc10a3ae836ee71ac52147371a7ce277e33632ca9f896de8a9bc86d6",
+        "terminal/libvterm-0.3.3.tar.gz": "09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0",
+        "terminal/terminal.c": "aa2cd55843805af314032e395b1041036ccaacd23a12f8c20968c41b34b35c71",
         "unkernel-source.tar.gz": "a70869fc9e8ae4c08e1317a52717292d0b373cfee5a9504bac73ecc09521f5a3",
-        "unkernel.lock.json": "225c8387bdf6fdf5cb3d2aada09a6ede900774d0182a3728dfe2d20c1600fcb5"
+        "unkernel.lock.json": "4eb96f179a59aa7f8a2ed69d19327fd8c34c64ee86d4cb6e577e77db2ba0b12a"
+      },
+      "guest_terminal": {
+        "binary": "fleet-terminal",
+        "files": [
+          "linux-source.tar.gz",
+          "pack.py",
+          "terminal/build.py",
+          "terminal/guest.js",
+          "terminal/libvterm-0.3.3.tar.gz",
+          "terminal/terminal.c"
+        ],
+        "guest_path": "/tmp/fleet-display/fleet-terminal",
+        "license": "GPL-2.0-only"
       },
       "licenses": "/licenses",
-      "manifest": "/vm/assets/unkernel-0.2.0-261128-df6d726/manifest.json",
-      "release": "unkernel-0.2.0-261128-df6d726"
+      "manifest": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/manifest.json",
+      "release": "unkernel-0.2.0-261128-df6d726-fleet.1"
     },
-    "sha256": "d2916f9526b9df035aec69036ce837c26a0ce5807db94d7241ab0fd05cb47141",
-    "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/corresponding-source.tar"
+    "sha256": "121bd541ec0d3a43e61960c26a2e3721b76d7d155b228dfdaae273f8962c39aa",
+    "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/corresponding-source.tar"
   },
   "kernel_commit": "7595a62d45ee1a2297eafa5f2ef5d0a45142d84d",
   "licenses": "/licenses",
@@ -213,19 +237,19 @@
     "COPYING": {
       "bytes": 18002,
       "sha256": "231f7edcc7352d7734a96eef0b8030f77982678c516876fcb81e25b32d68564c",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/COPYING"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/COPYING"
     },
     "LICENSE-MIT": {
       "bytes": 1083,
       "sha256": "e2aa219a64c76b5bd06d177c4229a95edfff44a0276af9eb4b4b8e20c613e05e",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/LICENSE-MIT"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/LICENSE-MIT"
     },
     "THIRD-PARTY.md": {
       "bytes": 7117,
       "sha256": "3aaf44e8680f98a5c37918f47397b3b68a5ba426b5ccce21a059b04f7cc1dab4",
-      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726/THIRD-PARTY.md"
+      "url": "/vm/assets/unkernel-0.2.0-261128-df6d726-fleet.1/THIRD-PARTY.md"
     }
   },
-  "release": "unkernel-0.2.0-261128-df6d726",
+  "release": "unkernel-0.2.0-261128-df6d726-fleet.1",
   "unkernel_commit": "df6d726178d9f37b141a8f3af5f355cc36590f67"
 }

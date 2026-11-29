@@ -4,8 +4,9 @@ Fleet serves a browser Linux sail from a Hirsel harbour.
 
 ## Run locally
 
-Use the Hirsel toolchain built from the commit in `HIRSEL-PIN` and Python 3.11
-or later. From the Fleet checkout:
+Use the Hirsel toolchain built from the commit in `HIRSEL-PIN`, Python 3.11
+or later and Zig 0.15.2. Set `ZIG` if that Zig executable is outside PATH.
+From the Fleet checkout:
 
 ```sh
 python3 vm/pack.py

@@ -11,6 +11,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from terminal.build import build as build_terminal
+
 VM = Path(__file__).resolve().parent
 AUDIO = VM.parent / "web" / "game" / "audio"
 NOTICES = ("THIRD-PARTY.md", "COPYING", "LICENSE-MIT")
@@ -54,10 +56,13 @@ def pack_sources(bundle, source_files):
                 archive.addfile(entry, body)
 
 
-def pack(cache, root, release, lock, alpine):
+def pack(cache, root, release, lock, alpine, write_manifest):
     prefix = f"/vm/assets/{release}/"
     inputs = lock["inputs"]
     pinned_sources = {name: inputs[name] for name in ("unkernel-source.tar.gz", "linux-source.tar.gz")}
+    terminal = lock["guest_terminal"]
+    vterm = terminal["libvterm"]
+    pinned_sources["terminal/" + vterm] = inputs[vterm]
     for name, package in alpine.items():
         for filename, pin in package["files"].items():
             pinned_sources[f"alpine/{name}/{filename}"] = pin
@@ -72,13 +77,26 @@ def pack(cache, root, release, lock, alpine):
     source_files["BUILDING.md"] = VM / "SOURCE-BUILDING.md"
     source_files["alpine-sources.lock.json"] = VM / "alpine-sources.lock.json"
     source_files["unkernel.lock.json"] = VM / "unkernel.lock.json"
+    for name in ("build.py", "terminal.c"):
+        source_files["terminal/" + name] = VM / "terminal" / name
+    source_files["terminal/guest.js"] = VM.parent / "web" / "vm" / "guest.js"
+    source_files["pack.py"] = VM / "pack.py"
     binaries = dict(lock["published_modules"], **{"alpine.erofs": inputs["alpine.erofs"][1]})
+    binaries[terminal["binary"]] = terminal["sha256"]
+    terminal_source = {
+        "binary": terminal["binary"],
+        "guest_path": terminal["guest_path"],
+        "license": "GPL-2.0-only",
+        "files": ["linux-source.tar.gz", "pack.py",
+                  *sorted(name for name in source_files if name.startswith("terminal/"))],
+    }
     index = {
         "release": release,
         "manifest": prefix + "manifest.json",
         "licenses": "/licenses",
         "binaries": binaries,
         "files": {name: digest(path) for name, path in sorted(source_files.items())},
+        "guest_terminal": terminal_source,
     }
 
     with tempfile.TemporaryDirectory(dir=root) as scratch:
@@ -95,6 +113,10 @@ def pack(cache, root, release, lock, alpine):
                     raise ValueError(f"Published file does not match the lock: {name}")
         distro = fetch(cache, "alpine.erofs", inputs["alpine.erofs"])
         shutil.copyfile(distro, stage / "alpine.erofs")
+        executable = stage / terminal["binary"]
+        build_terminal(source_files["terminal/" + vterm], source_files["linux-source.tar.gz"], executable)
+        if digest(executable) != terminal["sha256"]:
+            raise ValueError("Framebuffer terminal does not match the lock")
         for name in NOTICES:
             shutil.copyfile(VM / name, stage / name)
         source_index = Path(scratch) / "SOURCE-INDEX.json"
@@ -119,14 +141,14 @@ def pack(cache, root, release, lock, alpine):
             "corresponding_source": record(bundle.name) | {"index": index},
         }
         manifest = VM / "manifest.json"
-        if public != json.loads(manifest.read_text(encoding="utf-8")):
+        if not write_manifest and public != json.loads(manifest.read_text(encoding="utf-8")):
             raise ValueError("Packed release differs from vm/manifest.json")
-        shutil.copyfile(manifest, stage / "manifest.json")
+        put_json(stage / "manifest.json", public)
         manifest_url = prefix + "manifest.json"
         release_label = html.escape(release)
         links = "".join(
             f'<li><a href="{prefix}{name}">{html.escape(name)}</a></li>\n'
-            for name in (*sorted(binaries), bundle.name, *NOTICES)
+            for name in (*sorted(set(binaries) - {terminal["binary"]}), *NOTICES)
         )
         audio = "".join(
             f'<li><a href="/game/audio/{html.escape(path.name)}">{html.escape(path.name)}</a>: '
@@ -140,6 +162,9 @@ def pack(cache, root, release, lock, alpine):
             f'<p><a href="{manifest_url}">{release_label} manifest</a></p>\n'
             '<p>The unkernel SDK uses MIT. Linux and the static BusyBox use GPL-2.0. '
             'Alpine packages retain their individual licenses.</p>\n'
+            f'<p>The <a href="{prefix}{terminal["binary"]}">framebuffer terminal</a> uses GPL-2.0-only. '
+            f'The <a href="{prefix}{bundle.name}">corresponding source bundle</a> covers the '
+            'release and includes the terminal build and guest installation scripts.</p>\n'
             f'<ul>{links}</ul>\n'
             '<h2>Audio</h2>\n<p>Music and sound effects supplied by the Fleet project owner.</p>\n'
             f'<ul>{audio}</ul><p><a href="/">Fleet</a></p>\n</html>\n',
@@ -154,19 +179,23 @@ def pack(cache, root, release, lock, alpine):
                         raise ValueError(f"Existing version differs at {existing}. Move it away before packing.")
         else:
             stage.rename(destination)
+        if write_manifest:
+            put_json(manifest, public)
     return destination
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=VM / "dist" / ".downloads")
+    parser.add_argument("--write-manifest", action="store_true",
+                        help="regenerate vm/manifest.json from the locked release")
     args = parser.parse_args()
     root = VM / "dist"
     args.cache.mkdir(parents=True, exist_ok=True)
     root.mkdir(exist_ok=True)
     lock = json.loads((VM / "unkernel.lock.json").read_text(encoding="utf-8"))
     alpine = json.loads((VM / "alpine-sources.lock.json").read_text(encoding="utf-8"))
-    print(pack(args.cache, root, lock["release"], lock, alpine))
+    print(pack(args.cache, root, lock["release"], lock, alpine, args.write_manifest))
 
 
 if __name__ == "__main__":

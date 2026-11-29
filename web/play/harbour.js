@@ -53,7 +53,31 @@ el('watch').onclick = async () => {
     await m.watch(selected);
   } catch (e) { error(e); }
 };
-el('close-vm').onclick = () => vm?.close().catch(error);
+async function changeDisplay(action) {
+  const run = el('run-vm'), close = el('close-vm');
+  run.disabled = close.disabled = true;
+  try { await action(); }
+  finally { run.disabled = false; close.disabled = !vm; }
+}
+async function runDisplay(workload) {
+  if (vm) {
+    await vm.start(workload);
+    return;
+  }
+  const owner = ship;
+  vm = await SailVm.boot({ canvas, workload, diskKey: 'ship/' + owner,
+    report(topic, text) { if (['boot', 'disk'].includes(topic)) el('guest').textContent = text; },
+    onDisplay(on) {
+      display = on; view.setSailSource(owner, on ? canvas : null); el('share').disabled = !on;
+      if (!on && publishing) { publishing = false; media?.close('Display closed'); }
+    } });
+}
+el('run-vm').onclick = () => changeDisplay(() => runDisplay(el('sail-workload').value)).catch(error);
+el('close-vm').onclick = () => changeDisplay(async () => {
+  const current = vm;
+  vm = null;
+  await current?.close();
+}).catch(error);
 
 el('moor').onclick = async () => {
   try {
@@ -127,12 +151,7 @@ el('join').onsubmit = async event => {
     status(initial.captains.find(c => c.ship === ship).name);
     await tick(); timer = setInterval(() => void tick().catch(error), 100);
     void openMedia(false).catch(error);
-    if (!vm) vm = await SailVm.boot({ canvas, diskKey: 'ship/' + ship,
-      report(topic, text) { if (['boot', 'disk'].includes(topic)) el('guest').textContent = text; },
-      onDisplay(on) {
-        display = on; view.setSailSource(ship, on ? canvas : null); el('share').disabled = !on;
-        if (!on && publishing) { publishing = false; media?.close('Display closed'); }
-      } });
+    await changeDisplay(() => runDisplay(el('sail-workload').value));
   } catch (e) { error(e); }
   finally { el('join').querySelector('button').disabled = false; }
 };

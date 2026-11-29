@@ -6,6 +6,6 @@ h1 { font-family: Georgia, serif; font-weight: normal; }
 a { color: #a5e3ca; }
 canvas { display: block; width: 100%; height: auto; background: #ded4aa; touch-action: none; }
 canvas:focus-visible { outline: 0.2rem solid #a5e3ca; outline-offset: 0.2rem; }
-#controls { display: flex; gap: 1rem; align-items: baseline; }
+#controls { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 1rem; align-items: baseline; }
 button { white-space: nowrap; }
 [role="status"] p { margin: 0.25rem 0; }

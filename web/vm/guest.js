@@ -1,13 +1,17 @@
 import {
+  MemoryFs,
   checkSupport,
   createKernel,
   domButtonToLinux,
   domCodeToLinux,
-} from "./assets/unkernel-0.2.0-261128-df6d726/web.mjs";
+} from "./assets/unkernel-0.2.0-261128-df6d726-fleet.1/web.mjs";
 
 export { domButtonToLinux, domCodeToLinux };
 
-const distro = new URL("./assets/unkernel-0.2.0-261128-df6d726/alpine.erofs", import.meta.url);
+const assets = new URL("./assets/unkernel-0.2.0-261128-df6d726-fleet.1/", import.meta.url);
+const distro = new URL("alpine.erofs", assets);
+const terminalDir = "/tmp/fleet-display";
+const terminalName = "fleet-terminal";
 
 async function writableDisk(name) {
   if (!navigator.locks || !globalThis.indexedDB) {
@@ -74,9 +78,23 @@ export async function openGuest({ diskKey, report }) {
     throw error;
   }
 
-  let closing;
+  let closing, terminal;
   return {
     kernel,
+    mountTerminal() {
+      terminal ??= (async () => {
+        const response = await fetch(new URL(terminalName, assets));
+        if (!response.ok) throw new Error(`Could not load the framebuffer terminal (HTTP ${response.status}).`);
+        const fs = new MemoryFs({ [terminalName]: new Uint8Array(await response.arrayBuffer()) });
+        fs.setattr(terminalName, { mode: 0o555 });
+        await kernel.mount(terminalDir, fs, { readOnly: true });
+        return `${terminalDir}/${terminalName}`;
+      })().catch(error => {
+        terminal = undefined;
+        throw error;
+      });
+      return terminal;
+    },
     close() {
       closing ??= (async () => {
         try {

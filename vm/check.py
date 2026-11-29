@@ -143,6 +143,11 @@ class Chrome:
         self.call("POST", "/actions", {"actions": [{"type": "key", "id": "keyboard",
             "actions": [{"type": "keyDown", "value": value}, {"type": "keyUp", "value": value}]}]})
 
+    def type(self, text):
+        self.call("POST", "/actions", {"actions": [{"type": "key", "id": "keyboard",
+            "actions": [{"type": action, "value": key} for key in text
+                        for action in ("keyDown", "keyUp")]}]})
+
     def click_sail(self):
         self.call("POST", "/actions", {"actions": [{"type": "pointer", "id": "mouse",
             "parameters": {"pointerType": "mouse"}, "actions": [
@@ -151,10 +156,13 @@ class Chrome:
             ]}]})
 
     def capture(self, directory):
-        (directory / "page.png").write_bytes(base64.b64decode(self.call("GET", "/screenshot")))
+        self.screenshot(directory / "page.png")
         (directory / "page.html").write_text(self.call("GET", "/source"), encoding="utf-8")
         logs = self.call("POST", "/se/log", {"type": "browser"})
         (directory / "browser.json").write_text(json.dumps(logs, indent=2), encoding="utf-8")
+
+    def screenshot(self, path):
+        path.write_bytes(base64.b64decode(self.call("GET", "/screenshot")))
 
     def quit(self):
         self.call("DELETE", "")
@@ -199,6 +207,65 @@ def glimmer(chrome):
     chrome.wait_js('document.querySelector("#boot").textContent === "Sail closed."')
 
 
+def select_workload(chrome, name, label):
+    chrome.evaluate("""
+        const select = document.querySelector("#workload");
+        select.value = arguments[0];
+        document.querySelector("#run").click();
+    """, name)
+    chrome.wait_js(f'document.querySelector("#boot").textContent === {json.dumps("Alpine · " + label)}')
+
+
+def check_terminal(chrome, origin, capture):
+    chrome.go(origin + BOOT)
+    chrome.wait_js('document.querySelector("#boot").textContent === "Alpine · Glimmer Meadow"')
+    select_workload(chrome, "terminal", "Framebuffer terminal")
+    white = color_in_frame("e6edf3", 16)
+    chrome.wait_js(white)
+    # With the shell idle, the prompt above the cursor has a stable raster.
+    assert chrome.evaluate("""
+        const done = arguments[0];
+        const canvas = document.querySelector("#sail");
+        const ctx = canvas.getContext("2d");
+        const first = ctx.getImageData(0, 0, 640, 32).data;
+        setTimeout(() => {
+          const next = ctx.getImageData(0, 0, 640, 32).data;
+          done(first.every((value, i) => value === next[i]));
+        }, 300);
+    """, asynchronous=True)
+    chrome.screenshot(capture / "terminal-still.png")
+    chrome.evaluate('document.querySelector("#sail").focus()')
+    # Only the guest shell interpreting the keys can paint this exact RGB.
+    marker = color_in_frame("1185c9", 480)
+    assert not chrome.evaluate(f"return {marker}")
+    chrome.type(r"printf '\033[48;2;17;133;201m \033[0m\n'" + "\ue007")
+    chrome.wait_js(marker)
+
+    select_workload(chrome, "scroll", "Scrolling text")
+    # Require actual text in two rows, then prove the lower line moved up
+    # one cell and a different line took its place.
+    chrome.wait_js("""(() => {
+      const pixels = document.querySelector("#sail").getContext("2d");
+      const row = n => {
+        const rgba = pixels.getImageData(0, n * 16, 64, 16).data;
+        const cyan = rgba.some((r, i) => i % 4 === 0 && r === 0 &&
+          rgba[i + 1] === 224 && rgba[i + 2] === 224);
+        return cyan ? new Uint32Array(rgba.buffer).join(",") : null;
+      };
+      const upper = row(26), lower = row(27);
+      const previous = window.scrollRows;
+      window.scrollRows = [upper, lower];
+      return upper && lower && previous && upper === previous[1] && lower !== previous[1];
+    })()""")
+    chrome.screenshot(capture / "terminal-scroll.png")
+    select_workload(chrome, "glimmer", "Glimmer Meadow")
+    chrome.wait_js(color_in_frame("ffe27a", 480))
+    chrome.evaluate('document.querySelector("#stop").click()')
+    chrome.wait_js('document.querySelector("#boot").textContent === "Sail closed."')
+    print("PASS: framebuffer prompt stays still, WebDriver keys reach the shell, scroll moves rows, "
+          "and Glimmer can reclaim fb0.", flush=True)
+
+
 OPEN_GUEST = """
     const { openGuest } = await import("/vm/guest.js");
     window.statusEvents = {};
@@ -226,6 +293,14 @@ def check_disk(chrome, origin):
     chrome.go(origin + "/licenses")
     assert chrome.guest(OPEN_GUEST)["disk"] == "Persistent data disk."
     packages = chrome.guest(READ_GUEST, "/lib/apk/db/installed")
+    terminal = RELEASE["corresponding_source"]["index"]["guest_terminal"]
+    mounted = chrome.guest("""
+        const path = await guest.mountTerminal();
+        const result = await guest.kernel.exec("sha256sum", [path]);
+        if (result.exitCode) throw Error(result.stderr);
+        return result.stdout.trim();
+    """)
+    assert mounted.split() == [RELEASE["binaries"][terminal["binary"]]["sha256"], terminal["guest_path"]]
     chrome.guest(WRITE_GUEST, token)
     chrome.guest(CLOSE_GUEST)
 
@@ -377,6 +452,27 @@ def verify_distribution(origin):
             for name, sha256 in index["files"].items():
                 with archive.extractfile(name) as body:
                     assert hashlib.file_digest(body, "sha256").hexdigest() == sha256, name
+            verify_terminal_build(archive, index["guest_terminal"], manifest)
+
+
+def verify_terminal_build(archive, terminal, manifest):
+    # Authenticate the downloaded release before running its build script.
+    # Build in a clean directory and compare with the served executable, whose
+    # checksum also matches the file Alpine sees on the read-only mount.
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        for name in terminal["files"]:
+            archive.extract(name, work, filter="data")
+        lock = json.load(archive.extractfile("unkernel.lock.json"))["guest_terminal"]
+        assert terminal["binary"] == lock["binary"]
+        binary = work / lock["binary"]
+        subprocess.run([sys.executable, work / "terminal/build.py",
+                        work / "terminal" / lock["libvterm"], work / "linux-source.tar.gz", binary],
+                       check=True)
+        with binary.open("rb") as body:
+            digest = hashlib.file_digest(body, "sha256").hexdigest()
+        assert digest == manifest["binaries"][lock["binary"]]["sha256"] == lock["sha256"]
+    print(f"PASS: downloaded corresponding source rebuilt fleet-terminal ({digest}).", flush=True)
 
 
 def check_first_range(netlog):
@@ -422,6 +518,7 @@ def check_harbour(args, capture, server):
             try:
                 assert page_boot(chrome, origin)
                 glimmer(chrome)
+                check_terminal(chrome, origin, capture)
                 check_disk(chrome, origin)
                 verify_distribution(origin)
             except BaseException:

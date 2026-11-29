@@ -15,7 +15,7 @@ type Harbour: send {
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
 
-const VERSION: String = "unkernel-0.2.0-261128-df6d726"
+const VERSION: String = "unkernel-0.2.0-261128-df6d726-fleet.1"
 
 const STREAMS_MAX: u64 = 16
 
@@ -90,7 +90,7 @@ fn mount_assets(web: Dir, release: Dir) -> std.assets.Manifest waits {
             asset(mut entries, web, item.name, item.name, media_type(item.name))
         }
     }
-    for name in["web.mjs", "_chunks/core.mjs", "unkernel.wasm", "manifest.json"] {
+    for name in["web.mjs", "_chunks/core.mjs", "unkernel.wasm", "fleet-terminal", "manifest.json"] {
         let url = release_url(name)
         asset(mut entries, release, name, string.slice(url, 1, string.byte_len(url)), media_type(
             name))

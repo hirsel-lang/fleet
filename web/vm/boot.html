@@ -10,11 +10,17 @@
 <body>
   <main>
     <header><h1>Fleet sail</h1><a href="/licenses">VM licenses</a></header>
-    <canvas id="sail" width="640" height="480" tabindex="0" aria-label="Glimmer Meadow"></canvas>
+    <canvas id="sail" width="640" height="480" tabindex="0" aria-label="Guest display"></canvas>
     <div id="controls">
+      <label>Display <select id="workload">
+        <option value="glimmer">Glimmer Meadow</option>
+        <option value="terminal">Framebuffer terminal</option>
+        <option value="scroll">Scrolling text</option>
+      </select></label>
+      <button id="run" type="button" disabled>Run</button>
       <button id="stop" type="button" disabled>Close sail</button>
-      <p>Click the sail to focus. Enter starts Glimmer Meadow. Use arrows to move and Space to bloom.</p>
     </div>
+    <p>Click the sail to send keyboard input. In Glimmer Meadow, press Enter to start, then use arrows to move and Space to bloom.</p>
     <div role="status">
       <p id="boot">Checking this browser…</p>
       <p id="jspi"></p>
