@@ -1,0 +1,263 @@
+// One service peer per private Room. Each peer gets its own bounded queue
+// and task allowance, so the world never waits for its socket to drain.
+pub type Opened: codec + send {
+    ship: u32,
+    generation: u64
+}
+
+pub type Request: send {
+    caller: runner.Caller,
+    reply: Sender[Result[Opened, berths.Refusal]],
+}
+
+pub type Environment: send {
+    address: Addr,
+    keys: List[Bytes],
+    token: Bytes,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+}
+
+type Peer: send {
+    room: runner.room_client.Dial,
+    captain: Bytes,
+    session: world.Session,
+    alive: Latest[bool],
+}
+
+pub type Job: send {
+    env: Environment,
+    opens: Receiver[Request],
+    seed: u64,
+}
+
+fn pump(take peer: Peer) waits {
+    let Peer(room: take dial, captain: take captain, session: take session, alive: take alive) =
+        take peer
+    let clock = dial.clock
+    let room: Result[runner.room_client.Room[Bytes], runner.room_client.RoomError] =
+        runner.room_client.join(take dial)
+    if let Ok(take joined) = take room {
+        let mut r = take joined
+        let mut messages: List[runner.room_client.RoomIn[Bytes]] = list.new()
+        let mut last_tick: Option[u64] = None
+        let mut recipient: Option[u32] = None
+        let arrival = host.mono_ns(clock) + 10000000000
+        let commands: std.codec.Codec[world.Intent] = std.codec.of()
+        let frames: std.codec.Codec[world.Snapshot] = std.codec.of()
+        loop {
+            let start = host.mono_ns(clock)
+            let mut left = false
+            let mut gap = false
+            let mut remaining = 8192u64
+            let mut count = 0u32
+            for _ in 0u64 .. 8u64 {
+                list.clear(mut messages)
+                if let Ok(true) = runner.room_client.try_next(mut r, mut messages) {} else {
+                    left = true
+                    break
+                }
+                if list.len(messages) == 0 {
+                    break
+                }
+                for event in messages {
+                    match event {
+                        Joined(id, who) => {
+                            if berths.captain(who) && who.subject == captain {
+                                recipient = Some(id)
+                                last_tick = None
+                            }
+                        },
+                        Left(id) => if recipient == Some(id) {
+                            left = true
+                        },
+                        Lost => {
+                            gap = true
+                        },
+                        Message(id, payload) => {
+                            let n = list.len(payload)
+                            if gap || recipient != Some(id) || n > 4096 || n > remaining || count >=
+                                8 {
+                                continue
+                            }
+                            count += 1
+                            remaining -= n
+                            if let Ok(take intent) = std.codec.decode(commands, payload) {
+                                let _ = channel.try_send(session.input, world.Input(
+                                    length: int.narrow(n), intent: take intent))
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if left || recipient == None && start >= arrival {
+                break
+            }
+            if gap {
+                last_tick = None
+            }
+            let current = latest.read(session.snapshots)
+            if let Some(id) = recipient {
+                if Some(current.tick) != last_tick {
+                    let mut payload: Bytes = list.new()
+                    result.unwrap(std.codec.encode(frames, current, mut payload))
+                    if let Error(_) = runner.room_client.send(mut r, ToPeer(id, take payload)) {
+                        break
+                    }
+                    last_tick = Some(current.tick)
+                }
+            }
+            host.sleep_until(clock, start + 33333333)
+        }
+        let _ = runner.room_client.leave(take r)
+    }
+    latest.publish(alive, arc.new(false))
+}
+
+type Writer {
+    client: runner.client.Client,
+    renew_at: u64,
+}
+
+fn renew_at(env: Environment) -> u64 {
+    let socket = runner.wire_defaults(65536).socket
+    host.mono_ns(env.clock) + socket.idle_ms * 750000
+}
+
+fn writer(env: Environment, previous: Option[runner.wire_client.Resume]) -> Result[Writer,
+    berths.Refusal] waits {
+    let client = runner.client.client_at(env.net, env.clock, env.random, env.keys,
+        runner.wire_defaults(65536).socket, env.address, ocean_route.authority(), Some(clone(
+        env.token)), previous, 3000) ?=> |_| Storage
+    Ok(Writer(client: take client, renew_at: renew_at(env)))
+}
+
+fn persist(mut link: Writer, env: Environment, request: berths.Change) -> Result[(berths.Ownership,
+    u64), berths.Refusal] waits {
+    let entry = runner.client.transact_entry(code.describe(berths.change))
+    let answer = runner.client.call(mut link.client, entry, clone(request), 3000)
+    let Ok(take got) = take answer else {
+        link.renew_at = 0
+        return Error(Storage)
+    }
+    link.renew_at = renew_at(env)
+    match got.answer {
+        Returned(Ok(record)) => Ok((record, got.version)),
+        Returned(Error(problem)) => Error(problem),
+        _ => Error(Storage),
+    }
+}
+
+type Connection {
+    ship: u32,
+    alive: Latest[bool],
+    task: Task[()],
+}
+
+fn open_seat(mut sea: world.Ocean, mut link: Writer, env: Environment, caller: runner.Caller,
+    mut peers: List[Connection]) -> Result[Opened, berths.Refusal] waits {
+    if !berths.captain(caller) {
+        return Error(Forbidden)
+    }
+    let mut old: Option[u64] = None
+    for i in 0u64 .. list.len(sea.seats) {
+        if sea.seats[i].owner == caller.subject {
+            old = Some(i)
+        }
+    }
+    if old == None && list.len(peers) >= 12 {
+        return Error(Occupied)
+    }
+    let (vessel, revision) = persist(mut link, env, Attach(clone(caller.subject), old == None))?
+    let session = world.attach(mut sea, caller, vessel, revision)?
+    if let Some(i) = old {
+        for p in 0u64 .. list.len(peers) {
+            if peers[p].ship == vessel.ship {
+                let retired = list.remove(mut peers, p)
+                let Connection(task: take worker, ..) = take retired
+                let _ = task.cancel_join(take worker)
+                break
+            }
+        }
+    }
+    let mut arg: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of_bytes(), caller.subject, mut arg))
+    let alive = latest.new(arc.new(true))
+    let dial = runner.room_client.Dial(tasks: env.tasks, net: env.net, address: env.address,
+        clock: env.clock, random: env.random, keys: clone(env.keys), token: Some(clone(env.token)),
+        socket: runner.wire_defaults(65536).socket, entry: 1, arg: take arg, within_ms: 5000,
+        idle_ms: 3000)
+    let worker = task.spawn(env.tasks, bytes 8388608, Peer(room: take dial, captain: clone(
+        caller.subject), session: take session, alive: latest.handle(alive)), pump)
+    list.push(mut peers, Connection(ship: vessel.ship, alive: take alive, task: take worker))
+    Ok(Opened(ship: vessel.ship, generation: vessel.generation))
+}
+
+pub fn run(take job: Job) waits {
+    let Job(env: take env, opens: take opens, seed) = take job
+    let mut ocean = world.ocean(seed)
+    let mut peers: List[Connection] = list.new()
+    let mut active: Option[Writer] = None
+    let mut resume: Option[runner.wire_client.Resume] = None
+    let mut retry_at = 0u64
+    let mut at = host.mono_ns(env.clock)
+    loop {
+        host.sleep_until(env.clock, at)
+        at = order.max(at + 33333333, host.mono_ns(env.clock))
+        let mut i = list.len(peers)
+        while i > 0 {
+            i -= 1
+            if !latest.read(peers[i].alive) {
+                let old = list.remove(mut peers, i)
+                let Connection(ship: id, task: take worker, ..) = take old
+                let _ = task.join(take worker)
+                for s in 0u64 .. list.len(ocean.seats) {
+                    if ocean.seats[s].ship.hull.id == id {
+                        let _ = list.remove(mut ocean.seats, s)
+                        break
+                    }
+                }
+            }
+        }
+        let now = host.mono_ns(env.clock)
+        let expired = match view active {
+            Some(link) => now >= link.renew_at,
+            None => false
+        }
+        if expired {
+            let Some(take old) = replace(mut active, None) else {
+                return
+            }
+            let Writer(client: take prior, renew_at: deadline) = take old
+            // An unanswered call may already have committed at its old position.
+            // Use a fresh stream before accepting a different transaction.
+            resume = if deadline == 0 {
+                None
+            } else {
+                Some(runner.client.resume_at(prior))
+            }
+            runner.client.close(take prior)
+        }
+        if let None = active {
+            if now >= retry_at {
+                retry_at = now + 250000000
+                if let Ok(take ready) = writer(env, resume) {
+                    active = Some(take ready)
+                }
+            }
+        }
+        if let Some(mut link) = active {
+            if let Ok(take request) = channel.try_receive(opens) {
+                let result = open_seat(mut ocean, mut link, env, request.caller, mut peers)
+                let _ = channel.try_send(request.reply, take result)
+            }
+            world.advance(mut ocean, scoped fn(request: berths.Change) -> Result[(berths.Ownership,
+                u64), berths.Refusal] waits {
+                persist(mut link, env, request)
+            })
+        }
+    }
+}

@@ -5,7 +5,19 @@ version = 2
 id = "hirsel.ai/fleet/harbour@1"
 version = "1.0.0"
 source = "member:harbour"
-edges = ["std@1"]
+edges = ["hirsel.ai/fleet/ocean@1", "jwtbind@1", "mcp@1", "runner@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/ocean@1"
+version = "1.0.0"
+source = "member:harbour/ocean"
+edges = ["hirsel.ai/fleet/sailing@1", "jwtbind@1", "mcp@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/room_trial@1"
+version = "1.0.0"
+source = "member:harbour/trial"
+edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/fleet/sailing@1", "runner@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/sailing@1"
@@ -20,6 +32,26 @@ source = "member:sim/trace"
 edges = ["hirsel.ai/fleet/sailing@1", "std@1"]
 
 [[package]]
+id = "jwtbind@1"
+source = "toolchain"
+edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "mcp@1"
+source = "toolchain"
+edges = ["std@1"]
+
+[[package]]
+id = "runner@1"
+source = "toolchain"
+edges = ["std@1", "store@1"]
+
+[[package]]
 id = "std@1"
 source = "toolchain"
 edges = []
+
+[[package]]
+id = "store@1"
+source = "toolchain"
+edges = ["std@1"]

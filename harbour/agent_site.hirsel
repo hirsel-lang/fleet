@@ -1,0 +1,65 @@
+fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = view state.agent else {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    mcp.server.handle(req, scratch, mut reply, site)
+}
+
+fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
+    random: Random, take cfg: std.http.Config, take routing: std.router.Router[Harbour],
+    make: scoped[view] fn() -> Harbour, config: Dir, port: u16) -> Result[(),
+    std.http.ServeError] waits {
+    // Only the issuer's public key set belongs in the harbour distribution directory.
+    let verifier: Option[jwtbind.Verifier] = match std.file.read_string_bounded(config,
+        "harbour-jwks.json", 65536) {
+        Ok(take keys) => {
+            let issuer = jwtbind.issuer_defaults("fleet.harbour", "ocean", 2, std.jwt.allow(EdDsa))
+            match jwtbind.verifier(take issuer, Static(take keys), net, System, clock, random,
+                tasks) {
+                Ok(take seeded) => Some(take seeded),
+                Error(_) => None,
+            }
+        },
+        Error(_) => None,
+    }
+    let mut origin = string.from("http://127.0.0.1:")
+    string.push_u64(mut origin, int.widen(port))
+    let mut origins: List[String] = list.new()
+    list.push(mut origins, take origin)
+    let server = arc.new(mcp.server.Server(identity: mcp.rpc.Identity(name: "Fleet Harbour",
+        version: "1"), origins: take origins, tools: Fixed(ocean.agents.tools()),
+        resources: list.new(), event_max: 32768, producer_bytes: 1048576, producer_steps: 1000000))
+    let (take registry, take sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 32,
+        3600000))
+    let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
+        16)
+    let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
+        keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))), net,
+        clock, tasks, random)
+    let hub = task.spawn(tasks, bytes 134217728, ocean.agents.Hub(ports: take ports,
+        requests: take receive), ocean.agents.serve)
+    let plan: scoped[view] fn() -> std.http.ConnectionPlan[Harbour, Receiver[mcp.server.Invocation[
+        ocean.agents.Principal]]] = fn() -> std.http.ConnectionPlan[Harbour, Receiver[
+        mcp.server.Invocation[ocean.agents.Principal]]] {
+        let mut state = make()
+        if let Some(keys) = view verifier {
+            let params = ocean.agents.Params(verifier: jwtbind.grant(keys),
+                requests: channel.sender(requests))
+            let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
+                mcp.server.connection(server, registry, take params, ocean.agents.verify)
+            state.agent = Some(take endpoint)
+            return std.http.ConnectionPlan(state: take state, retire: take retire)
+        }
+        std.http.ConnectionPlan(state: take state, retire: None)
+    }
+    let served = std.http.serve_with_stream_context(take listeners, clock, tasks, take cfg,
+        take routing, 8192, plan, fn(_site: Harbour, _end: std.http.RequestEnd) {}, fn(
+        _from: Receiver[mcp.server.Invocation[ocean.agents.Principal]]) -> bool {
+        false
+    }, fn(take _from: Receiver[mcp.server.Invocation[ocean.agents.Principal]]) {}, 0,
+        mcp.server.promote, mcp.server.drive, fn() {}, None)
+    let _ = std.task.cancel_join(take hub)
+    let _ = std.task.cancel_join(take sessions)
+    served
+}

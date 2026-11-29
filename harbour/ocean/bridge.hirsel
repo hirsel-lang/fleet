@@ -1,0 +1,101 @@
+// The native side of a captain's private game Room. The opening ticket and
+// the relay's verified roster bind every message to this session generation.
+pub type Ports: send {
+    address: Addr,
+    keys: List[Bytes],
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+}
+
+pub type Membership {
+    room: runner.room_client.Room[Bytes],
+    principal: runner.Caller,
+    ticket: peers.Opened,
+    service_peer: Option[u32],
+    image: Option[world.Snapshot],
+    next: u64,
+}
+
+pub fn connect(ports: Ports, token: Bytes) -> Result[Membership, berths.Refusal] waits {
+    let socket = runner.wire_defaults(65536).socket
+    let mut client = runner.client.client_at(ports.net, ports.clock, ports.random, ports.keys,
+        socket, ports.address, ocean_route.authority(), Some(clone(token)), None,
+        3000) ?=> |reason| match reason {
+        ConnectDenied => Forbidden,
+        ConnectUnavailable => Occupied,
+        _ => Storage
+    }
+    let who = runner.client.bound_caller(client)
+    let opening = runner.client.call(mut client, runner.client.granted_entry(code.describe(
+        main.open)), (), 3000)
+    runner.client.close(take client)
+    let Ok(take response) = take opening else {
+        return Error(Storage)
+    }
+    let ticket = match view response.answer {
+        Returned(Ok(opened)) => opened,
+        Returned(Error(refusal)) => return Error(refusal),
+        Refused(Overloaded) => return Error(Occupied),
+        _ => return Error(Storage),
+    }
+    let mut arg: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of_bytes(), who.subject, mut arg))
+    let dial = runner.room_client.Dial(tasks: ports.tasks, net: ports.net, address: ports.address,
+        clock: ports.clock, random: ports.random, keys: clone(ports.keys), token: Some(clone(
+        token)), socket, entry: 1, arg: take arg, within_ms: 5000, idle_ms: 3000)
+    let room: runner.room_client.Room[Bytes] = runner.room_client.join(take dial) ?=> |_| Forbidden
+    Ok(Membership(room: take room, principal: take who, ticket, service_peer: None, image: None,
+        next: 1))
+}
+
+pub fn poll(mut joined: Membership) -> Result[bool, berths.Refusal] waits {
+    let codec: std.codec.Codec[world.Snapshot] = std.codec.of()
+    let mut events: List[runner.room_client.RoomIn[Bytes]] = list.new()
+    if let Ok(true) = runner.room_client.try_next(mut joined.room, mut events) {} else {
+        return Error(Stale)
+    }
+    for event in events {
+        match event {
+            Joined(id, caller) => if berths.service(caller) {
+                joined.service_peer = Some(id)
+            },
+            Left(id) => if joined.service_peer == Some(id) {
+                return Error(Stale)
+            },
+            Lost => {
+                joined.image = None
+            },
+            Message(id, raw) => if joined.service_peer == Some(id) {
+                let image = std.codec.decode(codec, raw) ?=> |_| Invalid
+                if image.generation != joined.ticket.generation || image.ship !=
+                    joined.ticket.ship {
+                    return Error(Stale)
+                }
+                joined.image = Some(take image)
+            },
+            _ => {},
+        }
+    }
+    Ok(list.len(events) > 0)
+}
+
+pub fn intent(mut joined: Membership, action: world.Action) -> Result[u64, berths.Refusal] waits {
+    let Some(id) = joined.service_peer else {
+        return Error(Stale)
+    }
+    let command = world.Intent(captain: clone(joined.principal.subject), ship: joined.ticket.ship,
+        generation: joined.ticket.generation, sequence: joined.next, action: action)
+    let codec: std.codec.Codec[world.Intent] = std.codec.of()
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, command, mut payload))
+    runner.room_client.send(mut joined.room, ToPeer(id, take payload)) ?=> |_| Stale
+    joined.next += 1
+    Ok(command.sequence)
+}
+
+pub fn close(take joined: Membership) waits {
+    let Membership(room: take room, ..) = take joined
+    let _ = runner.room_client.leave(take room)
+}

@@ -1,0 +1,297 @@
+pub type Params: send {
+    verifier: jwtbind.Grant,
+    requests: Sender[Call],
+}
+
+pub type Principal: send {
+    token: Bytes,
+    captain: Bytes,
+    requests: Sender[Call],
+}
+
+pub type Call: send {
+    captain: Bytes,
+    token: Bytes,
+    action: Option[world.Action],
+    reply: Sender[Result[world.Snapshot, berths.Refusal]],
+}
+
+pub fn verify(token: Option[String], app: Params) -> Option[Principal] {
+    let Some(text) = view token else {
+        return None
+    }
+    let credential = string.as_bytes(text)
+    let Ok(verified) = jwtbind.bind(app.verifier, credential) else {
+        return None
+    }
+    if !berths.captain(verified.caller) {
+        return None
+    }
+    Some(Principal(token: clone(credential), captain: clone(verified.caller.subject),
+        requests: channel.sender(app.requests)))
+}
+
+type ObserveArgs: codec {}
+
+type Course: codec {
+    turn: i32,
+    anchored: bool,
+    sheet: i32
+}
+
+type Trim: codec {
+    sheet: i32
+}
+
+type FollowArgs: codec {
+    leader: u32,
+    formation: sailing.Formation
+}
+
+type MoorArgs: codec {
+    ring: u32
+}
+
+fn input[T: codec](call: mcp.server.Call) -> Option[T] {
+    let format: std.json.Format[T] = result.unwrap(std.json.interop())
+    match std.json.decode_typed(format, clone(string.as_bytes(call.arguments)), 4096) {
+        Ok(take v) => Some(take v),
+        Error(_) => None,
+    }
+}
+
+fn command(who: Principal, action: Option[world.Action]) -> Result[world.Snapshot,
+    berths.Refusal] waits {
+    let (to, from): (Sender[Result[world.Snapshot, berths.Refusal]], Receiver[Result[world.Snapshot,
+        berths.Refusal]]) = channel.new(1)
+    if let Error(_) = channel.try_send(who.requests, Call(captain: clone(who.captain), token: clone(
+        who.token), action, reply: take to)) {
+        return Error(Occupied)
+    }
+    match channel.receive(from) {
+        Ok(take v) => take v,
+        Error(_) => Error(Stale)
+    }
+}
+
+fn answer(take value: Result[world.Snapshot, berths.Refusal]) -> mcp.server.Step {
+    let Ok(image) = value else {
+        return ToolError("Harbour refused the operation")
+    }
+    let format: std.json.Format[world.Snapshot] = result.unwrap(std.json.interop())
+    Text(result.unwrap(std.json.to_string(format, image)))
+}
+
+fn observe(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
+    mcp.server.Step waits {
+    answer(command(mcp.server.context(caller), None))
+}
+
+fn helm(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
+    mcp.server.Step waits {
+    let Some(v): Option[Course] = input(call) else {
+        return ToolError("Invalid helm")
+    }
+    answer(command(mcp.server.context(caller), Some(Steer(sailing.Helm(turn: v.turn, sheet: v.sheet,
+        anchored: v.anchored)))))
+}
+
+fn trim(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
+    mcp.server.Step waits {
+    let Some(v): Option[Trim] = input(call) else {
+        return ToolError("Invalid sheet")
+    }
+    let who = mcp.server.context(caller)
+    let Ok(image) = command(who, None) else {
+        return ToolError("Ship unavailable")
+    }
+    for ship in image.fleet {
+        if ship.hull.id == image.ship {
+            return answer(command(who, Some(Steer(sailing.Helm(turn: ship.helm.turn, sheet: v.sheet,
+                anchored: ship.helm.anchored)))))
+        }
+    }
+    ToolError("Ship unavailable")
+}
+
+fn follow(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
+    mcp.server.Step waits {
+    let Some(v): Option[FollowArgs] = input(call) else {
+        return ToolError("Invalid formation")
+    }
+    answer(command(mcp.server.context(caller), Some(Follow(v.leader, v.formation))))
+}
+
+fn moor(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
+    mcp.server.Step waits {
+    let Some(v): Option[MoorArgs] = input(call) else {
+        return ToolError("Invalid ring")
+    }
+    answer(command(mcp.server.context(caller), Some(Moor(v.ring))))
+}
+
+fn tool[T: codec](name: String, description: String, format: std.json.Format[T], run: fn(
+    mut mcp.server.Call, Clock, mcp.server.Caller[Principal]) -> mcp.server.Step waits) ->
+    mcp.server.Tool[Principal] {
+    mcp.server.Tool(name: clone(name), description: clone(description), input_schema: result.unwrap(
+        mcp.server.schema(format, list.new())), call: run)
+}
+
+pub fn tools() -> List[mcp.server.Tool[Principal]] {
+    let o: std.json.Format[ObserveArgs] = result.unwrap(std.json.interop())
+    let h: std.json.Format[Course] = result.unwrap(std.json.interop())
+    let t: std.json.Format[Trim] = result.unwrap(std.json.interop())
+    let f: std.json.Format[FollowArgs] = result.unwrap(std.json.interop())
+    let m: std.json.Format[MoorArgs] = result.unwrap(std.json.interop())
+    let mut catalog: List[mcp.server.Tool[Principal]] = list.new()
+    list.push(mut catalog, tool("observe", "Read the latest harbour snapshot", o, observe))
+    list.push(mut catalog, tool("helm", "Steer or anchor your ship", h, helm))
+    list.push(mut catalog, tool("trim", "Set your sheet from 0 to 100, or -1 for auto", t, trim))
+    list.push(mut catalog, tool("follow", "Take a formation slot behind a ship", f, follow))
+    list.push(mut catalog, tool("moor", "Claim a nearby lighthouse ring", m, moor))
+    take catalog
+}
+
+type Agent: send {
+    ports: bridge.Ports,
+    token: Bytes,
+    captain: Bytes,
+    calls: Receiver[Call],
+    live: Latest[bool],
+}
+
+type Pending {
+    sequence: u64,
+    after: u64,
+    reply: Sender[Result[world.Snapshot, berths.Refusal]],
+}
+
+fn drive(take job: Agent) waits {
+    let joined = bridge.connect(job.ports, job.token)
+    if let Ok(take connected) = take joined {
+        let mut session = take connected
+        let mut until = host.mono_ns(job.ports.clock) + 60000000000
+        let mut pending: Option[Pending] = None
+        loop {
+            let now = host.mono_ns(job.ports.clock)
+            if now >= until {
+                break
+            }
+            let mut closed = false
+            for _ in 0u64 .. 8u64 {
+                match bridge.poll(mut session) {
+                    Ok(true) => {},
+                    Ok(false) => break,
+                    Error(_) => {
+                        closed = true
+                        break
+                    },
+                }
+            }
+            if closed {
+                break
+            }
+            let seen: Option[world.Snapshot] = clone(session.image)
+            if let Some(image) = take seen {
+                let mut settled = false
+                if let Some(p) = view pending {
+                    if image.accepted >= p.sequence || image.tick >= p.after {
+                        let reply: Result[world.Snapshot, berths.Refusal] = if image.accepted ==
+                            p.sequence {
+                            Ok(clone(image))
+                        } else {
+                            Error(Invalid)
+                        }
+                        let _ = channel.try_send(p.reply, take reply)
+                        settled = true
+                    }
+                }
+                if settled {
+                    pending = None
+                }
+                if let None = pending {
+                    if let Ok(take ask) = channel.try_receive(job.calls) {
+                        until = now + 60000000000
+                        if ask.captain != session.principal.subject {
+                            let _ = channel.try_send(ask.reply, Error(Forbidden))
+                        } else if let Some(action) = ask.action {
+                            match bridge.intent(mut session, action) {
+                                Ok(sequence) => {
+                                    pending = Some(Pending(sequence, after: image.tick + 9,
+                                        reply: channel.sender(ask.reply)))
+                                },
+                                Error(problem) => {
+                                    let _ = channel.try_send(ask.reply, Error(problem))
+                                },
+                            }
+                        } else {
+                            let _ = channel.try_send(ask.reply, Ok(clone(image)))
+                        }
+                    }
+                }
+            }
+            host.sleep_until(job.ports.clock, now + 33333333)
+        }
+        bridge.close(take session)
+    }
+    latest.publish(job.live, arc.new(false))
+}
+
+type AgentSeat {
+    captain: Bytes,
+    calls: Sender[Call],
+    live: Latest[bool],
+    worker: Task[()],
+}
+
+pub type Hub: send {
+    ports: bridge.Ports,
+    requests: Receiver[Call]
+}
+
+pub fn serve(take hub: Hub) waits {
+    let mut seats: List[AgentSeat] = list.new()
+    while let Ok(take request) = channel.receive(hub.requests) {
+        let mut i = list.len(seats)
+        let mut found: Option[u64] = None
+        while i > 0 {
+            i -= 1
+            if !latest.read(seats[i].live) {
+                let done = list.remove(mut seats, i)
+                let AgentSeat(worker: take worker, ..) = take done
+                let _ = task.join(take worker)
+            }
+        }
+        for s in 0u64 .. list.len(seats) {
+            if seats[s].captain == request.captain {
+                found = Some(s)
+                break
+            }
+        }
+        if found == None {
+            if list.len(seats) >= 12 {
+                let _ = channel.try_send(request.reply, Error(Occupied))
+                continue
+            }
+            let (calls, inbox): (Sender[Call], Receiver[Call]) = channel.new(8)
+            let live = latest.new(arc.new(true))
+            let ports = bridge.Ports(address: hub.ports.address, keys: clone(hub.ports.keys),
+                net: hub.ports.net, clock: hub.ports.clock, tasks: hub.ports.tasks,
+                random: hub.ports.random)
+            let worker = task.spawn(hub.ports.tasks, bytes 8388608, Agent(ports: take ports,
+                token: clone(request.token), captain: clone(request.captain), calls: take inbox,
+                live: latest.handle(live)), drive)
+            found = Some(list.len(seats))
+            list.push(mut seats, AgentSeat(captain: clone(request.captain), calls: take calls,
+                live: take live, worker: take worker))
+        }
+        let ack = channel.sender(request.reply)
+        if let Error(_) = channel.try_send(seats[option.unwrap(found)].calls, take request) {
+            let _ = channel.try_send(ack, Error(Occupied))
+        }
+    }
+    while let Some(take seat) = list.pop(mut seats) {
+        let AgentSeat(worker: take worker, ..) = take seat
+        let _ = task.cancel_join(take worker)
+    }
+}

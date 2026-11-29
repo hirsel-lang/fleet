@@ -1,0 +1,16 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fleet/room_trial",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("ocean", Path(package: "hirsel.ai/fleet/ocean", major: 1, path: "../ocean",
+            authority: [Net, Clock, Tasks, Random, Dir, Args, Process, Stderr, Secret, Cred])),
+        ("sailing", Path(package: "hirsel.ai/fleet/sailing", major: 1, path: "../../sim", authority: [])),
+    ],
+    build: Some(Build(root_limit: Some(536870912))),
+    program: Some(Program(grants: Some([Dir("ocean-config"), Clock, Random, Tasks, Stdout,
+        Net(Connect(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18004))]))),
+)

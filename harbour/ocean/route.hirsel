@@ -1,0 +1,12 @@
+pub type Route: send {
+    shard: u64,
+    address: Addr
+}
+
+pub fn resolve() -> Route {
+    Route(shard: 1, address: Addr(ip: V4(0x7f000001u32), port: 18004))
+}
+
+pub fn authority() -> Bytes {
+    b"127.0.0.1:18004"
+}

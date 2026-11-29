@@ -1,0 +1,112 @@
+pub type Ownership: codec + send {
+    ship: u32,
+    generation: u64,
+    last_safe: Option[u32],
+    occupied: Option[u32],
+}
+
+pub type Change: codec + send = Attach(Bytes, bool) | Berth(Bytes, u32, u64, Option[u32])
+
+pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage
+
+pub type Tables: shareable + send {
+    captains: store.Table[Bytes, Ownership],
+    rings: store.Table[u32, u32],
+    serial: store.Cell[u32],
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let codec: std.codec.Codec[Ownership] = std.codec.of()
+    let captains = store.declare_table(mut d, "captains", std.codec.key_bytes(), codec)?
+    let rings = store.declare_table(mut d, "berths", std.codec.key_u32(), std.codec.of_u32())?
+    let serial = store.declare_cell(mut d, "ship-serial", std.codec.of_u32())?
+    Ok(Tables(captains: store.finish(mut d, take captains)?, rings: store.finish(mut d,
+        take rings)?, serial: take serial))
+}
+
+pub fn service(caller: runner.Caller) -> bool {
+    caller.issuer == 2 && caller.subject == b"fleet.world"
+}
+
+pub fn captain(caller: runner.Caller) -> bool {
+    caller.issuer == 2 && !service(caller) && list.len(caller.subject) > 0
+}
+
+// Only the world may submit a berth decision. Store serializes the occupancy
+// check, old-ring release and safe-berth update in one recovered transaction.
+pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take request: Change) ->
+    Result[Ownership, Refusal] {
+    if !service(caller) {
+        return Error(Forbidden)
+    }
+    match take request {
+        Attach(take owner, recovering) => {
+            if list.len(owner) == 0 || owner == b"fleet.world" {
+                return Error(Invalid)
+            }
+            let mut current = match store.fetch(tx, tables.captains, owner) ?=> |_| Storage {
+                Some(previous) => previous,
+                None => {
+                    let next = match store.cell_fetch(tx, tables.serial) ?=> |_| Storage {
+                        Some(id) => id + 1,
+                        None => 1,
+                    }
+                    store.cell_set(mut tx, tables.serial, next) ?=> |_| Storage
+                    Ownership(ship: next, generation: 0, last_safe: None, occupied: None)
+                },
+            }
+            if recovering && current.occupied == None {
+                if let Some(safe) = current.last_safe {
+                    let occupant = store.fetch(tx, tables.rings, safe) ?=> |_| Storage
+                    if occupant == None {
+                        store.put(mut tx, tables.rings, safe, current.ship) ?=> |_| Storage
+                        current.occupied = Some(safe)
+                    }
+                }
+            }
+            current.generation += 1
+            store.put(mut tx, tables.captains, owner, current) ?=> |_| Storage
+            Ok(current)
+        },
+        Berth(take owner, ship, gen, ring) => {
+            let Some(previous) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {
+                return Error(Stale)
+            }
+            if previous.ship != ship || previous.generation != gen {
+                return Error(Stale)
+            }
+            let mut updated = previous
+            if let Some(id) = ring {
+                if let None = sailing.mooring(id) {
+                    return Error(Invalid)
+                }
+                if let Some(occupant) = store.fetch(tx, tables.rings, id) ?=> |_| Storage {
+                    if occupant != ship {
+                        return Error(Occupied)
+                    }
+                }
+                store.put(mut tx, tables.rings, id, ship) ?=> |_| Storage
+                updated.last_safe = Some(id)
+            }
+            if let Some(old) = previous.occupied {
+                if Some(old) != ring {
+                    let _ = store.delete(mut tx, tables.rings, old) ?=> |_| Storage
+                }
+            }
+            updated.occupied = ring
+            store.put(mut tx, tables.captains, owner, updated) ?=> |_| Storage
+            Ok(updated)
+        },
+    }
+}
+
+pub fn admit(tx: store.Tx, tables: Tables, caller: runner.Caller, take owner: Bytes) -> Result[
+    runner.Answer[runner.Grant], Capacity] {
+    let allowed = list.len(owner) > 0 && owner != b"fleet.world" && (service(caller) || captain(
+        caller) && owner == caller.subject)
+    Ok(runner.Answer(value: if allowed {
+        Join
+    } else {
+        Denied
+    }, covers: runner.covers()))
+}

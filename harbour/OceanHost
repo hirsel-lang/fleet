@@ -1,0 +1,19 @@
+#!/bin/sh
+# Start or stop the single loopback ocean Place via the user service manager.
+set -eu
+unit=fleet-ocean-harbour
+case "${1:-}" in
+  start)
+    exe=$(realpath "${2:?built ocean executable required}")
+    home_dir=$(realpath "${3:?directory containing ocean-config required}")
+    test -r "$home_dir/ocean-config/jwks.json"
+    test -r "$home_dir/ocean-config/world.jwt"
+    mkdir -p "$home_dir/ocean-volume"
+    exec systemd-run --user --collect --unit "$unit" --property=KillSignal=SIGTERM \
+      --working-directory "$home_dir" -- "$exe"
+    ;;
+  stop)
+    exec systemctl --user stop "$unit.service"
+    ;;
+  *) echo 'usage: OceanHost start EXECUTABLE HARBOUR_DIRECTORY | stop' >&2; exit 2 ;;
+esac

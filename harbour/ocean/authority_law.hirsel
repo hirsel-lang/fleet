@@ -1,0 +1,89 @@
+fn disk_change(mut tx: store.Tx, input: (berths.Tables, berths.Change)) -> Result[berths.Ownership,
+    berths.Refusal] {
+    berths.change(mut tx, input.0, store.Caller(issuer: 2, subject: b"fleet.world"), clone(input.1))
+}
+
+fn persist(mut db: store.Db, tables: berths.Tables, request: berths.Change) -> Result[(
+    berths.Ownership, u64), berths.Refusal] waits {
+    let context: (berths.Tables, berths.Change) = (store.copy_env(tables), clone(request))
+    match store.run(mut db, None, context, disk_change) ?=> |_| Storage {
+        Committed(done) => {
+            store.durable(mut db, done.ticket) ?=> |_| Storage
+            Ok((done.value, store.version(store.snapshot(db))))
+        },
+        Aborted(undone) => Error(undone.value),
+        _ => Error(Storage),
+    }
+}
+
+fn provision(mut db: store.Db, caller: runner.Caller, tables: berths.Tables, mut sea: Ocean) ->
+    Session waits {
+    let (vessel, revision) = result.unwrap(persist(mut db, tables, Attach(clone(caller.subject),
+        true)))
+    result.unwrap(attach(mut sea, caller, vessel, revision))
+}
+
+fn enqueue(s: Session, name: Bytes, seq: u64, action: Action) {
+    let command = Intent(captain: clone(name), ship: s.ship, generation: s.generation,
+        sequence: seq, action: action)
+    result.unwrap(channel.try_send(s.input, Input(length: 128, intent: take command)))
+}
+
+@test
+fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    u64] waits {
+    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let mut db = result.unwrap(store.open(tasks, volume, clock, random, options))
+    let mut declaration = result.unwrap(store.declare(db, Migrate))
+    let tables = result.unwrap(berths.schema(mut declaration))
+    let _ = result.unwrap(store.seal(mut db, take declaration))
+    let north = store.Caller(issuer: 2, subject: b"north")
+    let south = store.Caller(issuer: 2, subject: b"south")
+    let mut sea = ocean(8004)
+    let a = provision(mut db, north, tables, mut sea)
+    let b = provision(mut db, south, tables, mut sea)
+    let ring = option.unwrap(sailing.mooring(0))
+    // The captain can send helm, never a pose. Both real hulls start at the ring.
+    for i in 0u64 .. 2u64 {
+        sea.seats[i].ship.hull.x = ring.x
+        sea.seats[i].ship.hull.z = ring.z
+    }
+    for n in 1u64 .. 9u64 {
+        enqueue(a, b"north", n, Moor(0))
+    }
+    enqueue(b, b"north", 90, Moor(0))
+    enqueue(b, b"south", 1, Moor(0))
+    enqueue(b, b"south", 2, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    for _ in 0u64 .. 3u64 {
+        advance(mut sea, scoped fn(request: berths.Change) -> Result[(berths.Ownership, u64),
+            berths.Refusal] waits {
+            persist(mut db, tables, request)
+        })
+    }
+    let first = latest.read(a.snapshots)
+    let second = latest.read(b.snapshots)
+    if first.accepted != 1 || first.fleet[0].berth != Some(0u32) || first.fleet[0].revision == 0 ||
+        second.accepted != 2 || second.fleet[1].berth != None || second.fleet[1].hull.heading == 0 {
+        return Error(1)
+    }
+    result.unwrap(store.close(take db))
+    let mut reopened = result.unwrap(store.open(tasks, volume, clock, random, options))
+    let mut declared = result.unwrap(store.declare(reopened, Open))
+    let recovered = result.unwrap(berths.schema(mut declared))
+    let _ = result.unwrap(store.seal(mut reopened, take declared))
+    let mut fresh = ocean(8004)
+    let again = provision(mut reopened, north, recovered, mut fresh)
+    let after = latest.read(again.snapshots)
+    if again.ship != a.ship || again.generation <= a.generation || after.fleet[0].hull.x !=
+        ring.x || after.fleet[0].berth != Some(0u32) {
+        return Error(2)
+    }
+    let stale = persist(mut reopened, recovered, Berth(b"north", a.ship, a.generation, None))
+    if let Error(Stale) = stale {} else {
+        return Error(3)
+    }
+    result.unwrap(store.close(take reopened))
+    Ok(())
+}

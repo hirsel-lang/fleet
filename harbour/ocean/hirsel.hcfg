@@ -1,0 +1,21 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fleet/ocean",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("route.hirsel", "ocean_route"), ("store.hirsel", "berths"), ("world.hirsel", "world"), ("runtime.hirsel", "peers"), ("bridge.hirsel", "bridge"), ("agents.hirsel", "agents"), ("place.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
+        ("mcp", Toolchain(package: "mcp", major: 1, authority: [])),
+        ("sailing", Path(package: "hirsel.ai/fleet/sailing", major: 1, path: "../../sim", authority: [])),
+    ],
+    build: Some(Build(root_limit: Some(1610612736))),
+    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
+        grants: Some([Dir("ocean-volume"), Dir("ocean-config"), Clock, Random, Tasks, Process, Stderr,
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18004)),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18004))]))),
+    tests: Some(Tests(sources: [("authority_law.hirsel", "world")], root_limit: Some(536870912),
+        grants: [Clock, Random, Tasks, Dir(".")], runs: [])),
+)

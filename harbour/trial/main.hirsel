@@ -1,0 +1,93 @@
+fn caught_up(mut member: ocean.bridge.Membership, clock: Clock, sequence: u64) -> bool waits {
+    let limit = host.mono_ns(clock) + 5000000000
+    while host.mono_ns(clock) < limit {
+        for _ in 0u64 .. 8u64 {
+            match ocean.bridge.poll(mut member) {
+                Ok(true) => {},
+                Ok(false) => break,
+                Error(_) => return false,
+            }
+        }
+        if let Some(snapshot) = member.image {
+            if snapshot.accepted >= sequence {
+                return true
+            }
+        }
+        std.clock.sleep_ns(clock, 10000000)
+    }
+    false
+}
+
+fn reason(problem: ocean.berths.Refusal) -> u8 {
+    match problem {
+        Forbidden => 1,
+        Occupied => 2,
+        Stale => 3,
+        Invalid => 4,
+        Storage => 5,
+    }
+}
+
+pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout, net: Net) ->
+    Result[(), Exit] waits {
+    let bad = Exit(status: 1)
+    let keys = runner.client.entry_keys(code.describe(ocean.main.register)) ?=> |_| bad
+    let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address, keys: take keys,
+        net, clock, tasks, random)
+    let token_a = std.file.read_bounded(config, "north.jwt", 8192) ?=> |_| bad
+    let token_b = std.file.read_bounded(config, "south.jwt", 8192) ?=> |_| bad
+    let mut a = ocean.bridge.connect(ports, token_a) ?=> |problem| Exit(status: 10 + reason(
+        problem))
+    let mut b = ocean.bridge.connect(ports, token_b) ?=> |problem| Exit(status: 20 + reason(
+        problem))
+    if !caught_up(mut a, clock, 0) || !caught_up(mut b, clock, 0) || a.ticket.ship ==
+        b.ticket.ship || a.principal.subject == b.principal.subject {
+        return Error(bad)
+    }
+    for _ in 0u64 .. 32u64 {
+        let _ = ocean.bridge.intent(mut a, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    }
+    let turn = ocean.bridge.intent(mut b, Steer(sailing.Helm(turn: -1, sheet: -1,
+        anchored: false))) ?=> |_| bad
+    if !caught_up(mut b, clock, turn) {
+        return Error(bad)
+    }
+    let accepted_image: Option[ocean.world.Snapshot] = clone(b.image)
+    let Some(ack) = take accepted_image else {
+        return Error(bad)
+    }
+    if ack.accepted != turn {
+        return Error(bad)
+    }
+    let anchor = ocean.bridge.intent(mut b, Steer(sailing.Helm(turn: 0, sheet: 0,
+        anchored: true))) ?=> |_| bad
+    if !caught_up(mut b, clock, anchor) {
+        return Error(bad)
+    }
+    let snapshot: Option[ocean.world.Snapshot] = clone(b.image)
+    let Some(final) = take snapshot else {
+        return Error(bad)
+    }
+    let mut held = false
+    for ship in final.fleet {
+        if ship.hull.id == b.ticket.ship {
+            held = ship.hull.speed == 0 && ship.helm.anchored && ship.hull.heading != 0
+        }
+    }
+    if !held {
+        return Error(bad)
+    }
+    let old = b.ticket
+    ocean.bridge.close(take b)
+    let mut again = ocean.bridge.connect(ports, token_b) ?=> |problem| Exit(status: 50 + reason(
+        problem))
+    if !caught_up(mut again, clock, 0) || again.ticket.ship != old.ship ||
+        again.ticket.generation <= old.generation {
+        return Error(bad)
+    }
+    ocean.bridge.close(take a)
+    ocean.bridge.close(take again)
+    result.unwrap(stdout.write(out,
+        "Independent private Room helm, anchor and generation passed\n"))
+    Ok(())
+}
