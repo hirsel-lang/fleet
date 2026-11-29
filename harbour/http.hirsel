@@ -11,6 +11,7 @@ type Harbour: send {
     sources: FileInfo,
     random: Random,
     reads: Sender[ReadJob],
+    browser: Option[BrowserSite],
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
 
@@ -264,7 +265,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let (reads, jobs): (Sender[ReadJob], Receiver[ReadJob]) = channel.new(16)
     let state = Harbour(files: take files, release, alpine: file_info(release, "alpine.erofs"),
         sources: file_info(release, "corresponding-source.tar"), random, reads: take reads,
-        agent: None)
+        browser: None, agent: None)
     let pool = task.spawn(tasks, bytes 8388608, ReadPool(tasks, jobs: take jobs), read_pool)
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
         128))
@@ -272,6 +273,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[Harbour] = std.router.builder()
     mount_routes(mut routes)
+    mount_session(mut routes)
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
     let mut cfg = std.http.defaults()
@@ -284,7 +286,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
         Harbour(files: arc.share(state.files), release, alpine: clone(state.alpine), sources: clone(
-            state.sources), random, reads: channel.sender(state.reads), agent: None)
+            state.sources), random, reads: channel.sender(state.reads), browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, take cfg, take routing,
         make, vm, address.port)

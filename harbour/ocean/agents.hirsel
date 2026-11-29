@@ -9,10 +9,18 @@ pub type Principal: send {
     requests: Sender[Call],
 }
 
+pub type Control: send {
+    generation: u64,
+    sequence: u64,
+}
+
+pub type Operation: send = Open | Observe(Option[u64]) | Act(Option[Control], world.Action) | Close(
+    u64)
+
 pub type Call: send {
     captain: Bytes,
     token: Bytes,
-    action: Option[world.Action],
+    operation: Operation,
     reply: Sender[Result[world.Snapshot, berths.Refusal]],
 }
 
@@ -62,10 +70,18 @@ fn input[T: codec](call: mcp.server.Call) -> Option[T] {
 
 fn command(who: Principal, action: Option[world.Action]) -> Result[world.Snapshot,
     berths.Refusal] waits {
+    match action {
+        None => submit(who, Observe(None)),
+        Some(a) => submit(who, Act(None, a)),
+    }
+}
+
+pub fn submit(who: Principal, take operation: Operation) -> Result[world.Snapshot,
+    berths.Refusal] waits {
     let (to, from): (Sender[Result[world.Snapshot, berths.Refusal]], Receiver[Result[world.Snapshot,
         berths.Refusal]]) = channel.new(1)
     if let Error(_) = channel.try_send(who.requests, Call(captain: clone(who.captain), token: clone(
-        who.token), action, reply: take to)) {
+        who.token), operation: take operation, reply: take to)) {
         return Error(Occupied)
     }
     match channel.receive(from) {
@@ -134,7 +150,7 @@ fn tool[T: codec](name: String, description: String, format: std.json.Format[T],
     mut mcp.server.Call, Clock, mcp.server.Caller[Principal]) -> mcp.server.Step waits) ->
     mcp.server.Tool[Principal] {
     mcp.server.Tool(name: clone(name), description: clone(description), input_schema: result.unwrap(
-        mcp.server.schema(format, list.new())), call: run)
+        mcp.server.schema(format, list.new())), call: Streamed(run))
 }
 
 pub fn tools() -> List[mcp.server.Tool[Principal]] {
@@ -154,8 +170,6 @@ pub fn tools() -> List[mcp.server.Tool[Principal]] {
 
 type Agent: send {
     ports: bridge.Ports,
-    token: Bytes,
-    captain: Bytes,
     calls: Receiver[Call],
     live: Latest[bool],
 }
@@ -166,75 +180,145 @@ type Pending {
     reply: Sender[Result[world.Snapshot, berths.Refusal]],
 }
 
+type Step = Settled | Waiting(Pending) | Reopening | Closing
+
+fn accepted(image: world.Snapshot, ask: Call, sent: Result[u64, berths.Refusal]) -> Step {
+    match sent {
+        Ok(sequence) => Waiting(Pending(sequence, after: image.tick + 9, reply: channel.sender(
+            ask.reply))),
+        Error(problem) => {
+            let _ = channel.try_send(ask.reply, Error(problem))
+            Settled
+        },
+    }
+}
+
+fn dispatch(mut session: bridge.Membership, image: world.Snapshot, ask: Call, fresh: bool) ->
+    Step waits {
+    let generation = match view ask.operation {
+        Observe(Some(g)) => g,
+        Close(g) => g,
+        Act(Some(control), _) => control.generation,
+        _ => image.generation,
+    }
+    if ask.captain != session.principal.subject || generation != image.generation {
+        let _ = channel.try_send(ask.reply, Error(Stale))
+        return Settled
+    }
+    match view ask.operation {
+        Open if !fresh => return Reopening,
+        Close(_) => return Closing,
+        Act(None, action) => return accepted(image, ask, bridge.intent(mut session, action)),
+        Act(Some(control), action) => return accepted(image, ask, bridge.send_intent(mut session,
+            control.sequence, action)),
+        _ => {},
+    }
+    let _ = channel.try_send(ask.reply, Ok(clone(image)))
+    Settled
+}
+
 fn drive(take job: Agent) waits {
-    let joined = bridge.connect(job.ports, job.token)
-    if let Ok(take connected) = take joined {
-        let mut session = take connected
-        let mut until = host.mono_ns(job.ports.clock) + 60000000000
-        let mut pending: Option[Pending] = None
-        loop {
-            let now = host.mono_ns(job.ports.clock)
-            if now >= until {
-                break
+    let Ok(take first) = channel.receive(job.calls) else {
+        latest.publish(job.live, arc.new(false))
+        return
+    }
+    let mut session = match bridge.connect(job.ports, first.token) {
+        Ok(take joined) => take joined,
+        Error(problem) => {
+            latest.publish(job.live, arc.new(false))
+            let _ = channel.try_send(first.reply, Error(problem))
+            return
+        },
+    }
+    let mut initial: Option[Call] = Some(take first)
+    let mut until = host.mono_ns(job.ports.clock) + 60000000000
+    let mut pending: Option[Pending] = None
+    loop {
+        let now = host.mono_ns(job.ports.clock)
+        if now >= until {
+            break
+        }
+        let mut closed = false
+        for _ in 0u64 .. 8u64 {
+            match bridge.poll(mut session) {
+                Ok(true) => {},
+                Ok(false) => break,
+                Error(_) => {
+                    closed = true
+                    break
+                },
             }
-            let mut closed = false
-            for _ in 0u64 .. 8u64 {
-                match bridge.poll(mut session) {
-                    Ok(true) => {},
-                    Ok(false) => break,
-                    Error(_) => {
-                        closed = true
-                        break
-                    },
+        }
+        if closed {
+            break
+        }
+        let seen: Option[world.Snapshot] = clone(session.image)
+        if let Some(image) = take seen {
+            let mut settled = false
+            if let Some(p) = view pending {
+                if image.accepted >= p.sequence || image.tick >= p.after {
+                    let reply: Result[world.Snapshot, berths.Refusal] = if image.accepted ==
+                        p.sequence {
+                        Ok(clone(image))
+                    } else {
+                        Error(Invalid)
+                    }
+                    let _ = channel.try_send(p.reply, take reply)
+                    settled = true
                 }
             }
-            if closed {
-                break
+            if settled {
+                pending = None
             }
-            let seen: Option[world.Snapshot] = clone(session.image)
-            if let Some(image) = take seen {
-                let mut settled = false
-                if let Some(p) = view pending {
-                    if image.accepted >= p.sequence || image.tick >= p.after {
-                        let reply: Result[world.Snapshot, berths.Refusal] = if image.accepted ==
-                            p.sequence {
-                            Ok(clone(image))
-                        } else {
-                            Error(Invalid)
-                        }
-                        let _ = channel.try_send(p.reply, take reply)
-                        settled = true
+            if let None = pending {
+                let fresh = match view initial {
+                    Some(_) => true,
+                    None => false
+                }
+                let ask = if fresh {
+                    replace(mut initial, None)
+                } else {
+                    match channel.try_receive(job.calls) {
+                        Ok(take call) => Some(take call),
+                        Error(_) => None,
                     }
                 }
-                if settled {
-                    pending = None
-                }
-                if let None = pending {
-                    if let Ok(take ask) = channel.try_receive(job.calls) {
-                        until = now + 60000000000
-                        if ask.captain != session.principal.subject {
-                            let _ = channel.try_send(ask.reply, Error(Forbidden))
-                        } else if let Some(action) = ask.action {
-                            match bridge.intent(mut session, action) {
-                                Ok(sequence) => {
-                                    pending = Some(Pending(sequence, after: image.tick + 9,
-                                        reply: channel.sender(ask.reply)))
-                                },
+                if let Some(take call) = take ask {
+                    until = now + 60000000000
+                    match dispatch(mut session, image, call, fresh) {
+                        Settled => {},
+                        Waiting(take p) => {
+                            pending = Some(take p)
+                        },
+                        Reopening => {
+                            // The verified replacement owns this worker. Release the old Room
+                            // before asking Runner for call credit under the same principal.
+                            bridge.close(take session)
+                            session = match bridge.connect(job.ports, call.token) {
+                                Ok(take next) => take next,
                                 Error(problem) => {
-                                    let _ = channel.try_send(ask.reply, Error(problem))
+                                    latest.publish(job.live, arc.new(false))
+                                    let _ = channel.try_send(call.reply, Error(problem))
+                                    return
                                 },
                             }
-                        } else {
-                            let _ = channel.try_send(ask.reply, Ok(clone(image)))
-                        }
+                            pending = Some(Pending(sequence: 0, after: 0, reply: channel.sender(
+                                call.reply)))
+                        },
+                        Closing => {
+                            bridge.close(take session)
+                            latest.publish(job.live, arc.new(false))
+                            let _ = channel.try_send(call.reply, Ok(clone(image)))
+                            return
+                        },
                     }
                 }
             }
-            host.sleep_until(job.ports.clock, now + 33333333)
         }
-        bridge.close(take session)
+        host.sleep_until(job.ports.clock, now + 33333333)
     }
     latest.publish(job.live, arc.new(false))
+    bridge.close(take session)
 }
 
 type AgentSeat {
@@ -269,6 +353,15 @@ pub fn serve(take hub: Hub) waits {
             }
         }
         if found == None {
+            match view request.operation {
+                Observe(None) => {},
+                Act(None, _) => {},
+                Open => {},
+                _ => {
+                    let _ = channel.try_send(request.reply, Error(Stale))
+                    continue
+                },
+            }
             if list.len(seats) >= 12 {
                 let _ = channel.try_send(request.reply, Error(Occupied))
                 continue
@@ -279,8 +372,7 @@ pub fn serve(take hub: Hub) waits {
                 net: hub.ports.net, clock: hub.ports.clock, tasks: hub.ports.tasks,
                 random: hub.ports.random)
             let worker = task.spawn(hub.ports.tasks, bytes 8388608, Agent(ports: take ports,
-                token: clone(request.token), captain: clone(request.captain), calls: take inbox,
-                live: latest.handle(live)), drive)
+                calls: take inbox, live: latest.handle(live)), drive)
             found = Some(list.len(seats))
             list.push(mut seats, AgentSeat(captain: clone(request.captain), calls: take calls,
                 live: take live, worker: take worker))

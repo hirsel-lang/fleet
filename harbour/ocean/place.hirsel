@@ -99,9 +99,10 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         let env = peers.Environment(address: ocean_route.resolve().address, keys: result.unwrap(
             runner.client.entry_keys(code.describe(register))), token: take token, net, clock,
             random, tasks)
+        let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let world = task.spawn(tasks, bytes 134217728, peers.Job(env: take env,
-            opens: take requests, seed: 8004), peers.run)
-        let host = task.spawn(tasks, bytes 1342177280, Host(place: take place, stop: take stop,
+            opens: take requests, stop: take stop, drained: take drain, seed: 8004), peers.run)
+        let host = task.spawn(tasks, bytes 1342177280, Host(place: take place, stop: take drained,
             errors), run_host)
         let ended = result.unwrap(task.join(take host))
         let _ = task.cancel_join(take world)

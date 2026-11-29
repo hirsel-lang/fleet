@@ -40,8 +40,7 @@ pub fn connect(ports: Ports, token: Bytes) -> Result[Membership, berths.Refusal]
         Refused(Overloaded) => return Error(Occupied),
         _ => return Error(Storage),
     }
-    let mut arg: Bytes = list.new()
-    result.unwrap(std.codec.encode(std.codec.of_bytes(), who.subject, mut arg))
+    let arg = berths.room_key(who.subject, ticket.generation)
     let dial = runner.room_client.Dial(tasks: ports.tasks, net: ports.net, address: ports.address,
         clock: ports.clock, random: ports.random, keys: clone(ports.keys), token: Some(clone(
         token)), socket, entry: 1, arg: take arg, within_ms: 5000, idle_ms: 3000)
@@ -82,16 +81,24 @@ pub fn poll(mut joined: Membership) -> Result[bool, berths.Refusal] waits {
 }
 
 pub fn intent(mut joined: Membership, action: world.Action) -> Result[u64, berths.Refusal] waits {
+    send_intent(mut joined, joined.next, action)
+}
+
+pub fn send_intent(mut joined: Membership, sequence: u64, action: world.Action) -> Result[u64,
+    berths.Refusal] waits {
+    if sequence < joined.next || sequence == 18446744073709551615u64 {
+        return Error(Stale)
+    }
     let Some(id) = joined.service_peer else {
         return Error(Stale)
     }
     let command = world.Intent(captain: clone(joined.principal.subject), ship: joined.ticket.ship,
-        generation: joined.ticket.generation, sequence: joined.next, action: action)
+        generation: joined.ticket.generation, sequence, action: action)
     let codec: std.codec.Codec[world.Intent] = std.codec.of()
     let mut payload: Bytes = list.new()
     result.unwrap(std.codec.encode(codec, command, mut payload))
     runner.room_client.send(mut joined.room, ToPeer(id, take payload)) ?=> |_| Stale
-    joined.next += 1
+    joined.next = sequence + 1
     Ok(command.sequence)
 }
 

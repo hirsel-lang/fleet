@@ -46,6 +46,7 @@ pub type Input: send {
 
 pub type Seat: send {
     owner: Bytes,
+    detached_until: Option[u64],
     generation: u64,
     accepted: u64,
     ship: Ship,
@@ -129,8 +130,9 @@ pub fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, r
         sea))))
     let session = Session(ship: vessel.ship, generation: vessel.generation, input: take to,
         snapshots: latest.handle(latest_image))
-    let seat = Seat(owner: clone(caller.subject), generation: vessel.generation, accepted: 0, ship,
-        inbox: take inbox, snapshots: take latest_image)
+    let seat = Seat(owner: clone(caller.subject), detached_until: None,
+        generation: vessel.generation, accepted: 0, ship, inbox: take inbox,
+        snapshots: take latest_image)
     if let Some(i) = index {
         sea.seats[i] = take seat
     } else {
@@ -257,6 +259,9 @@ pub fn advance(mut sea: Ocean, save: scoped fn(berths.Change) -> Result[(berths.
     berths.Refusal] waits) waits {
     let mut ships = image(sea)
     for i in 0u64 .. list.len(sea.seats) {
+        if sea.seats[i].detached_until != None {
+            continue
+        }
         let mut remaining = 8192u32
         for _ in 0u64 .. 8u64 {
             let Ok(take input) = channel.try_receive(sea.seats[i].inbox) else {

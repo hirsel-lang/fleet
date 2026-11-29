@@ -100,10 +100,28 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
     }
 }
 
-pub fn admit(tx: store.Tx, tables: Tables, caller: runner.Caller, take owner: Bytes) -> Result[
+pub type Attachment: codec + send {
+    captain: Bytes,
+    generation: u64
+}
+
+pub fn room_key(owner: Bytes, generation: u64) -> Bytes {
+    let codec: std.codec.Codec[Attachment] = std.codec.of()
+    let mut arg: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, Attachment(captain: clone(owner), generation), mut arg))
+    take arg
+}
+
+pub fn admit(tx: store.Tx, tables: Tables, caller: runner.Caller, take seat: Attachment) -> Result[
     runner.Answer[runner.Grant], Capacity] {
-    let allowed = list.len(owner) > 0 && owner != b"fleet.world" && (service(caller) || captain(
-        caller) && owner == caller.subject)
+    let allowed = if service(caller) || captain(caller) && seat.captain == caller.subject {
+        match store.fetch(tx, tables.captains, seat.captain) {
+            Ok(Some(owner)) => owner.generation == seat.generation,
+            _ => false,
+        }
+    } else {
+        false
+    }
     Ok(runner.Answer(value: if allowed {
         Join
     } else {

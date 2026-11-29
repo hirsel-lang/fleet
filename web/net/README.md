@@ -1,0 +1,42 @@
+# HarbourSession
+
+Fleet uses option c at the commit in `HIRSEL-PIN`. The Place starter needs
+TypeScript to build its Room client. Hirsel's WebSocket upgrade accepts a
+codec argument, which excludes the world task's sender. The browser posts to
+`/harbour/session` on the page origin. Each POST requires a captain bearer
+and the configured loopback origin. The site joins the captain's private Room.
+
+```js
+import { HarbourSession } from '/net/session.js';
+
+const session = await HarbourSession.open({ credential: getCaptainToken, onError });
+await session.intent({ Steer: { turn: 1, sheet: -1, anchored: false } });
+harbourView.applyFrame(session.snapshot());
+await session.intent({ Moor: 3 });
+await session.reconnect();
+await session.close();
+```
+
+The credential function runs on each open. A successful open supplies the
+current image, ship and control generation. For an overlapping open, the
+site first retires the previous native Room, then opens the replacement with
+the newly verified credential. The ocean anchors a detached hull and retains
+its authoritative pose for the ten-second attachment window. A later return
+uses the Store's safe berth. The client polls at 10 Hz with one
+snapshot request outstanding. Commands carry that generation and a strictly
+increasing sequence. `intent` predicts the helm immediately and resolves to
+the authoritative image on acceptance. Requests are limited to 4 KiB, with
+eight queued calls per captain and one call taken per worker tick.
+`signal('resync')` requests a current image. The service refuses other signals
+until their game-side authorization exists.
+
+For the two-captain check, build the harbour and ocean executables and prepare
+a fresh ocean directory as described in `harbour/ocean/README.md`. Supply the
+harbour a loopback listen grant for an ephemeral port and a connect grant for
+port 18004. Run from the Fleet checkout with the normal web and VM directories:
+
+```sh
+python3 harbour/trial/check-session.py --harbour /absolute/path/to/harbour \
+  --ocean /absolute/path/to/ocean --ocean-dir /absolute/path/to/harbour-directory \
+  --chrome /absolute/path/to/chrome --chromedriver /absolute/path/to/chromedriver
+```

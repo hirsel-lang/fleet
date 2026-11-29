@@ -26,7 +26,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let mut origin = string.from("http://127.0.0.1:")
     string.push_u64(mut origin, int.widen(port))
     let mut origins: List[String] = list.new()
-    list.push(mut origins, take origin)
+    list.push(mut origins, clone(origin))
     let server = arc.new(mcp.server.Server(identity: mcp.rpc.Identity(name: "Fleet Harbour",
         version: "1"), origins: take origins, tools: Fixed(ocean.agents.tools()),
         resources: list.new(), event_max: 32768, producer_bytes: 1048576, producer_steps: 1000000))
@@ -44,6 +44,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
         if let Some(keys) = view verifier {
+            state.browser = Some(BrowserSite(auth: ocean.agents.Params(verifier: jwtbind.grant(
+                keys), requests: channel.sender(requests)), origin: clone(origin)))
             let params = ocean.agents.Params(verifier: jwtbind.grant(keys),
                 requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
