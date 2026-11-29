@@ -2,12 +2,15 @@ type Packet: codec = Open | Snapshot(u64) | Intent(u64, u64, ocean.world.Action)
     String) | Close(u64)
 
 type BrowserSite: send {
+    private_dir: Dir,
+    random: Random,
     auth: ocean.agents.Params,
     origin: String,
     media: Sender[media.seats.Call],
 }
 
 fn mount_session(mut routes: std.router.Builder[Harbour]) {
+    mount_measure(mut routes)
     result.unwrap(std.router.add(mut routes, "POST", "/harbour/session", std.router.Route(
         handler: session_request, body_max: Some(4096), upgrade_bytes: None, stream_bytes: None,
         steps: None)))
@@ -29,6 +32,10 @@ fn session_request(req: std.http.Request, _scratch: Region, mut out: std.http.Re
     let wire: std.json.Format[Packet] = result.unwrap(std.json.typed())
     let Ok(take packet) = std.json.decode_typed(wire, take data, 4096) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
+    }
+    let joining = match view packet {
+        Open => true,
+        _ => false
     }
     let blocking = match view packet {
         Intent(_, _, Social(BlockShip(_))) => true,
@@ -74,6 +81,11 @@ fn session_request(req: std.http.Request, _scratch: Region, mut out: std.http.Re
     }
     let frames: std.json.Format[ocean.world.Snapshot] = result.unwrap(std.json.typed())
     let mut reply = result.unwrap(std.http.response_typed(200, frames, image))
+    if joining {
+        if let Some(site) = view state.browser {
+            set_measure_cookie(mut reply, site, who)?
+        }
+    }
     std.http.header(mut reply, b"Cache-Control", b"no-store")?
     Ok(Reply(take reply))
 }
@@ -143,6 +155,13 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let Ok(take request) = std.json.decode_typed(format, take data, 40960) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
+    let limit = match view request.action {
+        Join(_, device) => match join_limit(site.private_dir, device, who) {
+            Ok(n) => n,
+            Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
+        },
+        _ => media.seats.MAX_WATCHES,
+    }
     let image = match ocean.agents.submit(who, Observe(Some(request.generation))) {
         Ok(take s) => take s,
         Error(problem) => return Ok(Reply(std.http.response(match problem {
@@ -155,7 +174,7 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let (reply, response_from): (Sender[Result[media.seats.State, u16]], Receiver[Result[
         media.seats.State, u16]]) = channel.new(1)
     if let Error(_) = channel.try_send(site.media, media.seats.Call(image: media.seats.policy(
-        image), action: Exchange(take request, take reply))) {
+        image), action: Exchange(take request, limit, take reply))) {
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
     let answer = match channel.receive(response_from) {

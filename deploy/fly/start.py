@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from install import provision as prepare_measurement
 from invites import compact, new_key, public_jwk, sign
 
 
@@ -33,6 +34,7 @@ def service_credentials(config, public, owner):
             audience = "ocean" if name == "world" else "fleet.media"
             token = sign(key, local["kid"], "fleet." + name, audience, 3600)
             write_private(config, name + ".jwt", token.encode(), owner)
+        prepare_measurement(config, key, local["kid"], [*public, local], owner)
 
 
 def terminate(processes):
@@ -78,9 +80,6 @@ def main():
         sys.exit("FLEET_JWKS must be a public JWKS")
 
     write_private(config, "origin", ("https://" + host).encode(), fleet)
-    manifest_keys = Path("vm/dist/harbour-jwks.json")
-    manifest_keys.write_text(keys)
-    manifest_keys.chmod(0o644)
 
     stopping = False
     native = []

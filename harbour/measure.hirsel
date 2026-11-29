@@ -1,0 +1,221 @@
+type MeasureSetup: codec {
+    tickets: List[String],
+    run: String,
+    key: String,
+}
+
+type DeviceResult: codec {
+    scope: String,
+    cap: u8,
+    details: String,
+}
+
+fn mount_measure(mut routes: std.router.Builder[Harbour]) {
+    for path in["/measure", "/measure/run.js", "/measure/setup"] {
+        result.unwrap(std.router.add(mut routes, "GET", path, std.router.raw(measure_get)))
+    }
+    result.unwrap(std.router.add(mut routes, "POST", "/measure/result", std.router.Route(
+        handler: measure_post, body_max: Some(32768), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+}
+
+fn is_measure_owner(site: BrowserSite, who: ocean.agents.Principal) -> bool waits {
+    match std.file.read_bounded(site.private_dir, "measure-owner", 128) {
+        Ok(owner) => who.captain == owner,
+        Error(_) => false,
+    }
+}
+
+fn set_measure_cookie(mut reply: std.http.Response, site: BrowserSite,
+    who: ocean.agents.Principal) -> Result[(), std.http.HandlerError] waits {
+    let mut cookie: Bytes = list.with_capacity(16384)
+    let allowed = is_measure_owner(site, who)
+    let value: Bytes = if allowed {
+        clone(who.token)
+    } else {
+        b"closed"
+    }
+    let _ = std.http_cookie.write_set_cookie(mut cookie, b"fleet-measure", value, None, Some(
+        b"/measure"), None, Some(3600), string.starts_with(site.origin, "https://"), true, Some(
+        Strict)) ?=> |_| HeaderInvalid
+    std.http.header(mut reply, b"Set-Cookie", take cookie)
+}
+
+fn measure_owner(req: std.http.Request, site: BrowserSite) -> bool waits {
+    let Some(raw) = std.http.field(req, b"cookie") else {
+        return false
+    }
+    if std.http.field_at(req, b"cookie", 1) != None {
+        return false
+    }
+    let mut pairs: List[std.http_cookie.Pair] = list.new()
+    if let Error(_) = std.http_cookie.parse_cookie(raw, 32, mut pairs) {
+        return false
+    }
+    let mut token: Option[String] = None
+    for pair in pairs {
+        if list.slice(raw, pair.name.start, pair.name.end) == b"fleet-measure" {
+            if let Some(_) = token {
+                return false
+            }
+            let Ok(value) = string.from_utf8(clone(list.slice(raw, pair.value.start,
+                pair.value.end))) else {
+                return false
+            }
+            token = Some(take value)
+        }
+    }
+    let Some(who) = ocean.agents.verify(take token, site.auth) else {
+        return false
+    }
+    is_measure_owner(site, who)
+}
+
+fn measure_body(status: u16, take body: Bytes, mime: Bytes) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let mut reply = std.http.response(status, take body, false)?
+    std.http.header(mut reply, b"Content-Type", clone(mime))?
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    document_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn mac_bytes(key: Bytes, data: Bytes) -> Bytes {
+    let mut tag: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut tag, std.hmac.sha256(key, data), 0, 32)
+    take tag
+}
+
+fn device_cap(dir: Dir, scope: String) -> Result[u8, ()] waits {
+    let mut cap = media.seats.MAX_WATCHES
+    let mut walk = std.dir.walk(dir, None)
+    let mut prefix = string.from(scope)
+    string.push_char(mut prefix, '-')
+    while let Some(item) = std.dir.next(mut walk) ?=> |_| () {
+        if string.starts_with(item.name, prefix) && string.ends_with(item.name, ".json") {
+            let at = string.byte_len(prefix)
+            let Some((digits, _)) = string.next_split(item.name, at, "-") else {
+                return Error(())
+            }
+            let parsed: Result[u8, ParseError] = int.parse(digits)
+            cap = order.min(cap, parsed ?=> |_| ())
+        }
+    }
+    Ok(cap)
+}
+
+fn join_limit(dir: Dir, device: media.seats.Device, who: ocean.agents.Principal) -> Result[u8,
+    u16] waits {
+    let scope = match device {
+        Desktop => "desktop",
+        Phone => "phone",
+        Measurement => {
+            if who.captain != b"fleet.measure.0" {
+                return Error(403)
+            }
+            return Ok(media.seats.MAX_WATCHES)
+        },
+    }
+    match std.dir.narrow(dir, "measure-results") {
+        Error(NotFound) => Ok(media.seats.MAX_WATCHES),
+        Error(_) => Error(503),
+        Ok(records) => Ok(device_cap(records, scope) ?=> |_| 503u16),
+    }
+}
+
+fn measure_get(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = view state.browser else {
+        return Ok(Reply(std.http.response(403, b"", false)?))
+    }
+    let path = std.http.path(req)
+    if !measure_owner(req, site) {
+        return Ok(Reply(std.http.response(403, b"", false)?))
+    }
+    if path == b"/measure/setup" {
+        let Ok(tickets) = std.file.read_bounded(site.private_dir, "measure-tickets.json",
+            16384) else {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
+        let wire: std.json.Format[List[String]] = result.unwrap(std.json.typed())
+        let Ok(take parsed) = std.json.decode_typed(wire, take tickets, 16384) else {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
+        let mut nonce: Bytes = list.with_capacity(16)
+        list.fill(mut nonce, 16, 0)
+        host.random(site.random, mut nonce)
+        let run = std.hex.encode(nonce)
+        let Ok(root) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
+            return Ok(Reply(std.http.response(503, b"", false)?))
+        }
+        let key = std.hex.encode(mac_bytes(root, string.as_bytes(run)))
+        let setup = MeasureSetup(tickets: take parsed, run: take run, key: take key)
+        let format: std.json.Format[MeasureSetup] = result.unwrap(std.json.typed())
+        let data = result.unwrap(std.json.to_string(format, setup))
+        return measure_body(200, clone(string.as_bytes(data)), b"application/json")
+    }
+    let (file, mime) = if path == b"/measure" {
+        ("measure.html", b"text/html; charset=utf-8")
+    } else {
+        ("measure.js", b"text/javascript; charset=utf-8")
+    }
+    match std.file.read_bounded(site.private_dir, file, 65536) {
+        Ok(take body) => measure_body(200, take body, mime),
+        Error(_) => Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+}
+
+fn measure_post(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = view state.browser else {
+        return Ok(Reply(std.http.response(403, b"", false)?))
+    }
+    if std.http.field(req, b"origin") != Some(string.as_bytes(site.origin)) || std.http.field_at(
+        req, b"origin", 1) != None || !measure_owner(req, site) {
+        return Ok(Reply(std.http.response(403, b"", false)?))
+    }
+    let Some(run) = std.http.field(req, b"x-measure-run") else {
+        return Ok(Reply(std.http.response(400, b"", false)?))
+    }
+    let Some(mac) = std.http.field(req, b"x-measure-signature") else {
+        return Ok(Reply(std.http.response(403, b"", false)?))
+    }
+    if list.len(run) != 32 || std.hex.decode(run) == None {
+        return Ok(Reply(std.http.response(400, b"", false)?))
+    }
+    let Ok(root) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    let key = mac_bytes(root, run)
+    let body = match read_packet(req, mut out, 32768) {
+        Ok(take b) => take b,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", true)?)),
+    }
+    let signature = std.hex.encode(mac_bytes(key, body))
+    if !std.hmac.equal(mac, string.as_bytes(signature)) {
+        return Ok(Reply(std.http.response(403, b"", false)?))
+    }
+    let wire: std.json.Format[DeviceResult] = result.unwrap(std.json.typed())
+    let Ok(record) = std.json.decode_typed(wire, clone(body), 32768) else {
+        return Ok(Reply(std.http.response(422, b"", false)?))
+    }
+    if record.scope != "desktop" && record.scope != "phone" && record.scope != "PROXY" ||
+        record.cap != 0 && record.cap != 1 && record.cap != 4 && record.cap != 8 {
+        return Ok(Reply(std.http.response(422, b"", false)?))
+    }
+    let mut name = string.from(record.scope)
+    string.push_char(mut name, '-')
+    string.push_u64(mut name, int.widen(record.cap))
+    string.push_char(mut name, '-')
+    string.push(mut name, result.unwrap(string.from_utf8(clone(run))))
+    string.push_char(mut name, '-')
+    string.push(mut name, signature)
+    string.push(mut name, ".json")
+    let Ok(dir) = std.dir.narrow(site.private_dir, "measure-results") else {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    if let Error(_) = std.file.replace(dir, name, body) {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    measure_body(201, clone(run), b"text/plain")
+}

@@ -1,0 +1,144 @@
+"""Drive the owner page through one complete software-GL run on an isolated harbour."""
+import json
+import os
+import pwd
+from contextlib import ExitStack
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / 'deploy' / 'fly'))
+from invites import compact, new_key, public_jwk, sign
+from install import provision as prepare_measurement
+from report import verify
+sys.path.insert(0, str(ROOT / 'vm'))
+# The browser runner shares this file's basename. Import it by its path.
+import importlib.util
+spec = importlib.util.spec_from_file_location('vm_browser', ROOT / 'vm/check.py')
+browser = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(browser)
+
+
+def main():
+    os.umask(0o077)
+    config = ROOT / 'ocean-config'
+    config.mkdir(exist_ok=True)
+    volume = ROOT / 'ocean-volume'
+    volume.mkdir(exist_ok=True)
+    if any(config.iterdir()) or any(volume.iterdir()):
+        raise RuntimeError('The ending check requires an empty isolated harbour')
+    evidence = ROOT / 'evidence'
+    evidence.mkdir(exist_ok=True)
+    chrome = Path.home() / '.local/share/hirsel-browser/current'
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as services:
+        tmp = Path(tmp)
+        key = tmp / 'issuer.pem'
+        new_key(key)
+        jwk = public_jwk(key)
+        jwks = compact({'keys': [jwk]})
+        (config / 'jwks.json').write_bytes(jwks)
+        (config / 'origin').write_text('http://127.0.0.1:8080')
+        def ticket(name, audience='ocean'):
+            return sign(key, jwk['kid'], name, audience, 3600)
+        for name in ('world', 'gateway', 'sfu'):
+            (config / (name + '.jwt')).write_text(ticket('fleet.' + name, 'ocean' if name == 'world' else 'fleet.media'))
+        prepare_measurement(config, key, jwk['kid'], [jwk], pwd.getpwuid(os.getuid()))
+        private = volume / 'harbour-private'
+        ocean = subprocess.Popen([ROOT / '.local/ocean'], cwd=ROOT, stdout=subprocess.DEVNULL)
+        def stop():
+            if ocean.poll() is None:
+                comm = subprocess.check_output(['ps', '-o', 'comm=', '-p', str(ocean.pid)], text=True).strip()
+                if comm != 'ocean':
+                    raise RuntimeError('Unexpected ocean process')
+                ocean.terminate()
+            ocean.wait()
+        services.callback(stop)
+        services.enter_context(browser.start([str(ROOT / '.local/sfu')], tmp / 'sfu.log', r'^turn listening (\d+)$', keep=lambda _: False))
+        port = services.enter_context(browser.start([str(ROOT / '.local/harbour')], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
+        driver = services.enter_context(browser.start([str(chrome / 'chromedriver'), '--port=0'], tmp / 'driver.log', r'started successfully on port (\d+)'))
+        options = SimpleNamespace(chrome=str(chrome / 'chrome'), chrome_arg=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'])
+        c = browser.Chrome(driver, options, tmp, tmp / 'profile', netlog=False)
+        services.callback(c.quit)
+        c.call('POST', '/timeouts', {'script': 360000})
+        origin = f'http://127.0.0.1:{port}'
+        c.go(origin + '/net/session.js')
+        def login(name):
+            return c.guest("""const {HarbourSession} = await import('/net/session.js');
+                const session = await HarbourSession.open({credential: () => args[0]});
+                await session.close();""", ticket(name))
+        login('Visitor')
+        refusals = c.guest("""return await Promise.all(['/measure','/measure/run.js','/measure/setup'].map(async u => (await fetch(u)).status))""")
+        print('Non-owner page, publisher code and setup:', refusals, flush=True)
+        assert refusals == [403] * 3, refusals
+        login('Sam')
+        tampered = c.guest("""const {run} = await (await fetch('/measure/setup')).json();
+            return (await fetch('/measure/result', {method:'POST', body:'{}',headers:{'X-Measure-Run':run,'X-Measure-Signature':'0'.repeat(64)}})).status""")
+        assert tampered == 403
+        # Exercise a capped class on this disposable server. This fixture is never
+        # included in the signed measurements or hardware report.
+        fixture = private / 'measure-results' / 'phone-1-admission-fixture.json'
+        fixture.write_text('{}')
+        try:
+            admission = c.guest("""
+              const {HarbourSession} = await import('/net/session.js');
+              const s = await HarbourSession.open({credential: () => args[0], cookies:'omit'});
+              let seat;
+              const pc = new RTCPeerConnection();
+              const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter(
+                c => ['video/vp8','video/rtx'].includes(c.mimeType.toLowerCase()));
+              try {
+                let forbidden = 0, over = 0;
+                try { await s.media('0',{Join:[false,'Measurement']}); }
+                catch (e) { forbidden = e.status; }
+                seat = await s.media('0',{Join:[false,'Desktop']});
+                const desktop = seat.limit;
+                await s.media(seat.admission,'Leave');
+                seat = await s.media('0',{Join:[false,'Phone']});
+                for (let i = 0; i < 2; i++) pc.addTransceiver('video',{direction:'recvonly'}).setCodecPreferences(codecs);
+                await pc.setLocalDescription(await pc.createOffer());
+                try { await s.media(seat.admission, {Offer:pc.localDescription.sdp}); }
+                catch (e) { over = e.status; }
+                return {desktop, phone:seat.limit, over, forbidden};
+              } finally {
+                pc.close();
+                if (seat) await s.media(seat.admission,'Leave');
+                await s.close();
+              }""", ticket('Visitor'))
+            assert admission == {'desktop': 8, 'phone': 1, 'over': 422, 'forbidden': 403}, admission
+            (evidence / 'admission-fixture.json').write_text(json.dumps(admission))
+        finally:
+            fixture.unlink()
+        c.go(origin + '/measure')
+        state = c.evaluate("""const done = arguments[0], status = document.querySelector('#status');
+            if (!status) return done(document.body.innerText.slice(0,100));
+            const finish = () => {
+              if (/^(Result saved|Measurement stopped)/.test(status.textContent)) {
+                observer.disconnect(); done(status.textContent);
+              }
+            };
+            const observer = new MutationObserver(finish);
+            observer.observe(status, {childList:true, subtree:true}); finish();""", asynchronous=True)
+        print('Page:', state, flush=True)
+        assert state == 'Result saved', state
+        files = list((private / 'measure-results').glob('*.json'))
+        assert len(files) == 1
+        record = verify(files[0], (private / 'measure.key').read_bytes())
+        scope, cap, run, details = record
+        assert scope == 'PROXY'
+        line = c.evaluate("return document.querySelector('#result').textContent")
+        assert run in line
+        (evidence / 'receipt.json').write_text(json.dumps({'line': line, 'nonOwner': refusals, 'tampered': tampered, 'details': details}, indent=2))
+        docs = evidence / 'device-caps.md'
+        subprocess.run([sys.executable, HERE / 'report.py', private, '--output', docs], check=True)
+        assert run in docs.read_text()
+        shutil.copyfile(files[0], evidence / files[0].name)
+        print(line, flush=True)
+
+
+if __name__ == '__main__':
+    main()

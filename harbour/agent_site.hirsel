@@ -58,9 +58,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
         if let Some(keys) = view verifier {
-            state.browser = Some(BrowserSite(auth: ocean.agents.Params(verifier: jwtbind.grant(
-                keys), requests: channel.sender(requests)), origin: clone(origin),
-                media: channel.sender(media_to)))
+            state.browser = Some(BrowserSite(private_dir, random, auth: ocean.agents.Params(
+                verifier: jwtbind.grant(keys), requests: channel.sender(requests)), origin: clone(
+                origin), media: channel.sender(media_to)))
             let params = ocean.agents.Params(verifier: jwtbind.grant(keys),
                 requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =

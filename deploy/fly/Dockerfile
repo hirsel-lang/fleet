@@ -5,14 +5,14 @@ COPY toolchain/ /opt/hirsel/
 ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2
 WORKDIR /srv/fleet
 COPY source/ ./
-RUN mkdir -p ocean-config ocean-volume web vm/dist
+RUN mkdir -p ocean-config ocean-volume/harbour-private web vm/dist
 RUN mkdir -p bin && \
     hirsel build harbour/ocean --locked -o bin/ocean
 RUN hirsel build harbour/sfu --locked -o bin/sfu --dir ocean-config \
       --grant Clock --grant Tasks --grant Random --grant Stdout \
       --grant 'Net=Connect 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 18005-18005;Listen 0.0.0.0/0 13478-13478;UdpBind 0.0.0.0/0 1-65535;UdpSend 0.0.0.0/0 1-65535' \
       --set build.root_limit=1610612736
-RUN hirsel build harbour --locked -o bin/harbour --dir web --dir vm/dist --dir ocean-config \
+RUN hirsel build harbour --locked -o bin/harbour --dir web --dir vm/dist --dir ocean-volume/harbour-private \
       --grant Clock --grant Tasks --grant Random --grant Stdout \
       --grant 'Net=Listen 127.0.0.1/32 8080-8080;Connect 127.0.0.1/32 18004-18005' \
       --set build.root_limit=536870912
@@ -26,6 +26,6 @@ COPY --from=build /srv/fleet/bin/ bin/
 COPY runtime/web/ web/
 COPY runtime/dist/ vm/dist/
 COPY runtime/nginx.conf /etc/nginx/fleet.conf
-COPY runtime/start.py runtime/invites.py bin/
+COPY runtime/start.py runtime/invites.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
 RUN mkdir ocean-config ocean-volume
 ENTRYPOINT ["python3", "-E", "/srv/fleet/bin/start.py"]

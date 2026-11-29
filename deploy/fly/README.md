@@ -41,3 +41,13 @@ python3 deploy/fly/invites.py --key /private/issuer.pem invite Captain /private/
 The origin exposes the invite form and `/licenses`. Login and media admission
 require a signed invite. The licence page links to the GitHub release
 that holds the matching VM source archive and checksum.
+
+## Owner device measurement
+
+Issue Sam an ordinary invite with the case-sensitive subject `Sam`. Joining the harbour sets an HttpOnly, same-site cookie scoped to `/measure` for the life of the invite (up to one hour). A visit to `https://fleet.hirsel.ai/measure` runs the workload and saves its signed record. Each renewal provisions nine distinct measurement captains. Finish one device before starting the next.
+
+The records and the verification key live in `/srv/fleet/ocean-volume/harbour-private` on the encrypted volume. Generate the Markdown on the machine and export the report without exporting the key:
+
+```sh
+fly ssh console --app hirsel-fleet -C 'python3 /srv/fleet/bin/report.py /srv/fleet/ocean-volume/harbour-private --output /dev/stdout' > docs/device-caps.md
+```

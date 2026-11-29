@@ -5,6 +5,11 @@ const encoding = [
   { rid: 'f', scaleResolutionDownTo: { maxWidth: 640, maxHeight: 480 }, maxBitrate: 1000000, maxFramerate: 15 },
 ];
 
+export function deviceClass() {
+  return (navigator.userAgentData?.mobile ?? /Android.*Mobile|iPhone|iPod|Mobile.*Firefox/i.test(navigator.userAgent))
+    ? 'phone' : 'desktop';
+}
+
 export function sameSail(a, b) {
   return a && b && a.ship === b.ship && a.generation === b.generation &&
     a.admission === b.admission && a.publication === b.publication;
@@ -65,7 +70,7 @@ export class SailMedia {
     this.sails = state.sails;
     this.own = state.own;
     this.stage = state.stage;
-    this.limit = state.limit;
+    this.limit = this.publisherOnly ? 0 : state.limit;
     if (this.ready && state.offer) {
       const {version, sdp} = state.offer;
       await this.pc.setRemoteDescription({ type: 'offer', sdp });
@@ -92,10 +97,16 @@ export class SailMedia {
     return state;
   }
 
-  async start(canvas, tcpOnly) {
+  async start(canvas, tcpOnly, {publisherOnly = false, measure = false} = {}) {
     return this.serial(async () => {
+      this.publisherOnly = publisherOnly;
       const until = performance.now() + 15000;
-      let state = await this.exchange({ Join: Boolean(canvas) });
+      const device = measure ? 'Measurement' : deviceClass() === 'phone' ? 'Phone' : 'Desktop';
+      let state = await this.exchange({ Join: [Boolean(canvas), device] });
+      if (!canvas && !this.limit) {
+        this.close('Device cap reached');
+        return;
+      }
       const wait = async predicate => {
         while (!predicate(state)) {
           if (performance.now() >= until) throw Error('SFU did not answer');
@@ -122,7 +133,7 @@ export class SailMedia {
         vp8(pc.addTransceiver(track,
           { direction: 'sendonly', sendEncodings: encoding }));
       }
-      for (let i = 0; i < state.limit; i++) {
+      for (let i = 0; i < this.limit; i++) {
         vp8(pc.addTransceiver('video', { direction: 'recvonly' }));
       }
       await pc.setLocalDescription(await pc.createOffer());
@@ -145,7 +156,8 @@ export class SailMedia {
 
   requests() {
     return Array.from(this.watches.values(), w =>
-      ({publication: w.sail.publication, layer: this.view.requestedSailLayer(w.sail.ship)}));
+      ({publication: w.sail.publication, layer: this.view.requestedSailLayer(w.sail.ship),
+        ceiling: this.view.sailLayerCeiling?.(w.sail.ship) ?? 2}));
   }
 
   watch(sail, stage = false) {
