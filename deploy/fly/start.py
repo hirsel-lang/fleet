@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from install import provision as prepare_measurement
-from invites import compact, new_key, public_jwk, sign
+from issuer import compact, new_key, public_jwk, sign
 
 
 def write_private(config, filename, value, owner):

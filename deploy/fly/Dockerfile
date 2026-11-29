@@ -26,6 +26,6 @@ COPY --from=build /srv/fleet/bin/ bin/
 COPY runtime/web/ web/
 COPY runtime/dist/ vm/dist/
 COPY runtime/nginx.conf /etc/nginx/fleet.conf
-COPY runtime/start.py runtime/invites.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
+COPY runtime/start.py runtime/issuer.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
 RUN mkdir ocean-config ocean-volume
 ENTRYPOINT ["python3", "-E", "/srv/fleet/bin/start.py"]

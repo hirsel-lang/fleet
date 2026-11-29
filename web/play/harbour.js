@@ -93,10 +93,28 @@ view.onIntent(it => {
   }
 });
 
+// Buoys mark navigable water between the fixed basalt islands on the chart.
+const routes = {
+  home: [[-32, 8, 'Lighthouse approach'], [-24, 7, 'West mooring']],
+  north: [[-45, 38, 'Basalt channel'], [-22, 105, 'North reach'], [66, 137, 'Outer islets']],
+  east: [[-30, -34, 'Quay approach'], [48, -64, 'Copper passage'], [114, -34, 'East reach']],
+};
+let leg = 0;
+el('route').onchange = () => { leg = 0; };
+function showWaypoint(own) {
+  const route = routes[el('route').value];
+  const [x, z, name] = route[leg];
+  const distance = Math.hypot(x - own.x, z - own.z);
+  if (distance < 5 && leg + 1 < route.length) leg++;
+  const bearing = Math.round((Math.atan2(x - own.x, own.z - z) * 180 / Math.PI + 360) % 360);
+  el('waypoint').textContent = distance < 5 ? name + ' reached' : `${name} · ${bearing}° · ${Math.round(distance)} m`;
+}
+
 async function tick() {
   const frame = session?.snapshot();
   if (!frame) return;
   const own = frame.ships.find(s => s.isSelf);
+  showWaypoint(own);
   if (course != null) {
     const delta = Math.atan2(Math.sin(course - own.heading), Math.cos(course - own.heading));
     helm.turn = Math.abs(delta) < .08 ? 0 : -Math.sign(delta);
