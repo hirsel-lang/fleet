@@ -6,22 +6,27 @@ import hashlib
 import html.parser
 import json
 import re
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 VM = ROOT / "vm"
 BOOT = "/vm/boot.html"
 RELEASE = json.loads((VM / "manifest.json").read_text())
 BASE = f"/vm/assets/{RELEASE['release']}/"
+CHECK_LEASE_MS = 250
 
 
 @contextmanager
@@ -257,18 +262,64 @@ def http(origin, path, method="GET", **headers):
         return error
 
 
-def verify_file(origin, entry, output=None):
+def verify_body(response, url, size, sha256, output=None, slow=False):
+    hashed = hashlib.sha256()
+    total = 0
+    started = time.monotonic()
+    chunk_size = max(1, size // 32) if slow else 1024 * 1024
+    while total < size:
+        length = min(chunk_size, size - total)
+        if slow:
+            # Let the socket fill after the head, then pace the remaining reads.
+            due = started + max(1.1, 2 * (total + length) / size)
+            time.sleep(max(0, due - time.monotonic()))
+        block = response.read(length)
+        assert block, f"{url}: received {total} of {size} bytes"
+        total += len(block)
+        hashed.update(block)
+        if output is not None:
+            output.write(block)
+    assert not response.read(1), url
+    assert hashed.hexdigest() == sha256, url
+    return time.monotonic() - started
+
+
+def verify_file(origin, entry):
     with http(origin, entry["url"]) as response:
         assert response.status == 200, (entry["url"], response.status)
-        hashed = hashlib.sha256()
-        total = 0
-        while block := response.read(1024 * 1024):
-            total += len(block)
-            hashed.update(block)
-            if output is not None:
-                output.write(block)
-        assert hashed.hexdigest() == entry["sha256"], entry["url"]
-        assert total == entry["bytes"], entry["url"]
+        verify_body(response, entry["url"], entry["bytes"], entry["sha256"])
+
+
+def verify_slow_file(origin, entry, output=None, suffix=None):
+    url = entry["url"]
+    size = entry["bytes"]
+    sha256 = entry["sha256"]
+    headers = {"Connection": "close"}
+    if suffix is not None:
+        headers["Range"] = f"bytes=-{suffix}"
+        length = min(size, suffix)
+        if length < size:
+            with (VM / "dist" / RELEASE["release"] / "alpine.erofs").open("rb") as packed:
+                packed.seek(-length, 2)
+                sha256 = hashlib.file_digest(packed, "sha256").hexdigest()
+    else:
+        length = size
+
+    address = urlsplit(origin)
+    with socket.socket() as reader, closing(HTTPConnection(address.netloc)) as connection:
+        reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        reader.settimeout(30)
+        reader.connect((address.hostname, address.port))
+        connection.sock = reader
+        connection.request("GET", url, headers=headers)
+        with connection.getresponse() as response:
+            assert response.status == (206 if suffix is not None else 200), (url, response.status)
+            if suffix is not None:
+                assert response.headers["Content-Range"] == f"bytes {size - length}-{size - 1}/{size}"
+            assert response.headers["Content-Length"] == str(length), url
+            elapsed = verify_body(response, url, length, sha256, output, slow=True)
+            print(f"Slow GET {url} returned {response.status}, {length} bytes in "
+                  f"{elapsed:.2f} s. SHA-256 matched.", flush=True)
 
 
 class Links(html.parser.HTMLParser):
@@ -308,8 +359,9 @@ def verify_distribution(origin):
     with http(origin, distro["url"], **{"If-None-Match": etag}) as response:
         assert response.status == 304 and response.headers["ETag"] == etag
 
+    verify_slow_file(origin, distro, suffix=4 * 1024 * 1024)
     with tempfile.TemporaryFile() as downloaded:
-        verify_file(origin, source, downloaded)
+        verify_slow_file(origin, source, downloaded)
         downloaded.seek(0)
         with tarfile.open(fileobj=downloaded) as archive:
             index = json.load(archive.extractfile("SOURCE-INDEX.json"))
@@ -355,7 +407,8 @@ def run(args, capture):
 
 
 def check_harbour(args, capture, server):
-    with start([server, "0"], capture / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$") as port:
+    with start([server, "0", str(CHECK_LEASE_MS)], capture / "harbour.log",
+               r"^LISTEN 127\.0\.0\.1:(\d+)$") as port:
         origin = f"http://127.0.0.1:{port}"
         with tempfile.TemporaryDirectory() as profile, start(
             [args.chromedriver, "--port=0"], capture / "chromedriver.log",
@@ -390,7 +443,8 @@ def main():
     capture = Path(tempfile.mkdtemp(prefix="boot-check-", dir=parent))
     print(f"Check evidence: {capture}", flush=True)
     run(args, capture)
-    print("PASS: browser boot, isolation, Wasm, first Range, glimmer input, disk ownership and corresponding source.")
+    print("PASS: browser boot, isolation, Wasm, first Range, glimmer input, disk ownership "
+          "and checksum-exact slow downloads across lease expiry.")
 
 
 if __name__ == "__main__":

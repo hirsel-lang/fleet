@@ -42,7 +42,11 @@ python3 vm/check.py
 
 Use `--hirsel`, `--chrome` and `--chromedriver` to select specific
 executables. The check starts a loopback harbour and a fresh browser
-profile. Browser captures and server logs are written under `.local/`.
+profile. It reads the Alpine image's last 4 MiB (or the whole image if
+smaller) and the full corresponding-source tar over throttled connections,
+then checks their lengths and SHA-256 digests. The harbour accepts a positive
+stream lease in milliseconds after the port. The check uses 250 ms.
+Browser captures and server logs are written under `.local/`.
 
 ## Placement drill
 

@@ -1,26 +1,22 @@
-type FileInfo: shareable + send {
+type FileSource: send {
     name: String,
     size: u64,
-    digest: Bytes,
+    etag: Bytes,
+    pull: Sender[std.stream.Read],
 }
 
 type Harbour: send {
     files: Arc[std.assets.Manifest],
-    release: Dir,
-    alpine: FileInfo,
-    sources: FileInfo,
+    alpine: FileSource,
+    sources: FileSource,
     random: Random,
-    reads: Sender[ReadJob],
     browser: Option[BrowserSite],
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
 
-type ReadJob: send {
-    file: HostFile,
-    pulls: Receiver[std.stream.Read],
-}
-
 const VERSION: String = "unkernel-0.2.0-261128-df6d726"
+
+const STREAMS_MAX: u64 = 16
 
 fn release_url(name: String) -> String {
     let mut url = string.from("/vm/assets/")
@@ -125,7 +121,7 @@ fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Respon
     Ok(Reply(take reply))
 }
 
-fn file_info(dir: Dir, name: String) -> FileInfo waits {
+fn open_source(dir: Dir, name: String, tasks: Tasks) -> (FileSource, Task[()]) waits {
     let mut hash_path = string.from(name)
     string.push(mut hash_path, ".sha256")
     let tag = result.unwrap(std.file.read_bounded(dir, hash_path, 64))
@@ -133,8 +129,12 @@ fn file_info(dir: Dir, name: String) -> FileInfo waits {
     let mut quoted = std.http.copy_bytes(b"\"")
     list.extend(mut quoted, tag)
     list.push(mut quoted, b'"')
-    let info = result.unwrap(std.dir.stat(dir, name))
-    FileInfo(name: string.from(name), size: info.size, digest: take quoted)
+    let mut file = result.unwrap(std.file.open(dir, name, Read))
+    let size = result.unwrap(std.file.stat(mut file)).size
+    let (pull, pulls): (Sender[std.stream.Read], Receiver[std.stream.Read]) = channel.new(
+        STREAMS_MAX)
+    let reader = task.spawn(tasks, bytes 262144, (take file, take pulls), read_source)
+    (FileSource(name: string.from(name), size, etag: take quoted, pull: take pull), take reader)
 }
 
 fn file_read(mut file: HostFile, offset: u64, length: u64) -> Result[Bytes, ()] waits {
@@ -143,91 +143,37 @@ fn file_read(mut file: HostFile, offset: u64, length: u64) -> Result[Bytes, ()] 
     Ok(take data)
 }
 
-type Worker: send {
-    idle: Sender[Sender[ReadJob]],
-    to: Sender[ReadJob],
-    from: Receiver[ReadJob],
-}
-
-fn read_worker(take worker: Worker) waits {
-    loop {
-        if let Error(_) = channel.send(worker.idle, channel.sender(worker.to)) {
-            return
-        }
-        let Ok(ReadJob(file: take file, pulls: take pulls)) = channel.receive(worker.from) else {
-            return
-        }
-        let mut opened = take file
-        while let Ok(std.stream.Read(offset, length, reply: take reply)) = channel.receive(pulls) {
-            let data = file_read(mut opened, offset, length)
-            if let Error(_) = channel.send(reply, take data) {
-                break
-            }
-        }
+fn read_source(take source: (HostFile, Receiver[std.stream.Read])) waits {
+    let (take file, take pulls) = take source
+    let mut opened = take file
+    while let Ok(std.stream.Read(offset, length, reply: take reply)) = channel.receive(pulls) {
+        let data = file_read(mut opened, offset, length)
+        let _ = channel.send(reply, take data)
     }
 }
 
-type ReadPool: send {
-    tasks: Tasks,
-    jobs: Receiver[ReadJob],
-}
-
-fn read_pool(take pool: ReadPool) waits {
-    let (idle, available): (Sender[Sender[ReadJob]], Receiver[Sender[ReadJob]]) = channel.new(16)
-    let mut workers: List[Task[()]] = list.with_capacity(16)
-    for _ in 0u64 .. 16u64 {
-        let (to, from): (Sender[ReadJob], Receiver[ReadJob]) = channel.new(1)
-        let worker = Worker(idle: channel.sender(idle), to: take to, from: take from)
-        list.push(mut workers, task.spawn(pool.tasks, bytes 262144, take worker, read_worker))
-    }
-    while let Ok(take job) = channel.receive(pool.jobs) {
-        let Ok(take worker) = channel.receive(available) else {
-            break
-        }
-        if let Error(_) = channel.send(worker, take job) {
-            break
-        }
-    }
-    while let Some(take worker) = list.pop(mut workers) {
-        let _ = std.task.cancel_join(take worker)
-    }
-}
-
-fn file_response(req: std.http.Request, opts: FileInfo, state: Harbour) -> Result[std.http.Outcome,
-    std.http.HandlerError] waits {
-    let mut file = match std.file.open(state.release, opts.name, Read) {
-        Ok(take opened) => take opened,
-        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
-    }
-    let stamp = match std.file.stat(mut file) {
-        Ok(info) => info,
-        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
-    }
-    if stamp.size != opts.size {
-        return Ok(Reply(std.http.response(503, b"", false)?))
-    }
-    let (pull, pulls): (Sender[std.stream.Read], Receiver[std.stream.Read]) = channel.new(1)
-    let source = std.http_object.Source(size: opts.size, etag: std.http.copy_bytes(opts.digest),
-        filename: Some(std.http.copy_bytes(string.as_bytes(opts.name))), pull: take pull)
+fn file_response(req: std.http.Request, file: FileSource, random: Random) -> Result[
+    std.http.Outcome, std.http.HandlerError] {
+    let source = std.http_object.Source(size: file.size, etag: std.http.copy_bytes(file.etag),
+        filename: Some(std.http.copy_bytes(string.as_bytes(file.name))), pull: channel.sender(
+        file.pull))
     let room = std.stream.Bounds(event_max: 65536, producer_bytes: 524288, producer_steps: 1000000)
-    let result = std.http_object.serve_source(req, take source, room, state.random, None, None)?
-    if let Stream(_) = result {
-        if let Error(_) = channel.try_send(state.reads, ReadJob(file: take file,
-            pulls: take pulls)) {
-            return Ok(Reply(std.http.response(503, b"", false)?))
-        }
-    }
-    Ok(take result)
+    std.http_object.serve_source(req, take source, room, random, None, None)
 }
 
 fn distro(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, state: Harbour) ->
-    Result[std.http.Outcome, std.http.HandlerError] waits {
-    file_response(req, state.alpine, state)
+    Result[std.http.Outcome, std.http.HandlerError] {
+    file_response(req, state.alpine, state.random)
 }
 
 fn source_bundle(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    file_response(req, state.sources, state)
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    file_response(req, state.sources, state.random)
+}
+
+fn share_source(file: FileSource) -> FileSource {
+    FileSource(name: clone(file.name), size: file.size, etag: clone(file.etag),
+        pull: channel.sender(file.pull))
 }
 
 fn mount_routes(mut routes: std.router.Builder[Harbour]) {
@@ -245,7 +191,7 @@ fn mount_routes(mut routes: std.router.Builder[Harbour]) {
 }
 
 fn listen_port(argv: Args) -> Result[u16, Exit] {
-    if args.len(argv) > 1 {
+    if args.len(argv) > 2 {
         return Error(Exit(status: 2))
     }
     match args.get(argv, 0) {
@@ -257,16 +203,23 @@ fn listen_port(argv: Args) -> Result[u16, Exit] {
     }
 }
 
+fn stream_lease(argv: Args) -> Result[std.stream.Lease, Exit] {
+    let Some(raw) = args.get(argv, 1) else {
+        return Ok(std.stream.DEFAULT_LEASE)
+    }
+    let parsed: Result[u64, ParseError] = int.parse(raw)
+    let ms = parsed ?=> |_| Exit(status: 2)
+    Ok(std.stream.lease(ms) ?=> |_| Exit(status: 2))
+}
+
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
     vm: Dir) -> Result[(), Exit] waits {
     let port = listen_port(argv)?
+    let lease = stream_lease(argv)?
     let release = result.unwrap(std.dir.narrow(host.read_only(vm), VERSION))
     let files = arc.new(mount_assets(host.read_only(web), release))
-    let (reads, jobs): (Sender[ReadJob], Receiver[ReadJob]) = channel.new(16)
-    let state = Harbour(files: take files, release, alpine: file_info(release, "alpine.erofs"),
-        sources: file_info(release, "corresponding-source.tar"), random, reads: take reads,
-        browser: None, agent: None)
-    let pool = task.spawn(tasks, bytes 8388608, ReadPool(tasks, jobs: take jobs), read_pool)
+    let (take alpine, take alpine_reader) = open_source(release, "alpine.erofs", tasks)
+    let (take sources, take source_reader) = open_source(release, "corresponding-source.tar", tasks)
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
         128))
     let mut listeners: List[Listener] = list.new()
@@ -277,20 +230,21 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
     let mut cfg = std.http.defaults()
-    cfg.streams_max = 16
+    cfg.streams_max = STREAMS_MAX
     cfg.heartbeat_ms = 1000
-    cfg.lease_ms = 600000
+    cfg.lease = lease
     let mut line = string.from("LISTEN 127.0.0.1:")
     string.push_u64(mut line, int.widen(address.port))
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(files: arc.share(state.files), release, alpine: clone(state.alpine), sources: clone(
-            state.sources), random, reads: channel.sender(state.reads), browser: None, agent: None)
+        Harbour(files: arc.share(files), alpine: share_source(alpine), sources: share_source(
+            sources), random, browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, take cfg, take routing,
         make, vm, address.port)
-    let _ = std.task.cancel_join(take pool)
+    let _ = std.task.cancel_join(take source_reader)
+    let _ = std.task.cancel_join(take alpine_reader)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }
