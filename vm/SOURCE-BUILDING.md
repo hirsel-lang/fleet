@@ -1,7 +1,7 @@
 # Source for the Fleet VM release
 
-`SOURCE-INDEX.json` in this bundle links to the versioned manifest and
-`/licenses` on the origin that supplied the bundle. It records the exact
+`SOURCE-INDEX.json` links to the versioned VM manifest and its `/licenses`
+page. That page links to this GitHub release. The index records the exact
 SHA-256 values of the distributed binaries and the contents of this archive.
 `THIRD-PARTY.md`, `COPYING` and `LICENSE-MIT` are the upstream notices.
 

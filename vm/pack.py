@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Verify and pack the pinned, framebuffer-only unkernel release."""
 import argparse
+import gzip
 import hashlib
-import html
 import json
 import shutil
 import tarfile
@@ -14,7 +14,7 @@ from pathlib import Path
 from terminal.build import build as build_terminal
 
 VM = Path(__file__).resolve().parent
-AUDIO = VM.parent / "web" / "game" / "audio"
+RELEASES = "https://github.com/hirsel-lang/fleet/releases"
 NOTICES = ("THIRD-PARTY.md", "COPYING", "LICENSE-MIT")
 
 
@@ -56,8 +56,10 @@ def pack_sources(bundle, source_files):
                 archive.addfile(entry, body)
 
 
-def pack(cache, root, release, lock, alpine, write_manifest):
+def pack(cache, root, release, lock, alpine, write_manifest, source_output):
     prefix = f"/vm/assets/{release}/"
+    release_page = f"{RELEASES}/tag/{release}"
+    source_prefix = f"{RELEASES}/download/{release}/"
     inputs = lock["inputs"]
     pinned_sources = {name: inputs[name] for name in ("unkernel-source.tar.gz", "linux-source.tar.gz")}
     terminal = lock["guest_terminal"]
@@ -100,8 +102,9 @@ def pack(cache, root, release, lock, alpine, write_manifest):
     }
 
     with tempfile.TemporaryDirectory(dir=root) as scratch:
-        stage = Path(scratch) / release
-        stage.mkdir()
+        payload = Path(scratch) / release
+        stage = payload / "public" / "vm" / "assets" / release
+        stage.mkdir(parents=True)
         package = fetch(cache, "unkernel.tgz", inputs["unkernel.tgz"])
         with tarfile.open(package, "r:gz") as archive:
             for name, expected in lock["published_modules"].items():
@@ -122,10 +125,16 @@ def pack(cache, root, release, lock, alpine, write_manifest):
         source_index = Path(scratch) / "SOURCE-INDEX.json"
         put_json(source_index, index)
         source_files[source_index.name] = source_index
-        bundle = stage / "corresponding-source.tar"
+        bundle = Path(scratch) / "corresponding-source.tar"
         pack_sources(bundle, source_files)
-        for path in (stage / "alpine.erofs", bundle):
-            path.with_name(path.name + ".sha256").write_text(digest(path), encoding="ascii")
+        checksum_name = bundle.name + ".sha256"
+        source = {
+            "url": source_prefix + bundle.name,
+            "sha256": digest(bundle),
+            "bytes": bundle.stat().st_size,
+            "checksum_url": source_prefix + checksum_name,
+            "index": index,
+        }
 
         def record(name):
             path = stage / name
@@ -138,64 +147,56 @@ def pack(cache, root, release, lock, alpine, write_manifest):
             "licenses": "/licenses",
             "binaries": {name: record(name) for name in sorted(binaries)},
             "notices": {name: record(name) for name in NOTICES},
-            "corresponding_source": record(bundle.name) | {"index": index},
+            "corresponding_source": source,
         }
         manifest = VM / "manifest.json"
         if not write_manifest and public != json.loads(manifest.read_text(encoding="utf-8")):
             raise ValueError("Packed release differs from vm/manifest.json")
         put_json(stage / "manifest.json", public)
-        manifest_url = prefix + "manifest.json"
-        release_label = html.escape(release)
-        links = "".join(
-            f'<li><a href="{prefix}{name}">{html.escape(name)}</a></li>\n'
-            for name in (*sorted(set(binaries) - {terminal["binary"]}), *NOTICES)
-        )
-        audio = "".join(
-            f'<li><a href="/game/audio/{html.escape(path.name)}">{html.escape(path.name)}</a>: '
-            f'{"music" if path.name.startswith("fleet-") else "sound effect"} supplied by the Fleet project owner</li>\n'
-            for path in sorted(AUDIO.glob("*.mp3"))
-        )
         (stage / "licenses.html").write_text(
-            '<!doctype html>\n<html lang="en"><meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width">\n'
-            f'<title>Fleet VM licenses</title><h1>Fleet VM licenses</h1>\n'
-            f'<p><a href="{manifest_url}">{release_label} manifest</a></p>\n'
-            '<p>The unkernel SDK uses MIT. Linux and the static BusyBox use GPL-2.0. '
-            'Alpine packages retain their individual licenses.</p>\n'
-            f'<p>The <a href="{prefix}{terminal["binary"]}">framebuffer terminal</a> uses GPL-2.0-only. '
-            f'The <a href="{prefix}{bundle.name}">corresponding source bundle</a> covers the '
-            'release and includes the terminal build and guest installation scripts.</p>\n'
-            f'<ul>{links}</ul>\n'
-            '<h2>Audio</h2>\n<p>Music and sound effects supplied by the Fleet project owner.</p>\n'
-            f'<ul>{audio}</ul><p><a href="/">Fleet</a></p>\n</html>\n',
+            f'<!doctype html><meta charset="utf-8"><a href="{release_page}">'
+            'VM licenses and corresponding source</a>\n',
             encoding="utf-8",
         )
+        for name in (*lock["published_modules"], "manifest.json", "licenses.html"):
+            path = stage / name
+            with path.open("rb") as original, path.with_name(path.name + ".gz").open("wb") as encoded:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=encoded, mtime=0) as compressed:
+                    shutil.copyfileobj(original, compressed)
         destination = root / release
         if destination.exists():
-            for path in sorted(stage.rglob("*")):
+            for path in sorted(payload.rglob("*")):
                 if path.is_file():
-                    existing = destination / path.relative_to(stage)
+                    existing = destination / path.relative_to(payload)
                     if not existing.is_file() or digest(existing) != digest(path):
                         raise ValueError(f"Existing version differs at {existing}. Move it away before packing.")
         else:
-            stage.rename(destination)
+            payload.rename(destination)
         if write_manifest:
             put_json(manifest, public)
+        if source_output is not None:
+            source_output.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(bundle, source_output / bundle.name)
+            (source_output / checksum_name).write_text(
+                f'{source["sha256"]}  {bundle.name}\n', encoding="ascii")
     return destination
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, default=VM / "dist" / ".downloads")
+    parser.add_argument("--cache", type=Path, default=VM.parent / ".local" / "vm-downloads")
     parser.add_argument("--write-manifest", action="store_true",
                         help="regenerate vm/manifest.json from the locked release")
+    parser.add_argument("--source-output", type=Path,
+                        help="write the GitHub source release assets to this directory")
     args = parser.parse_args()
     root = VM / "dist"
     args.cache.mkdir(parents=True, exist_ok=True)
     root.mkdir(exist_ok=True)
     lock = json.loads((VM / "unkernel.lock.json").read_text(encoding="utf-8"))
     alpine = json.loads((VM / "alpine-sources.lock.json").read_text(encoding="utf-8"))
-    print(pack(args.cache, root, lock["release"], lock, alpine, args.write_manifest))
+    print(pack(args.cache, root, lock["release"], lock, alpine,
+               args.write_manifest, args.source_output))
 
 
 if __name__ == "__main__":

@@ -1,207 +1,55 @@
-type FileSource: send {
-    name: String,
-    size: u64,
-    etag: Bytes,
-    pull: Sender[std.stream.Read],
-}
-
 type Harbour: send {
-    files: Arc[std.assets.Manifest],
-    audio: Arc[List[(String, Arc[Bytes])]],
-    alpine: FileSource,
-    sources: FileSource,
-    random: Random,
+    web_files: Arc[std.assets.Manifest],
+    release_files: Arc[std.assets.Manifest],
     browser: Option[BrowserSite],
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
 
-const VERSION: String = "unkernel-0.2.0-261128-df6d726-fleet.2"
+const VERSION: String = "unkernel-0.2.0-261128-df6d726-fleet.3"
 
 const STREAMS_MAX: u64 = 16
 
-fn release_url(name: String) -> String {
-    let mut url = string.from("/vm/assets/")
-    string.push(mut url, VERSION)
-    string.push_char(mut url, '/')
-    string.push(mut url, name)
-    take url
-}
-
-fn asset(mut entries: List[std.assets.Entry], dir: Dir, name: String, route: String,
-    mime: String) waits {
-    let body = result.unwrap(std.file.read_bounded(dir, name, 16777216))
-    let digest = std.sha256.hash(body)
-    let mut hex: Bytes = list.with_capacity(64)
-    std.hex.append_from(mut hex, 32, scoped fn(i: u64) -> u8 {
-        digest[i]
-    })
-    let hash = result.unwrap(string.from_utf8(take hex))
-    let mut tag = string.from("\"")
-    string.push(mut tag, hash)
-    string.push_char(mut tag, '"')
-    let mut path: List[String] = list.new()
-    let mut at = 0u64
-    while let Some((part, next)) = string.next_split(route, at, "/") {
-        list.push(mut path, string.from(part))
-        at = next
-    }
-    let mut fingerprint = string.from(hash)
-    string.push_char(mut fingerprint, '-')
-    string.push(mut fingerprint, std.path.name(route))
-    let mut formats: List[std.assets.Representation] = list.new()
-    list.push(mut formats, std.assets.representation(Identity, take body, take tag))
-    list.push(mut entries, std.assets.Entry(path: take path, fingerprint: take fingerprint,
-        media_type: string.from(mime), formats: take formats))
-}
-
-fn media_type(name: String) -> String {
-    let suffix = std.path.extension(name)
-    if suffix == Some("html") {
-        "text/html; charset=utf-8"
-    } else if suffix == Some("css") {
-        "text/css; charset=utf-8"
-    } else if suffix == Some("js") || suffix == Some("mjs") {
-        "text/javascript; charset=utf-8"
-    } else if suffix == Some("wasm") {
-        "application/wasm"
-    } else if suffix == Some("json") {
-        "application/json"
-    } else if suffix == Some("png") {
-        "image/png"
-    } else if suffix == Some("webp") {
-        "image/webp"
-    } else if suffix == Some("mp3") {
-        "audio/mpeg"
-    } else if suffix == Some("jpg") || suffix == Some("jpeg") {
-        "image/jpeg"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-fn mount_assets(web: Dir, release: Dir) -> std.assets.Manifest waits {
-    let mut entries: List[std.assets.Entry] = list.new()
-    let mut walk = std.dir.walk(web, None)
-    while let Some(take item) = result.unwrap(std.dir.next(mut walk)) {
-        if let File = item.kind {
-            if string.starts_with(item.name, "game/audio/") {
-                continue
-            }
-            asset(mut entries, web, item.name, item.name, media_type(item.name))
-        }
-    }
-    for name in["web.mjs", "_chunks/core.mjs", "unkernel.wasm", "fleet-terminal", "manifest.json"] {
-        let url = release_url(name)
-        asset(mut entries, release, name, string.slice(url, 1, string.byte_len(url)), media_type(
-            name))
-    }
-    for notice in["THIRD-PARTY.md", "COPYING", "LICENSE-MIT"] {
-        let url = release_url(notice)
-        asset(mut entries, release, notice, string.slice(url, 1, string.byte_len(url)),
-            "text/plain; charset=utf-8")
-    }
-    asset(mut entries, release, "licenses.html", "licenses", "text/html; charset=utf-8")
-    std.assets.manifest(take entries)
+fn asset_directory() -> String {
+    let mut name = string.from(VERSION)
+    string.push(mut name, "/public")
+    take name
 }
 
 fn document_headers(mut reply: std.http.Response) -> Result[(), std.http.HandlerError] {
     std.http.header(mut reply, b"Cross-Origin-Opener-Policy", b"same-origin")?
     std.http.header(mut reply, b"Cross-Origin-Embedder-Policy", b"require-corp")?
+    std.http.header(mut reply, b"Cross-Origin-Resource-Policy", b"same-origin")?
     std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
     std.http.header(mut reply, b"Content-Security-Policy",
         b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'")
 }
 
+fn asset(req: std.http.Request, files: std.assets.Manifest) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let mut reply = std.assets.respond(req, files)?
+    document_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
 fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let mut reply = std.assets.respond(req, state.files)?
-    document_headers(mut reply)?
-    Ok(Reply(take reply))
+    asset(req, state.web_files)
 }
 
-// workaround until std.assets Range (STD-RANGE)
-fn audio_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+fn release_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let Some(name) = std.http.capture(req, "name") else {
-        return Ok(Reply(std.http.response(404, b"", false)?))
-    }
-    if !string.ends_with(name, ".mp3") || string.starts_with(name, ".") {
-        return Ok(Reply(std.http.response(404, b"", false)?))
-    }
-    let found = audio_file(state.audio, name)
-    let Some(take body) = take found else {
-        return Ok(Reply(std.http.response(404, b"", false)?))
-    }
-    let size = list.len(body)
-    let want = match std.http.field(req, b"range") {
-        Some(value) => std.http_object.parse_range(value),
-        None => None,
-    }
-    let (status, first, end) = match want {
-        None => (200u16, 0u64, size),
-        Some(w) => match std.object.range_span(w, size) {
-            Some((lo, hi)) => (206u16, lo, hi),
-            None => (416u16, 0u64, 0u64),
-        },
-    }
-    let mut span = string.from("bytes ")
-    if status == 416 {
-        string.push(mut span, "*/")
-    } else {
-        string.push_u64(mut span, first)
-        string.push_char(mut span, '-')
-        string.push_u64(mut span, end - 1)
-        string.push_char(mut span, '/')
-    }
-    string.push_u64(mut span, size)
-    let length = if status == 416 {
-        0u64
-    } else {
-        end - first
-    }
-    let write: std.http.BodyWriter = fn(mut _buffer: Bytes, flush: scoped fn(Bytes) ->
-        bool waits) -> bool waits {
-        let mut at = first
-        while at < end {
-            let next = order.min(at + 65536, end)
-            if !flush(list.slice(body, at, next)) {
-                return false
-            }
-            at = next
-        }
-        true
-    }
-    let mut reply = std.http.response_measured(status, length, take write)?
-    std.http.header(mut reply, b"Content-Type", b"audio/mpeg")?
-    std.http.header(mut reply, b"Accept-Ranges", b"bytes")?
-    std.http.header(mut reply, b"Cache-Control", b"no-cache")?
-    std.http.header(mut reply, b"Cross-Origin-Resource-Policy", b"same-origin")?
-    if status != 200 {
-        std.http.header(mut reply, b"Content-Range", std.http.copy_bytes(string.as_bytes(span)))?
-    }
+    asset(req, state.release_files)
+}
+
+fn licenses(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    _state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut url = string.from("/vm/assets/")
+    string.push(mut url, VERSION)
+    string.push(mut url, "/licenses.html")
+    let mut reply = std.http.response(302, b"", false)?
+    std.http.header(mut reply, b"Location", std.http.copy_bytes(string.as_bytes(url)))?
     document_headers(mut reply)?
     Ok(Reply(take reply))
-}
-
-fn audio_file(files: List[(String, Arc[Bytes])], name: String) -> Option[Arc[Bytes]] {
-    for (file, data) in files {
-        if file == name {
-            return Some(arc.share(data))
-        }
-    }
-    None
-}
-
-fn load_audio(dir: Dir) -> List[(String, Arc[Bytes])] waits {
-    let mut files: List[(String, Arc[Bytes])] = list.new()
-    let mut walk = std.dir.walk(dir, None)
-    while let Some(take item) = result.unwrap(std.dir.next(mut walk)) {
-        if let File = item.kind {
-            let data = result.unwrap(std.file.read_bounded(dir, item.name, 16777216))
-            list.push(mut files, (string.from(item.name), arc.new(take data)))
-        }
-    }
-    take files
 }
 
 fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
@@ -216,79 +64,19 @@ fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Respon
     Ok(Reply(take reply))
 }
 
-fn open_source(dir: Dir, name: String, tasks: Tasks) -> (FileSource, Task[()]) waits {
-    let mut hash_path = string.from(name)
-    string.push(mut hash_path, ".sha256")
-    let tag = result.unwrap(std.file.read_bounded(dir, hash_path, 64))
-    let _ = option.unwrap(std.hex.decode(tag))
-    let mut quoted = std.http.copy_bytes(b"\"")
-    list.extend(mut quoted, tag)
-    list.push(mut quoted, b'"')
-    let mut file = result.unwrap(std.file.open(dir, name, Read))
-    let size = result.unwrap(std.file.stat(mut file)).size
-    let (pull, pulls): (Sender[std.stream.Read], Receiver[std.stream.Read]) = channel.new(
-        STREAMS_MAX)
-    let reader = task.spawn(tasks, bytes 262144, (take file, take pulls), read_source)
-    (FileSource(name: string.from(name), size, etag: take quoted, pull: take pull), take reader)
-}
-
-fn file_read(mut file: HostFile, offset: u64, length: u64) -> Result[Bytes, ()] waits {
-    let mut data: Bytes = list.with_capacity(length)
-    let _ = std.file.read_at(mut file, offset, mut data) ?=> |_| ()
-    Ok(take data)
-}
-
-fn read_source(take source: (HostFile, Receiver[std.stream.Read])) waits {
-    let (take file, take pulls) = take source
-    let mut opened = take file
-    while let Ok(std.stream.Read(offset, length, reply: take reply)) = channel.receive(pulls) {
-        let data = file_read(mut opened, offset, length)
-        let _ = channel.send(reply, take data)
-    }
-}
-
-fn file_response(req: std.http.Request, file: FileSource, random: Random) -> Result[
-    std.http.Outcome, std.http.HandlerError] {
-    let source = std.http_object.Source(size: file.size, etag: std.http.copy_bytes(file.etag),
-        filename: Some(std.http.copy_bytes(string.as_bytes(file.name))), pull: channel.sender(
-        file.pull))
-    let room = std.stream.Bounds(event_max: 65536, producer_bytes: 524288, producer_steps: 1000000)
-    std.http_object.serve_source(req, take source, room, random, None, None)
-}
-
-fn distro(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, state: Harbour) ->
-    Result[std.http.Outcome, std.http.HandlerError] {
-    file_response(req, state.alpine, state.random)
-}
-
-fn source_bundle(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
-    file_response(req, state.sources, state.random)
-}
-
-fn share_source(file: FileSource) -> FileSource {
-    FileSource(name: clone(file.name), size: file.size, etag: clone(file.etag),
-        pull: channel.sender(file.pull))
-}
-
 fn mount_routes(mut routes: std.router.Builder[Harbour]) {
     for method in["GET", "HEAD"] {
         result.unwrap(std.router.add(mut routes, method, "/", std.router.raw(boot_page)))
+        result.unwrap(std.router.add(mut routes, method, "/licenses", std.router.raw(licenses)))
+        result.unwrap(std.router.add(mut routes, method, "/vm/assets/{path...}", std.router.raw(
+            release_asset)))
         result.unwrap(std.router.add(mut routes, method, "/{path...}", std.router.raw(
             static_asset)))
-        result.unwrap(std.router.add(mut routes, method, "/game/audio/{name}", std.router.raw(
-            audio_asset)))
-        result.unwrap(std.router.add(mut routes, method, release_url("alpine.erofs"),
-            std.router.Route(handler: distro, body_max: None, upgrade_bytes: None,
-            stream_bytes: Some(1048576), steps: None)))
-        result.unwrap(std.router.add(mut routes, method, release_url("corresponding-source.tar"),
-            std.router.Route(handler: source_bundle, body_max: None, upgrade_bytes: None,
-            stream_bytes: Some(1048576), steps: None)))
     }
 }
 
 fn listen_port(argv: Args) -> Result[u16, Exit] {
-    if args.len(argv) > 2 {
+    if args.len(argv) > 1 {
         return Error(Exit(status: 2))
     }
     match args.get(argv, 0) {
@@ -300,25 +88,12 @@ fn listen_port(argv: Args) -> Result[u16, Exit] {
     }
 }
 
-fn stream_lease(argv: Args) -> Result[std.stream.Lease, Exit] {
-    let Some(raw) = args.get(argv, 1) else {
-        return Ok(std.stream.DEFAULT_LEASE)
-    }
-    let parsed: Result[u64, ParseError] = int.parse(raw)
-    let ms = parsed ?=> |_| Exit(status: 2)
-    Ok(std.stream.lease(ms) ?=> |_| Exit(status: 2))
-}
-
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
     vm: Dir, private_dir: Dir) -> Result[(), Exit] waits {
     let port = listen_port(argv)?
-    let lease = stream_lease(argv)?
-    let release = result.unwrap(std.dir.narrow(host.read_only(vm), VERSION))
-    let files = arc.new(mount_assets(host.read_only(web), release))
-    let audio = arc.new(load_audio(result.unwrap(std.dir.narrow(host.read_only(web),
-        "game/audio"))))
-    let (take alpine, take alpine_reader) = open_source(release, "alpine.erofs", tasks)
-    let (take sources, take source_reader) = open_source(release, "corresponding-source.tar", tasks)
+    let release = result.unwrap(std.dir.narrow(vm, asset_directory()))
+    let web_files = arc.new(result.unwrap(std.assets.from_dir(web)))
+    let release_files = arc.new(result.unwrap(std.assets.from_dir(release)))
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
         128))
     let mut listeners: List[Listener] = list.new()
@@ -331,19 +106,16 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let mut cfg = std.http.defaults()
     cfg.streams_max = STREAMS_MAX
     cfg.heartbeat_ms = 1000
-    cfg.lease = lease
     let mut line = string.from("LISTEN 127.0.0.1:")
     string.push_u64(mut line, int.widen(address.port))
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(files: arc.share(files), audio: arc.share(audio), alpine: share_source(alpine),
-            sources: share_source(sources), random, browser: None, agent: None)
+        Harbour(web_files: arc.share(web_files), release_files: arc.share(release_files),
+            browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, take cfg, take routing,
         make, vm, private_dir, address.port)
-    let _ = std.task.cancel_join(take source_reader)
-    let _ = std.task.cancel_join(take alpine_reader)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }

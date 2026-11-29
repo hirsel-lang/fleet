@@ -32,7 +32,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let mut origins: List[String] = list.new()
     list.push(mut origins, clone(origin))
     let server = arc.new(mcp.server.Server(identity: mcp.rpc.Identity(name: "Fleet Harbour",
-        version: "1"), origins: take origins, tools: Fixed(ocean.agents.tools()),
+        version: "1"), origins: take origins, tools: Fixed(ocean.agents.tools),
         resources: list.new(), event_max: 32768, producer_bytes: 1048576, producer_steps: 1000000))
     let (take registry, take sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 32,
         3600000))
@@ -70,12 +70,12 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         }
         std.http.ConnectionPlan(state: take state, retire: None)
     }
-    let served = std.http.serve_with_stream_context(take listeners, clock, tasks, take cfg,
+    let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, take cfg,
         take routing, 8192, plan, fn(_site: Harbour, _end: std.http.RequestEnd) {}, fn(
         _from: Receiver[mcp.server.Invocation[ocean.agents.Principal]]) -> bool {
         false
     }, fn(take _from: Receiver[mcp.server.Invocation[ocean.agents.Principal]]) {}, 0,
-        mcp.server.promote, mcp.server.drive, fn() {}, None)
+        mcp.server.promote, mcp.server.drive, fn() {}, std.upgrade.no_session, None)
     if let Some(take media_worker) = take gateway {
         let _ = std.task.cancel_join(take media_worker)
     }

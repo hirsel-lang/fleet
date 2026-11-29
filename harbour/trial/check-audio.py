@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
-from check import Chrome, start
+from check import Chrome, RELEASE, start
 
 
 @contextmanager
@@ -90,10 +90,8 @@ def check(args):
         chrome = Chrome(driver, args, path, path / "profile")
         stack.callback(chrome.quit)
         chrome.go(origin + "/licenses")
-        credits = chrome.guest("return document.body.innerText")
-        assert credits.count(": music supplied by the Fleet project owner") == 3, credits
-        assert credits.count(": sound effect supplied by the Fleet project owner") == 7, credits
-        assert "open-sea" not in credits
+        links = chrome.guest("return [...document.links].map(link => link.href)")
+        assert links == [f"https://github.com/hirsel-lang/fleet/releases/tag/{RELEASE['release']}"]
 
         # 1. Nothing plays before a gesture; the sailing theme plays after it.
         before = chrome.guest(SETUP, token)

@@ -4,11 +4,11 @@ import {
   createKernel,
   domButtonToLinux,
   domCodeToLinux,
-} from "./assets/unkernel-0.2.0-261128-df6d726-fleet.2/web.mjs";
+} from "./assets/unkernel-0.2.0-261128-df6d726-fleet.3/web.mjs";
 
 export { domButtonToLinux, domCodeToLinux };
 
-const assets = new URL("./assets/unkernel-0.2.0-261128-df6d726-fleet.2/", import.meta.url);
+const assets = new URL("./assets/unkernel-0.2.0-261128-df6d726-fleet.3/", import.meta.url);
 const distro = new URL("alpine.erofs", assets);
 const terminalDir = "/tmp/fleet-display";
 const terminalName = "fleet-terminal";

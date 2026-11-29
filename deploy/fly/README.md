@@ -2,7 +2,7 @@
 
 Build from a committed Fleet revision with the Linux x86-64 Hirsel release
 prefix matching `HIRSEL-PIN`. The build verifies and packs the unkernel release
-and its corresponding sources through `vm/pack.py`. Install Python 3.12 and
+through `vm/pack.py`. Install Python 3.12 and
 Zig 0.15.2 on the build host. Set `ZIG` to the Zig executable if it is outside
 `PATH`. The Docker context comes from Git and the selected Hirsel prefix.
 
@@ -39,5 +39,5 @@ python3 deploy/fly/invites.py --key /private/issuer.pem invite Captain /private/
 ```
 
 The origin exposes the invite form and `/licenses`. Login and media admission
-require a signed invite. The licence page links to the matching VM source
-archive on the same origin.
+require a signed invite. The licence page links to the GitHub release
+that holds the matching VM source archive and checksum.

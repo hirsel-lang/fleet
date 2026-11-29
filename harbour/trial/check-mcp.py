@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -21,12 +22,27 @@ class Captain:
         self.headers["mcp-protocol-version"] = reply["protocolVersion"]
         self.request("notifications/initialized", {}, notification=True)
 
-    def request(self, method, params, notification=False):
+    def request(self, method, params, notification=False, invalid_at=None):
         body = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
             body["id"] = 1
         req = Request(self.url, data=json.dumps(body).encode(), headers=self.headers)
-        with urlopen(req, timeout=20) as response:
+        try:
+            reply = urlopen(req, timeout=20)
+        except HTTPError as error:
+            if invalid_at is None or error.code != 400:
+                raise
+            with error:
+                assert error.headers.get_content_type() == "application/json"
+                payload = json.load(error)
+            assert payload["id"] == body["id"]
+            assert payload["error"] == {
+                "code": -32602,
+                "message": f"Invalid tool arguments at {invalid_at}: ExpectedValue",
+            }, payload
+            return
+        with reply as response:
+            assert invalid_at is None, "expected HTTP 400 for invalid MCP tool arguments"
             if session := response.headers.get("mcp-session-id"):
                 self.headers["mcp-session-id"] = session
             payload = response.read()
@@ -56,6 +72,12 @@ def check(url, first, second):
     trimmed = north.tool("trim", {"sheet": 61})
     assert any(ship["hull"]["id"] == trimmed["ship"] and ship["helm"]["sheet"] == 61
                for ship in trimmed["fleet"])
+    north.request("tools/call", {"name": "trim", "arguments": {"sheet": "87"}}, invalid_at="/sheet")
+    after_refusal = north.tool("observe", {})
+    assert after_refusal["accepted"] == trimmed["accepted"]
+    assert any(ship["hull"]["id"] == trimmed["ship"] and ship["helm"]["sheet"] == 61
+               for ship in after_refusal["fleet"])
+    print("Wrong-type trim refused with -32602 at /sheet and no accepted command")
     south = Captain(url, second).tool("observe", {})
     assert south["ship"] != initial["ship"]
     following = north.tool("follow", {"leader": south["ship"], "formation": "Line"})

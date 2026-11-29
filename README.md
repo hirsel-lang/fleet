@@ -30,8 +30,10 @@ coordinates inside the display or null outside it.
 
 The packer downloads and verifies the release, corresponding source and
 notices against `vm/unkernel.lock.json`, `vm/alpine-sources.lock.json` and
-`vm/manifest.json`. It publishes into the ignored `vm/dist/` directory. See
-`/licenses` on the running harbour.
+`vm/manifest.json`. It publishes the immutable release and its gzip sidecars
+under `vm/dist/`. The `/licenses` page links to the GitHub release with
+the corresponding-source tar and its SHA-256 checksum. Run
+`python3 vm/pack.py --source-output DIRECTORY` to stage both release assets.
 
 ## Audio credits
 
@@ -59,10 +61,9 @@ python3 vm/check.py
 
 Use `--hirsel`, `--chrome` and `--chromedriver` to select specific
 executables. The check starts a loopback harbour and a fresh browser
-profile. It reads the Alpine image's last 4 MiB (or the whole image if
-smaller) and the full corresponding-source tar over throttled connections,
-then checks their lengths and SHA-256 digests. The harbour accepts a positive
-stream lease in milliseconds after the port. The check uses 250 ms.
+profile. It checks the length and SHA-256 of a throttled suffix Range
+on the Alpine image. It also downloads the GitHub release's matching
+source archive, verifies its checksum and rebuilds the terminal.
 Browser captures and server logs are written under `.local/`.
 
 ## Placement drill

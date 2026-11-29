@@ -39,33 +39,25 @@ pub fn verify(token: Option[String], app: Params) -> Option[Principal] {
         requests: channel.sender(app.requests)))
 }
 
-type ObserveArgs: codec {}
+type ObserveArgs: codec + send {}
 
-type Course: codec {
+type Course: codec + send {
     turn: i32,
     anchored: bool,
     sheet: i32
 }
 
-type Trim: codec {
+type Trim: codec + send {
     sheet: i32
 }
 
-type FollowArgs: codec {
+type FollowArgs: codec + send {
     leader: u32,
     formation: sailing.Formation
 }
 
-type MoorArgs: codec {
+type MoorArgs: codec + send {
     ring: u32
-}
-
-fn input[T: codec](call: mcp.server.Call) -> Option[T] {
-    let format: std.json.Format[T] = result.unwrap(std.json.interop())
-    match std.json.decode_typed(format, clone(string.as_bytes(call.arguments)), 4096) {
-        Ok(take v) => Some(take v),
-        Error(_) => None,
-    }
 }
 
 fn command(who: Principal, action: Option[world.Action]) -> Result[world.Snapshot,
@@ -98,73 +90,60 @@ fn answer(take value: Result[world.Snapshot, berths.Refusal]) -> mcp.server.Step
     Text(result.unwrap(std.json.to_string(format, image)))
 }
 
-fn observe(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
-    mcp.server.Step waits {
+fn observe(_input: ObserveArgs, mut _call: mcp.server.Call, _clock: Clock,
+    caller: mcp.server.Caller[Principal]) -> mcp.server.Step waits {
     answer(command(mcp.server.context(caller), None))
 }
 
-fn helm(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
-    mcp.server.Step waits {
-    let Some(v): Option[Course] = input(call) else {
-        return ToolError("Invalid helm")
-    }
-    answer(command(mcp.server.context(caller), Some(Steer(sailing.Helm(turn: v.turn, sheet: v.sheet,
-        anchored: v.anchored)))))
+fn helm(input: Course, mut _call: mcp.server.Call, _clock: Clock, caller: mcp.server.Caller[
+    Principal]) -> mcp.server.Step waits {
+    answer(command(mcp.server.context(caller), Some(Steer(sailing.Helm(turn: input.turn,
+        sheet: input.sheet, anchored: input.anchored)))))
 }
 
-fn trim(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
-    mcp.server.Step waits {
-    let Some(v): Option[Trim] = input(call) else {
-        return ToolError("Invalid sheet")
-    }
+fn trim(input: Trim, mut _call: mcp.server.Call, _clock: Clock, caller: mcp.server.Caller[
+    Principal]) -> mcp.server.Step waits {
     let who = mcp.server.context(caller)
     let Ok(image) = command(who, None) else {
         return ToolError("Ship unavailable")
     }
     for ship in image.fleet {
         if ship.hull.id == image.ship {
-            return answer(command(who, Some(Steer(sailing.Helm(turn: ship.helm.turn, sheet: v.sheet,
-                anchored: ship.helm.anchored)))))
+            return answer(command(who, Some(Steer(sailing.Helm(turn: ship.helm.turn,
+                sheet: input.sheet, anchored: ship.helm.anchored)))))
         }
     }
     ToolError("Ship unavailable")
 }
 
-fn follow(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
-    mcp.server.Step waits {
-    let Some(v): Option[FollowArgs] = input(call) else {
-        return ToolError("Invalid formation")
-    }
-    answer(command(mcp.server.context(caller), Some(Follow(v.leader, v.formation))))
+fn follow(input: FollowArgs, mut _call: mcp.server.Call, _clock: Clock, caller: mcp.server.Caller[
+    Principal]) -> mcp.server.Step waits {
+    answer(command(mcp.server.context(caller), Some(Follow(input.leader, input.formation))))
 }
 
-fn moor(mut call: mcp.server.Call, clock: Clock, caller: mcp.server.Caller[Principal]) ->
-    mcp.server.Step waits {
-    let Some(v): Option[MoorArgs] = input(call) else {
-        return ToolError("Invalid ring")
-    }
-    answer(command(mcp.server.context(caller), Some(Moor(v.ring))))
-}
-
-fn tool[T: codec](name: String, description: String, format: std.json.Format[T], run: fn(
-    mut mcp.server.Call, Clock, mcp.server.Caller[Principal]) -> mcp.server.Step waits) ->
-    mcp.server.Tool[Principal] {
-    mcp.server.Tool(name: clone(name), description: clone(description), input_schema: result.unwrap(
-        mcp.server.schema(format, list.new())), call: Streamed(run))
+fn moor(input: MoorArgs, mut _call: mcp.server.Call, _clock: Clock, caller: mcp.server.Caller[
+    Principal]) -> mcp.server.Step waits {
+    answer(command(mcp.server.context(caller), Some(Moor(input.ring))))
 }
 
 pub fn tools() -> List[mcp.server.Tool[Principal]] {
-    let o: std.json.Format[ObserveArgs] = result.unwrap(std.json.interop())
-    let h: std.json.Format[Course] = result.unwrap(std.json.interop())
-    let t: std.json.Format[Trim] = result.unwrap(std.json.interop())
-    let f: std.json.Format[FollowArgs] = result.unwrap(std.json.interop())
-    let m: std.json.Format[MoorArgs] = result.unwrap(std.json.interop())
+    let observe_format: std.json.Format[ObserveArgs] = result.unwrap(std.json.interop())
+    let helm_format: std.json.Format[Course] = result.unwrap(std.json.interop())
+    let trim_format: std.json.Format[Trim] = result.unwrap(std.json.interop())
+    let follow_format: std.json.Format[FollowArgs] = result.unwrap(std.json.interop())
+    let moor_format: std.json.Format[MoorArgs] = result.unwrap(std.json.interop())
     let mut catalog: List[mcp.server.Tool[Principal]] = list.new()
-    list.push(mut catalog, tool("observe", "Read the latest harbour snapshot", o, observe))
-    list.push(mut catalog, tool("helm", "Steer or anchor your ship", h, helm))
-    list.push(mut catalog, tool("trim", "Set your sheet from 0 to 100, or -1 for auto", t, trim))
-    list.push(mut catalog, tool("follow", "Take a formation slot behind a ship", f, follow))
-    list.push(mut catalog, tool("moor", "Claim a nearby lighthouse ring", m, moor))
+    list.push(mut catalog, result.unwrap(mcp.server.tool("observe",
+        "Read the latest harbour snapshot", take observe_format, list.new(), Streamed(observe))))
+    list.push(mut catalog, result.unwrap(mcp.server.tool("helm", "Steer or anchor your ship",
+        take helm_format, list.new(), Streamed(helm))))
+    list.push(mut catalog, result.unwrap(mcp.server.tool("trim",
+        "Set your sheet from 0 to 100, or -1 for auto", take trim_format, list.new(), Streamed(
+        trim))))
+    list.push(mut catalog, result.unwrap(mcp.server.tool("follow",
+        "Take a formation slot behind a ship", take follow_format, list.new(), Streamed(follow))))
+    list.push(mut catalog, result.unwrap(mcp.server.tool("moor", "Claim a nearby lighthouse ring",
+        take moor_format, list.new(), Streamed(moor))))
     take catalog
 }
 

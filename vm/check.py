@@ -26,7 +26,6 @@ VM = ROOT / "vm"
 BOOT = "/vm/boot.html"
 RELEASE = json.loads((VM / "manifest.json").read_text())
 BASE = f"/vm/assets/{RELEASE['release']}/"
-CHECK_LEASE_MS = 250
 
 
 @contextmanager
@@ -369,20 +368,16 @@ def verify_file(origin, entry):
         verify_body(response, entry["url"], entry["bytes"], entry["sha256"])
 
 
-def verify_slow_file(origin, entry, output=None, suffix=None):
+def verify_slow_range(origin, entry, suffix):
     url = entry["url"]
     size = entry["bytes"]
+    length = min(size, suffix)
     sha256 = entry["sha256"]
-    headers = {"Connection": "close"}
-    if suffix is not None:
-        headers["Range"] = f"bytes=-{suffix}"
-        length = min(size, suffix)
-        if length < size:
-            with (VM / "dist" / RELEASE["release"] / "alpine.erofs").open("rb") as packed:
-                packed.seek(-length, 2)
-                sha256 = hashlib.file_digest(packed, "sha256").hexdigest()
-    else:
-        length = size
+    if length < size:
+        packed_path = VM / "dist" / RELEASE["release"] / "public" / url.lstrip("/")
+        with packed_path.open("rb") as packed:
+            packed.seek(-length, 2)
+            sha256 = hashlib.file_digest(packed, "sha256").hexdigest()
 
     address = urlsplit(origin)
     with socket.socket() as reader, closing(HTTPConnection(address.netloc)) as connection:
@@ -390,14 +385,13 @@ def verify_slow_file(origin, entry, output=None, suffix=None):
         reader.settimeout(30)
         reader.connect((address.hostname, address.port))
         connection.sock = reader
-        connection.request("GET", url, headers=headers)
+        connection.request("GET", url, headers={"Connection": "close", "Range": f"bytes=-{suffix}"})
         with connection.getresponse() as response:
-            assert response.status == (206 if suffix is not None else 200), (url, response.status)
-            if suffix is not None:
-                assert response.headers["Content-Range"] == f"bytes {size - length}-{size - 1}/{size}"
+            assert response.status == 206, (url, response.status)
+            assert response.headers["Content-Range"] == f"bytes {size - length}-{size - 1}/{size}"
             assert response.headers["Content-Length"] == str(length), url
-            elapsed = verify_body(response, url, length, sha256, output, slow=True)
-            print(f"Slow GET {url} returned {response.status}, {length} bytes in "
+            elapsed = verify_body(response, url, length, sha256, slow=True)
+            print(f"Slow GET {url} returned 206, {length} bytes in "
                   f"{elapsed:.2f} s. SHA-256 matched.", flush=True)
 
 
@@ -425,22 +419,34 @@ def verify_distribution(origin):
         links = Links(response.read().decode()).urls
     source = manifest["corresponding_source"]
     published = manifest["binaries"] | manifest["notices"]
-    assert {BASE + "manifest.json", source["url"], *(entry["url"] for entry in published.values())} <= links
+    release = manifest["release"]
+    releases = "https://github.com/hirsel-lang/fleet/releases"
+    assert links == {f"{releases}/tag/{release}"}
+    assert source["url"] == f"{releases}/download/{release}/corresponding-source.tar"
+    assert source["checksum_url"] == source["url"] + ".sha256"
+    with http(origin, BASE + "corresponding-source.tar") as response:
+        assert response.status == 404
     for entry in published.values():
         verify_file(origin, entry)
 
     distro = manifest["binaries"]["alpine.erofs"]
     etag = f'"{distro["sha256"]}"'
+    with http(origin, distro["url"], "HEAD") as response:
+        assert response.status == 200 and response.headers["ETag"] == etag
     with http(origin, distro["url"], Range=f'bytes={distro["bytes"]}-') as response:
         assert response.status == 416
         assert response.headers["Content-Range"] == f'bytes */{distro["bytes"]}'
-        assert response.headers["ETag"] == etag
     with http(origin, distro["url"], **{"If-None-Match": etag}) as response:
         assert response.status == 304 and response.headers["ETag"] == etag
 
-    verify_slow_file(origin, distro, suffix=4 * 1024 * 1024)
+    verify_slow_range(origin, distro, suffix=4 * 1024 * 1024)
+    with urllib.request.urlopen(source["checksum_url"], timeout=30) as response:
+        assert response.read(256).decode("ascii") == f'{source["sha256"]}  corresponding-source.tar\n'
     with tempfile.TemporaryFile() as downloaded:
-        verify_slow_file(origin, source, downloaded)
+        with urllib.request.urlopen(source["url"], timeout=30) as response:
+            assert response.status == 200
+            verify_body(response, source["url"], source["bytes"], source["sha256"], downloaded)
+        print("GitHub corresponding-source archive and checksum matched.", flush=True)
         downloaded.seek(0)
         with tarfile.open(fileobj=downloaded) as archive:
             index = json.load(archive.extractfile("SOURCE-INDEX.json"))
@@ -507,7 +513,7 @@ def run(args, capture):
 
 
 def check_harbour(args, capture, server):
-    with start([server, "0", str(CHECK_LEASE_MS)], capture / "harbour.log",
+    with start([server, "0"], capture / "harbour.log",
                r"^LISTEN 127\.0\.0\.1:(\d+)$") as port:
         origin = f"http://127.0.0.1:{port}"
         with tempfile.TemporaryDirectory() as profile, start(
@@ -545,7 +551,7 @@ def main():
     print(f"Check evidence: {capture}", flush=True)
     run(args, capture)
     print("PASS: browser boot, isolation, Wasm, first Range, glimmer input, disk ownership "
-          "and checksum-exact slow downloads across lease expiry.")
+          "slow Range and checksum-exact GitHub source rebuild.")
 
 
 if __name__ == "__main__":

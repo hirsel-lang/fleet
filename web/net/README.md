@@ -1,8 +1,8 @@
 # HarbourSession
 
-Fleet uses option c at the commit in `HIRSEL-PIN`. The Place starter needs
-TypeScript to build its Room client. Hirsel's WebSocket upgrade accepts a
-codec argument, which excludes the world task's sender. The browser posts to
+The generated Place client exposes Room membership in plain browser JavaScript.
+Fleet's native world peer still sends addressed snapshots because the native
+Room client cannot publish current peer state. The browser posts to
 `/harbour/session` on the page origin. Each POST requires a captain bearer
 and the configured loopback origin. The site joins the captain's private Room.
 
