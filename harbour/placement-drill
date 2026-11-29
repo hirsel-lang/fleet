@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+: "${HIRSEL_SOURCE:?set HIRSEL_SOURCE to the pinned Hirsel checkout}"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+"${HIRSEL:-hirsel}" fleet sim "$HIRSEL_SOURCE/core/programs/fleet" --store "$work" --placement --seed "${1:?seed required}" --libraries "$HIRSEL_SOURCE/core"
