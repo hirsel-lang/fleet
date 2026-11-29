@@ -1,4 +1,5 @@
-// The invite harbour admits one receiving sail until the device-cap trial.
+pub const MAX_WATCHES: u8 = 8
+
 pub type Policy: send {
     ship: u32,
     generation: u64,
@@ -18,7 +19,8 @@ pub fn policy(image: ocean.world.Snapshot) -> Policy {
 pub type Watch: codec + send {
     sail: ocean.world.Sail,
     tier: u8,
-    mid: String,
+    mid: Option[String],
+    after: u64,
 }
 
 pub type Ice: codec + send {
@@ -27,8 +29,19 @@ pub type Ice: codec + send {
     password: String,
 }
 
-pub type Action: codec + send = Join(bool) | Offer(String) | Pulse(u8) | WatchSail(ocean.world.Sail)
-    | WatchStage(ocean.world.Sail) | Hide | Leave
+pub type LayerRequest: codec + send {
+    publication: u64,
+    layer: u8,
+}
+
+pub type Offer: codec + send {
+    version: u64,
+    sdp: String,
+}
+
+pub type Action: codec + send = Join(bool) | Offer(String) | Answer(u64, String) | Pulse(List[
+    LayerRequest]) | WatchSail(ocean.world.Sail) | WatchStage(ocean.world.Sail) | Hide(
+    ocean.world.Sail) | Leave
 
 pub type Request: codec + send {
     generation: u64,
@@ -41,8 +54,9 @@ pub type State: codec + send {
     ice: Option[Ice],
     answer: Option[String],
     sails: List[ocean.world.Sail],
-    watch: Option[Watch],
-    spent: bool,
+    watches: List[Watch],
+    limit: u8,
+    offer: Option[Offer],
     own: Option[ocean.world.Sail],
     stage: Option[ocean.world.Sail],
 }
@@ -100,41 +114,57 @@ fn attached(image: Policy, ship: u32, generation: u64) -> bool {
     false
 }
 
-fn allowed_offer(text: Bytes, publish: bool) -> bool {
+fn receive_slots(text: Bytes, publish: bool) -> Option[u8] {
     let mut desc = webrtc_sfu.sdp.description()
     if let Error(_) = webrtc_sfu.sdp.parse(text, mut desc) {
-        return false
+        return None
+    }
+    if list.len(desc.sections) > 16 {
+        return None
     }
     let mut sends = 0u8
     let mut receives = 0u8
     for m in desc.sections {
         if m.media != Video {
-            return false
+            return None
         }
-        let mut vp8 = false
+        let mut vp8: Option[u8] = None
         for f in m.formats {
             if f.codec == Vp8 {
-                vp8 = true
+                vp8 = Some(f.pt)
             } else if f.codec != Rtx {
-                return false
+                return None
             }
         }
-        if !vp8 {
-            return false
+        if vp8 == None {
+            return None
         }
         match m.dir {
             SendOnly => {
                 sends += 1
             },
             RecvOnly => {
+                // The SFU announces the primary SSRC in the FID pair on a re-offer.
+                let mut paired = false
+                for f in m.formats {
+                    if f.codec == Rtx && f.apt == vp8 {
+                        paired = true
+                    }
+                }
+                if !paired {
+                    return None
+                }
                 receives += 1
             },
-            _ => return false,
+            _ => return None,
         }
     }
-    receives == 1 && sends == (if publish {
+    if receives == 0 || receives > MAX_WATCHES || sends != (if publish {
         1u8
     } else {
         0u8
-    })
+    }) {
+        return None
+    }
+    Some(receives)
 }

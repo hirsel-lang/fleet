@@ -103,7 +103,9 @@ Start `.local/ocean`, then `.local/sfu`, then `.local/harbour`. Open
 `http://127.0.0.1:8080/` and enter a captain's invite token. Weigh anchor
 to sail. **Share my sail** publishes the Alpine display. Select a captain
 and choose **Watch** to admit their publication. **Hide** clears its pixels.
-The first playable admits one remote decoder per viewer. The SFU sends
+A viewer can watch up to eight remote sails on one peer connection. Select
+another captain and choose **Watch** to add their sail. Hulls beyond the
+limit show pennants. The SFU sends
 640×480 within 70 m, 320×240 within 160 m and 160×120 beyond that. A new
 subscription can start through 250 m and ends at 280 m. Focus, the spyglass
 and the projected sail size can request a higher layer within that range. Select **TCP relay
@@ -124,7 +126,8 @@ request an ephemeral port. From the Fleet checkout run:
 
 ```sh
 python3 harbour/trial/check-playable.py --ocean .local/ocean --sfu .local/sfu \
-  --harbour .local/harbour --ocean-dir . --chrome chromium --chromedriver chromedriver \
+  --harbour .local/harbour --ocean-dir . --chrome ~/.local/share/hirsel-browser/current/chrome \
+  --chromedriver ~/.local/share/hirsel-browser/current/chromedriver \
   --evidence .local/voyage
 ```
 
@@ -155,3 +158,13 @@ once.
 Run the Boat voyage command above with `--route raft-stage`, four invites
 named `north.jwt`, `south.jwt`, `east.jwt` and `west.jwt`, and the vetted
 subject `south`. Its measurements are in `raft-stage/ending-check.json`.
+
+## Multi-sail voyage
+
+The multi-sail voyage uses `--route multi` and a test build with
+`MAX_WATCHES` set to four in `harbour/media/admission.hirsel`. Give
+`viewer.jwt` and `paint0.jwt` through `paint4.jwt` distinct captain
+subjects. Run the viewer and five publisher tabs together on Boat.
+Each publisher captures a different animated canvas. The voyage checks
+the colors and decoded sizes on the viewer, the fifth hull's pennant,
+and the remaining textures when a publisher leaves.

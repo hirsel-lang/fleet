@@ -12,7 +12,6 @@ import { createAudio } from './audio.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
-const SAIL_LAYERS = 8;
 const LAYER_W = 640, LAYER_H = 480;
 const INST = 20; // floats per instance (5 vec4)
 const TIERS = { near: 0, mid: 1, far: 2, pennant: 3 };
@@ -135,23 +134,34 @@ export function createHarbourView(canvas, opts = {}) {
   gl.bindVertexArray(null);
 
   // ---- sail textures: one array layer per live sail ----
-  const sailTex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+  let sailTex;
+  let layerCount = 0;
+  const freeLayers = [];
   const levels = Math.floor(Math.log2(Math.max(LAYER_W, LAYER_H))) + 1;
-  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, LAYER_W, LAYER_H, SAIL_LAYERS);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
-  if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
   const zeros = new Uint8Array(LAYER_W * LAYER_H * 4);
-  const freeLayers = [...Array(SAIL_LAYERS).keys()].reverse();
+  function reserveSailLayers(count) {
+    if (count <= layerCount) return;
+    if (sailTex) gl.deleteTexture(sailTex);
+    sailTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, LAYER_W, LAYER_H, count);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
+    for (let i = count - 1; i >= layerCount; i--) freeLayers.push(i);
+    layerCount = count;
+    for (const e of sails.values()) { e.dirty = true; e.last = -Infinity; }
+  }
   const staging = document.createElement('canvas');
   staging.width = LAYER_W;
   staging.height = LAYER_H;
   const stagingCtx = staging.getContext('2d', { alpha: false });
   const sails = new Map(); // shipId -> { source, layer, stale, ageMs, ageAt, last, dirty, w, h }
+
+  reserveSailLayers(1);
 
   function clearLayer(layer) {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
@@ -216,7 +226,8 @@ export function createHarbourView(canvas, opts = {}) {
       return;
     }
     if (!e) {
-      e = { layer: freeLayers.length ? freeLayers.pop() : -1, last: -1e9 };
+      if (!freeLayers.length) reserveSailLayers(layerCount + 1);
+      e = { layer: freeLayers.pop(), last: -1e9 };
       sails.set(shipId, e);
     }
     if (e.source !== source) {
@@ -716,6 +727,7 @@ export function createHarbourView(canvas, opts = {}) {
     applyFrame,
     applyAuthority: (frame) => audio.authority(frame),
     setSailSource,
+    reserveSailLayers,
     requestedSailLayer(id) {
       if (F.id === id || spyTarget === id) return 2;
       const st = ships.get(id);

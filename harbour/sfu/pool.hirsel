@@ -52,17 +52,23 @@ pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, o
         webrtc_sfu.turn_runtime.run) ?=> |_| Exit(status: 3)
     let allocations = channel.receive(started) ?=> |_| Exit(status: 3)
     let limits = webrtc_sfu.router.RoomLimits(participants: 9, ids: 36, publications: 9,
-        down_tracks: 8, audio_forward: 0, pause_delay_ms: webrtc_sfu.router.DEFAULT_PAUSE_DELAY_MS,
-        pause: false)
+        down_tracks: int.widen(media.seats.MAX_WATCHES), audio_forward: 0,
+        pause_delay_ms: webrtc_sfu.router.DEFAULT_PAUSE_DELAY_MS, pause: false)
     let packets: u64 = int.widen(option.unwrap(webrtc_sfu.peer.repair_slots(repair)))
-    let session = webrtc_sfu.peer.PeerLimits(sections: 2, down_tracks: 1, rtx_bytes: packets *
-        webrtc_sfu.peer.SLOT, pacer_packets: 256, start_bps: 1000000,
+    let session = webrtc_sfu.peer.PeerLimits(sections: 16, down_tracks: int.widen(
+        media.seats.MAX_WATCHES), rtx_bytes: packets * webrtc_sfu.peer.SLOT, pacer_packets: 256,
+        start_bps: 1000000u64 * int.widen(media.seats.MAX_WATCHES),
         dtls_transport: webrtc_sfu.peer.DTLS_DEFAULT, repair_profile: repair,
         rtp_profile: webrtc_sfu.peer.DEFAULT_RTP_PROFILE,
         session_profile: webrtc_sfu.peer.DEFAULT_SESSION)
-    let pool_limits = webrtc_sfu.signal.PoolLimits(units: 1, unit_bytes: 268435456, rooms: 1,
+    let mut pool_limits = webrtc_sfu.signal.PoolLimits(units: 1, unit_bytes: 0, rooms: 1,
         sessions: 9, funding: webrtc_sfu.signal.DEFAULT_FUNDING, media_take: 1024, room_pps: 100000,
         open_pps: None)
+    let client = result.unwrap(webrtc_sfu.signal.client_reservation(pool_limits.funding,
+        (None : Option[Bytes])))
+    let cost = webrtc_sfu.signal.room_cost(limits, session, client)
+    pool_limits.unit_bytes = webrtc_sfu.signal.pool_unit_bytes(0, pool_limits, session, queues) +
+        cost.control + cost.replicated + (int.widen(pool_limits.sessions) : u64) * cost.per_session
     let (open, orders): (Sender[webrtc_sfu.signal.PoolOrder[Bytes]], Receiver[
         webrtc_sfu.signal.PoolOrder[Bytes]]) = channel.new(1)
     let (reports, _results): (Sender[webrtc_sfu.signal.PoolReport], Receiver[

@@ -11,6 +11,8 @@ import sys
 import tempfile
 import re
 
+import multi_sail
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start
@@ -325,7 +327,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for exe in ("harbour", "ocean", "sfu", "chromedriver", "chrome"):
         p.add_argument("--" + exe, required=True)
-    p.add_argument("--route", choices=("direct", "tcp", "both", "raft-stage"), default="both")
+    p.add_argument("--route", choices=("direct", "tcp", "both", "raft-stage", "multi"), default="both")
     p.add_argument("--chrome-arg", action="append", default=[])
     p.add_argument("--ocean-dir", type=Path, required=True)
     p.add_argument("--evidence", type=Path, required=True)
@@ -355,7 +357,11 @@ def main():
                     keep=re.compile(r"^(?:media Room:|turn listening |served |SFU )").match))
                 browsers = []
                 try:
-                    run(args, driver, f"http://127.0.0.1:{port}", voyage, path, route, browsers)
+                    origin = f"http://127.0.0.1:{port}"
+                    if route == "multi":
+                        multi_sail.voyage(args, driver, origin, voyage, path, route, browsers, wait)
+                    else:
+                        run(args, driver, origin, voyage, path, route, browsers)
                 except BaseException:
                     for c, evidence in browsers:
                         state = c.evaluate("""return {page:location.pathname,
@@ -364,6 +370,7 @@ def main():
                             guest:document.querySelector('#guest')?.textContent,
                             pcs:window.pcs?.map(p => [p.connectionState,p.signalingState]),
                             diagnostics:window.diagnostics}""")
+                        (evidence / "console.json").write_text(json.dumps(c.call("POST", "/log", {"type":"browser"}), indent=2))
                         (evidence / "failure.json").write_text(json.dumps(state, indent=2))
                         print({key: state[key] for key in ("status", "media", "guest")}, flush=True)
                     raise

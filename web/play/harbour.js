@@ -12,6 +12,14 @@ let raft, registered = null;
 let helm, sent, course, trimRate = 0, busy = false, timer;
 const status = text => { el('status').textContent = text; };
 const error = e => status(e.message);
+function selectedWatch() {
+  const value = el('nearby').value;
+  if (!value) return null;
+  const sail = JSON.parse(value);
+  const watch = media?.watches.get(sail.ship);
+  return sameSail(sail, watch?.sail) ? watch : null;
+}
+
 function socialState() {
   const image = session?.prediction.current;
   if (!image || !raft) return;
@@ -24,21 +32,22 @@ function socialState() {
     if (members.some(c => String(c.ship) === old)) crew.value = old;
   }
   const g = raft.active;
+  const watch = selectedWatch();
   const name = id => image.captains.find(c => c.ship === id)?.name || String(id);
   el('control-state').textContent = g
     ? `${name(g.controller.ship)} controls ${name(g.sail.ship)}'s guest until ${new Date(Number(g.expires)).toLocaleTimeString()}${raft.ready ? '' : ' · awaiting publisher'}`
     : policy.grant ? 'Revocation pending' : 'Owner controls the guest';
   el('block').disabled = !crew.value;
-  el('raft').disabled = !media?.consent || !media?.binding || !!g;
+  el('raft').disabled = !watch?.last || !!g;
   el('give').disabled = !!g || !vm?.disposable || !registered || !policy.requests.some(m => m.ship === Number(crew.value));
   el('release').disabled = !g;
   el('focus-guest').disabled = !g || raft.publisher || !raft.ready;
-  el('mute').disabled = !media?.consent;
-  el('mute').textContent = media?.muted ? 'Unmute sail' : 'Mute sail';
-  el('report').disabled = !media?.consent;
+  el('mute').disabled = !watch;
+  el('mute').textContent = watch?.muted ? 'Unmute sail' : 'Mute sail';
+  el('report').disabled = !watch;
   el('stage').disabled = !policy.vetted || !registered || image.fleet.find(s => s.hull.id === ship)?.berth !== 3;
   el('stage').textContent = sameSail(policy.stage, registered) ? 'Leave stage' : 'Show on stage';
-  el('watch-stage').disabled = !media?.active || !media.ready || !!media.consent || !media.stage ||
+  el('watch-stage').disabled = !media?.active || !media.ready || media.watches.size >= media.limit || !media.stage || media.watches.has(media.stage.ship) ||
     media.stage.ship === ship || !sameSail(policy.stage, media.stage);
 }
 el('crew').onchange = socialState;
@@ -46,24 +55,25 @@ el('give').onclick = () => {
   const who = session.prediction.current.social.requests.find(m => m.ship === Number(el('crew').value));
   if (who) raft.handover(who).catch(error);
 };
-el('raft').onclick = () => raft.send({ RequestRaft: media.consent }).catch(error);
+el('raft').onclick = () => raft.send({ RequestRaft: selectedWatch().sail }).catch(error);
 el('release').onclick = () => raft.release('local takeover');
 el('focus-guest').onclick = () => { if (raft.live()) view.focusSail(raft.active.sail.ship); };
 el('stage').onclick = () => raft.send({ Stage: !sameSail(session.prediction.current.social.stage, registered) }).catch(error);
 el('watch-stage').onclick = async () => {
   const stage = media.stage;
   try {
-    const m = media.spent ? await openMedia(publishing) : media;
-    if (sameSail(m?.stage, stage)) await m.watch(stage, true);
+    await media.watch(stage, true);
+    el('nearby').value = JSON.stringify(stage);
+    renderMedia(media);
   } catch (e) { error(e); }
 };
 el('block').onclick = () => {
   const target = session.prediction.current.captains.find(c => c.ship === Number(el('crew').value));
   if (target) raft.send({ BlockShip: { ship: target.ship, generation: target.generation } }).catch(error);
 };
-el('report').onclick = () => raft.send({ ReportSail: [media.consent, 'Abuse'] })
+el('report').onclick = () => raft.send({ ReportSail: [selectedWatch().sail, 'Abuse'] })
   .then(() => status('Report received')).catch(error);
-el('mute').onclick = () => media.mute();
+el('mute').onclick = () => media.mute(selectedWatch());
 
 function renderMedia(m) {
   if (m !== media) return;
@@ -73,9 +83,13 @@ function renderMedia(m) {
     registered = current;
     if (raft) raft.send({ Display: [current, !!vm?.disposable] }).catch(error);
   }
-  socialState();
+  if (m.limit) view.reserveSailLayers(m.limit + 1);
   const select = el('nearby');
-  const entries = m.sails.map(s => [JSON.stringify(s),
+  const choices = [...m.sails];
+  for (const w of m.watches.values()) {
+    if (!choices.some(s => sameSail(s, w.sail))) choices.push(w.sail);
+  }
+  const entries = choices.map(s => [JSON.stringify(s),
     session.prediction.current?.captains.find(c => c.ship === s.ship)?.name || String(s.ship)]);
   if (Array.from(select.options, o => o.value).join() !== entries.map(e => e[0]).join()) {
     const previous = select.value;
@@ -84,10 +98,13 @@ function renderMedia(m) {
   }
   el('share').textContent = publishing && m.active ? 'Stop sharing' : 'Share my sail';
   el('share').disabled = !display;
-  el('watch').disabled = !m.ready || !m.active || !select.value || Boolean(m.consent);
-  el('hide').disabled = !m.consent;
-  const text = !m.active ? m.reason || 'Media closed' : m.stale ? 'Stale publisher' :
-    m.binding?.last ? 'Live · ' + m.tier : m.consent ? 'Waiting for pixels' :
+  const selected = select.value && JSON.parse(select.value);
+  const w = selectedWatch();
+  socialState();
+  el('watch').disabled = !m.ready || !m.active || !selected || Boolean(w) || m.watches.size >= m.limit;
+  el('hide').disabled = !w;
+  const text = !m.active ? m.reason || 'Media closed' : w?.muted ? 'Muted' : w?.stale ? 'Stale publisher' :
+    w?.last ? 'Live · ' + w.tier : w ? 'Waiting for pixels' :
     m.ready ? 'Sailcloth' : 'Connecting to SFU';
   el('media-state').textContent = text;
 }
@@ -106,15 +123,9 @@ async function openMedia(share) {
 }
 el('rejoin').onclick = () => openMedia(publishing).catch(error);
 el('share').onclick = () => openMedia(!(publishing && media?.active)).catch(error);
-el('hide').onclick = () => media.hide().catch(error);
-el('watch').onclick = async () => {
-  const selected = JSON.parse(el('nearby').value);
-  try {
-    const m = media.spent ? await openMedia(publishing) : media;
-    if (!m?.sails.some(s => sameSail(s, selected))) throw Error('This publication has ended');
-    await m.watch(selected);
-  } catch (e) { error(e); }
-};
+el('nearby').onchange = () => renderMedia(media);
+el('hide').onclick = () => media.hide(selectedWatch().sail).catch(error);
+el('watch').onclick = () => media.watch(JSON.parse(el('nearby').value)).catch(error);
 async function changeDisplay(action) {
   const run = el('run-vm'), close = el('close-vm');
   run.disabled = close.disabled = true;

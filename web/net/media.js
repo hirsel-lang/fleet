@@ -17,8 +17,17 @@ function vp8(transceiver) {
   transceiver.setCodecPreferences(codecs);
 }
 
-// One object owns one admission, peer connection and decoder. A retired receiver
-// is never assigned a second sail, even if the SFU reuses its MID.
+// The SFU announces the primary and repair SSRCs together on each subscribed MID.
+function sources(sdp) {
+  const result = new Map();
+  for (const section of sdp.split(/\r?\nm=/).slice(1)) {
+    const mid = /^a=mid:(\S+)/m.exec(section)?.[1];
+    const pair = /^a=ssrc-group:FID (\d+) (\d+)/m.exec(section);
+    if (mid && pair) result.set(mid, Number(pair[1]));
+  }
+  return result;
+}
+
 export class SailMedia {
   constructor(session, view, update) {
     this.session = session;
@@ -28,6 +37,9 @@ export class SailMedia {
     this.queue = Promise.resolve();
     this.active = true;
     this.sails = [];
+    this.watches = new Map();
+    this.sources = new Map();
+    this.version = 0n;
   }
 
   serial(work) {
@@ -53,8 +65,29 @@ export class SailMedia {
     this.sails = state.sails;
     this.own = state.own;
     this.stage = state.stage;
-    this.spent = state.spent;
-    this.applyWatch(state.watch);
+    this.limit = state.limit;
+    if (this.ready && state.offer) {
+      const {version, sdp} = state.offer;
+      await this.pc.setRemoteDescription({ type: 'offer', sdp });
+      await this.pc.setLocalDescription(await this.pc.createAnswer());
+      this.version = BigInt(version);
+      this.sources = sources(sdp);
+      return this.exchange({ Answer: [version, this.pc.localDescription.sdp] });
+    }
+    for (const w of this.watches.values()) {
+      const watch = state.watches.find(row => sameSail(row.sail, w.sail));
+      if (!watch || !this.currentCaptain(w.sail)) this.clear(w);
+      else {
+        w.tier = layers[watch.tier];
+        const source = this.sources.get(watch.mid);
+        // A recycled MID can still have its old SSRC in the last agreement.
+        // This publication needs an offer newer than its SFU subscription receipt.
+        if (source && this.version > BigInt(watch.after) && source !== w.previous.get(watch.mid)) {
+          w.source = source;
+          if (!w.muted && !w.video) this.bind(w, watch.mid);
+        }
+      }
+    }
     this.update(this);
     return state;
   }
@@ -67,7 +100,7 @@ export class SailMedia {
         while (!predicate(state)) {
           if (performance.now() >= until) throw Error('SFU did not answer');
           await new Promise(resolve => setTimeout(resolve, 100));
-          state = await this.exchange({ Pulse: this.consent ? this.view.requestedSailLayer(this.consent.ship) : 0 });
+          state = await this.exchange({ Pulse: this.requests() });
         }
       };
       await wait(s => s.ice);
@@ -89,7 +122,9 @@ export class SailMedia {
         vp8(pc.addTransceiver(track,
           { direction: 'sendonly', sendEncodings: encoding }));
       }
-      vp8(pc.addTransceiver('video', { direction: 'recvonly' }));
+      for (let i = 0; i < state.limit; i++) {
+        vp8(pc.addTransceiver('video', { direction: 'recvonly' }));
+      }
       await pc.setLocalDescription(await pc.createOffer());
       state = await this.exchange({ Offer: pc.localDescription.sdp });
       await wait(s => s.answer);
@@ -102,127 +137,142 @@ export class SailMedia {
 
   pulse() {
     this.timer = setTimeout(() => {
-      this.serial(() => this.exchange({ Pulse: this.consent ? this.view.requestedSailLayer(this.consent.ship) : 0 })).then(() => {
+      this.serial(() => this.exchange({ Pulse: this.requests() })).then(() => {
         if (this.active) this.pulse();
       }).catch(error => this.close(error.message));
     }, 200);
   }
 
-  async watch(sail, stage = false) {
-    this.consent = sail;
-    this.muted = false;
-    this.watchingStage = stage;
-    this.update(this);
-    try { await this.serial(() => this.exchange(stage ? { WatchStage: sail } : { WatchSail: sail })); }
-    catch (error) {
-      this.consent = null;
-      this.clear();
+  requests() {
+    return Array.from(this.watches.values(), w =>
+      ({publication: w.sail.publication, layer: this.view.requestedSailLayer(w.sail.ship)}));
+  }
+
+  watch(sail, stage = false) {
+    return this.serial(async () => {
+      if (!this.sails.some(s => sameSail(s, sail))) throw Error('This publication has ended');
+      if (this.watches.has(sail.ship) || this.watches.size >= this.limit) throw Error('Watch limit reached');
+      const w = { sail, stage, previous: new Map(this.sources), last: 0, started: performance.now() };
+      this.watches.set(sail.ship, w);
+      try {
+        await this.exchange(stage ? { WatchStage: sail } : { WatchSail: sail });
+      } catch (error) {
+        this.clear(w);
+        this.update(this);
+        throw error;
+      }
+    });
+  }
+
+  hide(sail) {
+    const w = this.watches.get(sail.ship);
+    if (w && sameSail(w.sail, sail)) {
+      this.clear(w);
       this.update(this);
-      throw error;
     }
+    return this.serial(() => this.exchange({ Hide: sail }));
   }
 
-  hide() {
-    this.consent = null;
-    this.clear();
-    this.update(this);
-    return this.serial(() => this.exchange('Hide'));
-  }
-
-  mute() {
-    this.muted = !this.muted;
-    if (this.muted) this.clear();
+  mute(w) {
+    if (!w || this.watches.get(w.sail.ship) !== w) return;
+    w.muted = !w.muted;
+    if (w.muted) this.detach(w);
     this.update(this);
   }
 
   reconcile(policy) {
-    if (!this.consent || !policy.restricted.includes(this.consent.ship) &&
-        (!this.watchingStage || sameSail(policy.stage, this.consent))) return;
-    this.consent = null;
-    this.clear();
-    this.update(this);
+    for (const w of this.watches.values()) {
+      if (policy.restricted.includes(w.sail.ship) || w.stage && !sameSail(policy.stage, w.sail)) {
+        this.clear(w);
+        this.update(this);
+      }
+    }
   }
 
   currentCaptain(sail) {
     const policy = this.session.prediction.current?.social;
     if (!sail || policy?.restricted.includes(sail.ship) ||
-        this.watchingStage && !sameSail(policy?.stage, sail)) return false;
+        this.watches.get(sail.ship)?.stage && !sameSail(policy?.stage, sail)) return false;
     return this.session.prediction.current?.captains.some(c =>
       c.ship === sail.ship && c.attached && c.generation === sail.generation);
   }
 
-  applyWatch(watch) {
-    if (!sameSail(watch?.sail, this.consent)) {
-      this.clear();
-      if (this.spent) this.consent = null;
-      return;
-    }
-    if (!this.currentCaptain(watch.sail)) {
-      this.consent = null;
-      this.clear();
-      return;
-    }
-    this.tier = layers[watch.tier];
-    if (this.binding || this.muted) return;
-    const receiver = this.pc.getTransceivers().find(t => t.mid === watch.mid)?.receiver;
+  bind(w, mid) {
+    const receiver = this.pc.getTransceivers().find(t => t.mid === mid)?.receiver;
     if (!receiver) throw Error('SFU admitted an unknown video section');
     const video = document.createElement('video');
     video.autoplay = true;
     video.muted = true;
     video.playsInline = true;
     video.srcObject = new MediaStream([receiver.track]);
-    const bound = { ship: watch.sail.ship, video, frame: null, last: 0, started: performance.now() };
-    this.binding = bound;
-    const decoded = now => {
-      if (this.binding !== bound || !this.active) return;
-      if (!this.currentCaptain(watch.sail)) {
-        this.consent = null;
-        this.clear();
+    w.video = video;
+    w.canvas = document.createElement('canvas');
+    const ctx = w.canvas.getContext('2d', { alpha: false });
+    const decoded = (now, metadata) => {
+      if (this.watches.get(w.sail.ship) !== w || w.video !== video) return;
+      if (!this.currentCaptain(w.sail)) {
+        this.clear(w);
         this.update(this);
         return;
       }
-      const first = !bound.last;
-      bound.last = now;
-      if (first || this.stale) {
-        this.stale = false;
-        this.view.setSailSource(bound.ship, video);
-        this.update(this);
+      // A reused receiver can deliver an old decoded frame after subscription.
+      // Only copy the frame whose RTP timestamp belongs to the negotiated source.
+      const matching = receiver.getSynchronizationSources().filter(s => s.rtpTimestamp === metadata.rtpTimestamp);
+      if (matching.length === 1 && matching[0].source === w.source) {
+        if (w.canvas.width !== video.videoWidth || w.canvas.height !== video.videoHeight) {
+          w.canvas.width = video.videoWidth;
+          w.canvas.height = video.videoHeight;
+        }
+        ctx.drawImage(video, 0, 0);
+        const publish = !w.last || w.stale;
+        w.last = now;
+        if (publish) {
+          w.stale = false;
+          this.view.setSailSource(w.sail.ship, w.canvas);
+          this.update(this);
+        }
       }
-      bound.frame = video.requestVideoFrameCallback(decoded);
+      w.frame = video.requestVideoFrameCallback(decoded);
     };
-    bound.frame = video.requestVideoFrameCallback(decoded);
-    video.play().catch(error => { if (this.binding === bound) this.close(error.message); });
+    w.frame = video.requestVideoFrameCallback(decoded);
+    video.play().catch(() => {
+      if (this.watches.get(w.sail.ship) === w && w.video === video) void this.hide(w.sail).catch(() => {});
+    });
   }
 
   frame(frame) {
-    const bound = this.binding;
-    if (bound) {
-      if (!this.currentCaptain(this.consent)) {
-        this.consent = null;
-        this.clear();
+    for (const w of this.watches.values()) {
+      if (!this.currentCaptain(w.sail)) {
+        this.clear(w);
         this.update(this);
-      } else if (!this.stale && performance.now() - (bound.last || bound.started) >= 2000) {
-        this.stale = true;
-        if (bound.last) {
-          this.view.setSailSource(bound.ship, bound.video, { stale: true, ageMs: performance.now() - bound.last });
-        }
+      } else if (!w.muted && !w.stale && performance.now() - (w.last || w.started) >= 2000) {
+        w.stale = true;
+        if (w.last) this.view.setSailSource(w.sail.ship, w.canvas, { stale: true, ageMs: performance.now() - w.last });
         this.update(this);
       }
     }
     for (const ship of frame.ships) {
-      ship.lod = ship.isSelf ? 'near' : ship.id === this.binding?.ship ? this.tier : 'pennant';
+      const w = this.watches.get(ship.id);
+      ship.lod = ship.isSelf ? 'near' : w?.last ? w.tier : 'pennant';
     }
   }
 
-  clear() {
-    const old = this.binding;
-    this.binding = null;
-    this.stale = false;
-    if (!old) return;
-    old.video.cancelVideoFrameCallback(old.frame);
-    old.video.pause();
-    old.video.srcObject = null;
-    this.view.setSailSource(old.ship, null);
+  clear(w) {
+    if (this.watches.get(w.sail.ship) !== w) return;
+    this.watches.delete(w.sail.ship);
+    this.detach(w);
+  }
+
+  detach(w) {
+    if (!w.video) return;
+    w.video.cancelVideoFrameCallback(w.frame);
+    w.video.pause();
+    w.video.srcObject = null;
+    w.video = null;
+    w.last = 0;
+    w.stale = false;
+    w.started = performance.now();
+    this.view.setSailSource(w.sail.ship, null);
   }
 
   close(reason = '') {
@@ -230,7 +280,7 @@ export class SailMedia {
     this.active = false;
     clearTimeout(this.timer);
     clearTimeout(this.lease);
-    this.clear();
+    for (const w of this.watches.values()) this.clear(w);
     this.capture?.getTracks().forEach(t => t.stop());
     this.pc?.close();
     this.sails = [];

@@ -107,21 +107,20 @@ fn captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Princip
 
 fn read_packet(req: std.http.Request, mut out: std.http.Responder, limit: u64) -> Result[Bytes,
     u16] waits {
-    let mut data: Bytes = list.with_capacity(order.min(limit + 1, 4097))
     if let Some(body) = std.http.inline_body(req) {
         if list.len(body) > limit {
             return Error(413)
         }
-        list.extend(mut data, body)
-    } else {
-        loop {
-            match std.http.read(mut out, mut data) {
-                Ok(0) => break,
-                Ok(_) => if list.len(data) > limit {
-                    return Error(413)
-                },
-                Error(problem) => return Error(problem.status),
-            }
+        return Ok(std.http.copy_bytes(body))
+    }
+    let mut data: Bytes = list.with_capacity(limit + 1)
+    loop {
+        match std.http.read(mut out, mut data) {
+            Ok(0) => break,
+            Ok(_) => if list.len(data) > limit {
+                return Error(413)
+            },
+            Error(problem) => return Error(problem.status),
         }
     }
     Ok(take data)
