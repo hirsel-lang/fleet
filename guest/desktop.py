@@ -114,7 +114,7 @@ class Desktop:
         packet = json.loads(body)
         with self.lock:
             packet["ack"] = str(self.sequence)
-        req = urllib.request.Request(self.origin + "/harbour/boat-guest", json.dumps(packet).encode(),
+        req = urllib.request.Request(self.origin + "/ocean/boat-guest", json.dumps(packet).encode(),
                                      {"Authorization": "Bearer " + self.ticket, "Origin": self.origin,
                                       "Content-Type": "application/json"})
         with self.http.open(req, timeout=5) as response:

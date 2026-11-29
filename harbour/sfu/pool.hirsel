@@ -40,10 +40,12 @@ pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, o
     let (ready, started): (Sender[Option[Shared[webrtc_sfu.units.AllocationRoute]]], Receiver[
         Option[Shared[webrtc_sfu.units.AllocationRoute]]]) = channel.new(1)
     let cfg = result.unwrap(webrtc_sfu.signal.relay_config(plan))
-    let queues = webrtc_sfu.units.media_queues(9)
+    let queues = webrtc_sfu.units.media_queues(media.room.CONNECTIONS)
     let repair = webrtc_sfu.peer.DEFAULT_REPAIR
-    let sockets = option.unwrap(webrtc_sfu.signal.relay_socket_plan(16, queues.datagram_bytes,
-        repair.packets_per_second))
+    // Each media peer may gather both a UDP and a TCP relay candidate.
+    let relay_slots: u16 = int.narrow(2u32 * media.room.CONNECTIONS)
+    let sockets = option.unwrap(webrtc_sfu.signal.relay_socket_plan(relay_slots,
+        queues.datagram_bytes, repair.packets_per_second))
     let bytes_needed = webrtc_sfu.turn_runtime.reserve_bytes(sockets, cfg.streams)
     let job = webrtc_sfu.turn_runtime.Start(net, clock, random, tasks, out, endpoint: endpoint.turn,
         tcp_ip: endpoint.tcp, media: route, master: take relay_key, nonce: take nonce,
@@ -51,8 +53,9 @@ pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, o
     let relay_task = task.try_spawn(tasks, bytes bytes_needed, take job,
         webrtc_sfu.turn_runtime.run) ?=> |_| Exit(status: 3)
     let allocations = channel.receive(started) ?=> |_| Exit(status: 3)
-    let limits = webrtc_sfu.router.RoomLimits(participants: 9, ids: 36, publications: 9,
-        down_tracks: int.widen(media.seats.MAX_WATCHES), audio_forward: 0,
+    let limits = webrtc_sfu.router.RoomLimits(participants: int.narrow(media.room.CONNECTIONS),
+        ids: int.narrow(4 * media.room.CONNECTIONS), publications: 9, down_tracks: int.widen(
+        media.seats.MAX_WATCHES), audio_forward: 0,
         pause_delay_ms: webrtc_sfu.router.DEFAULT_PAUSE_DELAY_MS, pause: false)
     let packets: u64 = int.widen(option.unwrap(webrtc_sfu.peer.repair_slots(repair)))
     let session = webrtc_sfu.peer.PeerLimits(sections: 16, down_tracks: int.widen(
@@ -62,8 +65,8 @@ pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, o
         rtp_profile: webrtc_sfu.peer.DEFAULT_RTP_PROFILE,
         session_profile: webrtc_sfu.peer.DEFAULT_SESSION)
     let mut pool_limits = webrtc_sfu.signal.PoolLimits(units: 1, unit_bytes: 0, rooms: 1,
-        sessions: 9, funding: webrtc_sfu.signal.DEFAULT_FUNDING, media_take: 1024, room_pps: 100000,
-        open_pps: None)
+        sessions: media.room.CONNECTIONS, funding: webrtc_sfu.signal.DEFAULT_FUNDING,
+        media_take: 1024, room_pps: 100000, open_pps: None)
     let client = result.unwrap(webrtc_sfu.signal.client_reservation(pool_limits.funding,
         (None : Option[Bytes])))
     let cost = webrtc_sfu.signal.room_cost(limits, session, client)

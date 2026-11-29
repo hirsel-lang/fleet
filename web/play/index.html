@@ -7,7 +7,9 @@
 <button>Set sail</button></form><p id="status" role="status"></p><button id="reconnect" hidden>Reconnect to ocean</button>
 <div id="aboard" hidden><div class="row"><button id="moor">Moor</button><button id="cast">Cast off</button>
 <button id="anchor">Weigh anchor</button></div>
-<p id="position"></p><label>Charted route <select id="route">
+<p id="position"></p>
+<label>Sail display <select id="backend"><option value="browser">Browser Linux</option><option value="boat">Boat desktop</option></select></label>
+<div id="boat-tools" hidden><button id="boat-save">Save launcher credential</button><button id="boat-focus">Control my Boat desktop</button></div><label>Charted route <select id="route">
 <option value="home">Lighthouse berth</option><option value="north">Northern islets</option>
 <option value="east">Eastern passage</option></select></label><p id="waypoint"></p><div class="row">
 <button id="close-vm">Close display</button></div>

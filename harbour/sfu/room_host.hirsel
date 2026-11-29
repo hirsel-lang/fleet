@@ -35,16 +35,17 @@ fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random,
     wire.n_pool = 33554432
     wire.max_subs = 1
     wire.socket.max_frame = 65536
-    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 12, 1, 10, 4))
+    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, (int.widen(
+        media.room.PEERS) : u64) + 2u64, 1, media.room.PEERS, 4))
     let mut sizes = store.default_settings()
     sizes.resident_limit = Some(1048576)
     let place = runner.PlaceConfig(backing: Memory, sizes: take sizes, selection: Current(0),
         place: code.describe(media.room.register), n_place: 1048576, on_migrate: None,
-        schema: code.describe(schema), session: take wire, max_sessions: 12, proxies: list.new(),
-        publisher_bytes: Some(4194304), listen: Tcp(media.room.address()), net, tasks, clock,
-        random, stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(code.describe(
-        media.room.bind), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)), grants: Some(take grants),
-        triggers: None, idle: None)
+        schema: code.describe(schema), session: take wire, max_sessions: (int.widen(
+        media.room.PEERS) : u64) + 2u64, proxies: list.new(), publisher_bytes: Some(4194304),
+        listen: Tcp(media.room.address()), net, tasks, clock, random, stop: runner.Stop(lag_ms: 1,
+        grace_ms: 1000), wire: Some(runner.wire(code.describe(media.room.bind), jwtbind.BIND_BYTES,
+        jwtbind.BIND_STEPS)), grants: Some(take grants), triggers: None, idle: None)
     let reserve = runner.operate_bytes(place) ?=> |_| Exit(status: 3)
     let writer = store.planned(Memory, 18446744073709551615u64, place.sizes) ?=> |_| Exit(status: 3)
     let grant = reserve + runner.PLACE_KEEP + place.n_place + store.planned_bytes(writer) + 16777216

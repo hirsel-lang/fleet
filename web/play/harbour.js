@@ -1,12 +1,13 @@
 import { HarbourSession } from '../net/session.js';
 import { SailMedia } from '../net/media.js';
 import { createHarbourView } from '../game/harbour.js';
+import { BoatControl } from './boat.js';
 import { SailVm } from '../vm/sail.js';
 
 const el = id => document.getElementById(id);
 const view = createHarbourView(el('water'), { hudRoot: el('harbour') });
 const canvas = document.createElement('canvas');
-let session, media, vm, ship, display = false;
+let boat, session, media, vm, ship, display = false;
 let helm, sent, course, trimRate = 0, busy = false, timer;
 const status = text => { el('status').textContent = text; };
 const error = e => status(e.message);
@@ -33,9 +34,9 @@ async function openMedia() {
 el('rejoin').onclick = () => openMedia().catch(error);
 async function changeDisplay(action) {
   const run = el('run-vm'), close = el('close-vm');
-  run.disabled = close.disabled = true;
+  run.disabled = close.disabled = el('backend').disabled = true;
   try { await action(); }
-  finally { run.disabled = false; close.disabled = !vm; }
+  finally { el('backend').disabled = false; run.disabled = Boolean(boat); close.disabled = !vm; }
 }
 async function runDisplay(workload) {
   if (vm) {
@@ -48,7 +49,7 @@ async function runDisplay(workload) {
     onDisplay(on) {
       display = on;
       view.setSailSource(owner, on ? canvas : null);
-      if (session?.link) void openMedia().catch(error);
+      if (session?.link && !boat) void openMedia().catch(error);
     } });
 }
 el('run-vm').onclick = () => changeDisplay(() => runDisplay(el('sail-workload').value)).catch(error);
@@ -57,6 +58,48 @@ el('close-vm').onclick = () => changeDisplay(async () => {
   vm = null;
   await current?.close();
 }).catch(error);
+
+function boatControls() {
+  const active = el('backend').value === 'boat';
+  boat?.focus(false);
+  boat = active ? new BoatControl(session, session.prediction.current, error) : null;
+  el('boat-tools').hidden = !active;
+  for (const id of ['close-vm', 'run-vm', 'sail-workload']) el(id).disabled = active;
+}
+el('backend').onchange = async () => {
+  const picker = el('backend');
+  picker.disabled = true;
+  try {
+    boatControls();
+    localStorage.setItem('fleet-backend', picker.value);
+    if (boat) {
+      const old = vm;
+      vm = null;
+      await old?.close();
+      await openMedia();
+    } else {
+      await changeDisplay(() => runDisplay(el('sail-workload').value));
+    }
+  } catch (e) { error(e); }
+  finally { picker.disabled = false; }
+};
+el('boat-save').onclick = () => {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([localStorage.getItem('fleet-device')], {type: 'text/plain'}));
+  link.download = 'owner-0.device';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+el('boat-focus').onclick = async () => {
+  try {
+    if (!(await session.boat('Status')).paired) throw Error('Your Boat desktop is offline');
+    view.focusSail(ship);
+    boat?.focus(true);
+  } catch (e) { error(e); }
+};
+view.onFocusChange(({shipId, focused}) => { if (shipId === ship) boat?.focus(focused); });
+window.addEventListener('blur', () => boat?.focus(false));
+document.addEventListener('visibilitychange', () => { if (document.hidden) boat?.focus(false); });
 
 el('moor').onclick = async () => {
   try {
@@ -86,6 +129,7 @@ view.onIntent(it => {
     case 'sail-pointer':
     case 'sail-release-all':
       if (it.shipId !== ship) break;
+      if (boat) { boat.input(it); break; }
       if (it.kind === 'sail-key' && display && it.shipId === ship) vm?.key(it.code, it.down);
       if (it.kind === 'sail-pointer' && display) vm?.pointer(it);
       if (it.kind === 'sail-release-all') vm?.releaseAll();
@@ -137,6 +181,7 @@ async function tick() {
 
 async function enter(name) {
   clearInterval(timer);
+  boat?.focus(false);
   media?.close();
   session?.detach();
   el('join').querySelector('button').disabled = true;
@@ -145,11 +190,13 @@ async function enter(name) {
     session = await HarbourSession.open({ name,
       onQueue: ahead => status(`Ocean full, ${ahead} ahead`),
       onError: e => {
-        media?.close('Ocean disconnected'); clearInterval(timer); vm?.releaseAll();
+        boat?.focus(false); media?.close('Ocean disconnected'); clearInterval(timer); vm?.releaseAll();
         el('aboard').hidden = true; el('reconnect').hidden = false; error(e);
       } });
     const initial = session.prediction.current;
     ship = initial.ship;
+    el('backend').value = localStorage.getItem('fleet-backend') === 'boat' ? 'boat' : 'browser';
+    boatControls();
     const captain = initial.captains.find(c => c.ship === ship).name;
     localStorage.setItem('fleet-captain', captain);
     helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
@@ -157,7 +204,7 @@ async function enter(name) {
     el('join').hidden = true; el('aboard').hidden = false; el('reconnect').hidden = false;
     status(captain);
     await tick(); timer = setInterval(() => void tick().catch(error), 100);
-    if (vm || display) await openMedia();
+    if (boat || vm || display) await openMedia();
     else {
       try { await changeDisplay(() => runDisplay(el('sail-workload').value)); }
       catch (e) { el('guest').textContent = e.message; await openMedia(); }
@@ -172,6 +219,6 @@ el('reconnect').onclick = () => enter(null);
 el('join').onsubmit = event => { event.preventDefault(); void enter(el('name').value); };
 if (localStorage.getItem('fleet-captain')) void enter(null);
 window.addEventListener('pagehide', () => {
-  clearInterval(timer); media?.close(); void vm?.close().catch(() => {});
+  boat?.focus(false); clearInterval(timer); media?.close(); void vm?.close().catch(() => {});
   void session?.close().catch(() => {}); view.dispose();
 }, { once: true });

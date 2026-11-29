@@ -1,4 +1,9 @@
 // Only service principals join this Room. Its listener has its own Runner call-credit pool.
+// Each of nine ships can have a browser viewer and a separate Boat publisher.
+pub const CONNECTIONS: u32 = 18
+
+pub const PEERS: u32 = CONNECTIONS + 1
+
 pub fn address() -> Addr {
     Addr(ip: V4(0x7f000001u32), port: 18005)
 }
@@ -22,8 +27,8 @@ fn admit(tx: store.Tx, tables: (), caller: runner.Caller, take room: u32) -> Res
 
 pub fn register(mut reg: runner.Registry[jwtbind.Grant, ()]) -> Result[(), runner.RegisterError] {
     runner.room(mut reg, code.describe(admit), runner.slots(), std.codec.of_bytes(),
-        std.codec.of_bytes(), runner.RoomBounds(peers: 10, state: 8192, message: 32768), 65536, 4,
-        runner.DEFAULT_STEPS)
+        std.codec.of_bytes(), runner.RoomBounds(peers: PEERS, state: 8192, message: 32768), 65536,
+        4, runner.DEFAULT_STEPS)
 }
 
 pub fn bind(key: jwtbind.Grant, token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {

@@ -2,6 +2,7 @@ pub type Call: send {
     image: Policy,
     request: Request,
     limit: u8,
+    boat: bool,
     reply: Sender[Result[State, u16]],
 }
 
@@ -25,6 +26,7 @@ type Seat {
     admission: u64,
     deadline: u64,
     publish: bool,
+    boat: bool,
     room: runner.room_client.Room[Bytes],
     service: Option[u32],
     ice: Option[Ice],
@@ -293,13 +295,14 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
 }
 
 fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request, image: Policy,
-    sea: Policy, limit: u8, serial: u64, now: u64) -> Result[State, u16] waits {
+    sea: Policy, limit: u8, boat: bool, serial: u64, now: u64) -> Result[State, u16] waits {
     if image.generation != request.generation || !attached(sea, image.ship, request.generation) {
         return Error(409)
     }
     let mut found: Option[u64] = None
     for i in 0u64 .. list.len(seats) {
-        if seats[i].ship == image.ship && seats[i].generation == request.generation {
+        if seats[i].ship == image.ship && seats[i].generation == request.generation &&
+            seats[i].boat == boat {
             found = Some(i)
         }
     }
@@ -310,16 +313,25 @@ fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request
         if let Some(i) = found {
             retire(mut seats, i)
         }
-        if list.len(seats) >= 9 {
+        if publish {
+            let mut n = list.len(seats)
+            while n > 0 {
+                n -= 1
+                if seats[n].ship == image.ship && seats[n].publish {
+                    retire(mut seats, n)
+                }
+            }
+        }
+        if list.len(seats) >= int.widen(room.PEERS - 1) {
             return Error(429)
         }
         let room: runner.room_client.Room[Bytes] = runner.room_client.join(clone(
             dial)) ?=> |_| 503u16
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
-            admission: serial, deadline: now + 5000000000, publish, room: take room, service: None,
-            ice: None, slots: 0, limit, offered: false, version: 0, offer: None, answered: false,
-            answer: None, publication: None, watches: list.new()))
+            admission: serial, deadline: now + 5000000000, publish, boat, room: take room,
+            service: None, ice: None, slots: 0, limit, offered: false, version: 0, offer: None,
+            answered: false, answer: None, publication: None, watches: list.new()))
         found = Some(i)
     }
     let Some(i) = found else {
@@ -379,7 +391,7 @@ pub fn serve(take service: Service) waits {
             if let Ok(take c) = take call {
                 serial += 1
                 let answer = handle(mut seats, service.dial, c.request, c.image, current, c.limit,
-                    serial, now)
+                    c.boat, serial, now)
                 let _ = channel.try_send(c.reply, take answer)
                 continue
             }

@@ -9,7 +9,7 @@ checkout. The key must stay valid through teardown.
 umask 077
 state=$(mktemp -d)
 printf '%s\n' 'https://fleet.example' > "$state/harbour-origin"
-install -m 600 /private/my-captain.jwt "$state/owner-0.jwt"
+install -m 600 /private/my-captain.device "$state/owner-0.device"
 boat_grant='Secret:boat=file:/home/sam/.config/hirsel/boat-fleet.key to boat.dev'
 boat_net='Net=Resolve boat.dev;Resolve fleet.example;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Tls boat.dev 443-443 System;Tls fleet.example 443-443 System'
 
@@ -23,10 +23,10 @@ captain armada --ships 1
 captain down
 ```
 
-Enter the harbour with the owner invite and select **My Boat desktop** before
+Claim a captain name, select **Boat desktop** and save the launcher credential before
 running Captain. Keep that generation connected during the run. For N ships,
-supply a distinct captain invite in each file from `owner-0.jwt` through
-`owner-(N-1).jwt`. For a private HTTPS origin, configure the client CA trust
+supply a distinct claimed device credential in each file from `owner-0.device` through
+`owner-(N-1).device`. For a private HTTPS origin, configure the client CA trust
 and put the public CA certificate in `harbour-ca.pem` in the journal directory.
 
 `armada --ships N` checks the personal wallet's current capacity and start
@@ -37,8 +37,8 @@ idempotency key, before sending it. Bounded retries within the invocation
 reuse those bytes and the same key. Captain installs the helper after
 readiness. The helper captures display `:0` and publishes through Fleet's VP8
 sender. It generates its short-lived ticket in memory and gives Captain only
-a digest. Use **Control my Boat desktop** with the owner invite to send keys
-and pointer events. The Boat credential and owner invite stay on the host.
+a digest. Use **Control my Boat desktop** from the owning device to send keys
+and pointer events. The Boat credential and device credential stay on the host.
 
 `attach ID` inspects a running sandbox and records it as borrowed. Use a key
 restricted to that sandbox for an attachment-only run. `down` detaches borrowed

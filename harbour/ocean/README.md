@@ -8,6 +8,13 @@ Run the Store law with `hirsel test harbour/ocean --exact hirsel.ai/fleet/ocean@
 
 On the two-shared-CPU, 4 GiB Fly size, twelve moving ships ran at a median
 29.90 world ticks per second over 20 seconds, without media. The default
-cap is nine, the SFU participant limit. Set `ocean-config/ocean-cap` before
+cap is nine. The SFU allows one publication per ship and a separate viewer for Boat captains. Set `ocean-config/ocean-cap` before
 startup to override admission. New devices wait in arrival order and their
 queue entries expire after 15 seconds without a retry.
+
+`python3 harbour/trial/ocean-capacity.py ENDPOINT --origin ORIGIN --counts 3 6 9 12`
+uses fresh devices to move and sample each ship. For the browser check run
+`python3 harbour/trial/check-ocean.py --origin ORIGIN --chrome CHROME --chromedriver DRIVER`
+from an off-host browser sandbox. When it prints `RESTART`, stop the ocean,
+set its cap to two, and restart against the same Store. Send `READY` on
+stdin when the ocean listener is accepting connections.

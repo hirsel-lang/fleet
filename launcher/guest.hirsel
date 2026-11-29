@@ -53,7 +53,7 @@ fn origin(dir: Dir) -> Result[(String, String), Error] waits {
 }
 
 fn owner(dir: Dir, hostname: String, slot: u64) -> Result[Secret, Error] waits {
-    let body = std.file.read_string_bounded(dir, file(slot, "owner-", ".jwt"), 8192) ?=> |_| Config
+    let body = std.file.read_string_bounded(dir, file(slot, "owner-", ".device"), 8192) ?=> |_| Config
     let token = string.from(string.trim_ascii(body))
     let mut uses = string.from("tls_send(")
     string.push(mut uses, hostname)
@@ -126,7 +126,7 @@ fn pairing(api: boat_api.Api, dir: Dir, url: String, hostname: String, slot: u64
     let secret = owner(dir, hostname, slot)?
     let format: std.json.Format[Pairing] = result.unwrap(std.json.typed())
     let body = result.unwrap(std.json.to_string(format, action))
-    let _ = boat_api.request_to(api.pool, api.clock, url, secret, "POST", "/harbour/boat-owner",
+    let _ = boat_api.request_to(api.pool, api.clock, url, secret, "POST", "/ocean/boat-owner",
         body, Some(boat_api.public_header("Origin", url)), 200, 10000) ?=> Pair
     Ok(())
 }

@@ -1,6 +1,5 @@
 """Start one durable ocean and one SFU on a Fly Machine."""
 import ipaddress
-import json
 import os
 from pathlib import Path
 import pwd
@@ -24,12 +23,12 @@ def write_private(config, filename, value, owner):
         os.fchown(file.fileno(), owner.pw_uid, owner.pw_gid)
 
 
-def service_credentials(config, public, owner):
+def service_credentials(config, owner):
     with tempfile.TemporaryDirectory(dir="/run") as private:
         key = Path(private) / "service.pem"
         new_key(key)
         local = public_jwk(key)
-        write_private(config, "jwks.json", compact({"keys": [*public, local]}), owner)
+        write_private(config, "jwks.json", compact({"keys": [local]}), owner)
         for name in ("world", "sfu", "gateway"):
             audience = "ocean" if name == "world" else "fleet.media"
             token = sign(key, local["kid"], "fleet." + name, audience, 3600)
@@ -71,14 +70,6 @@ def main():
     config = Path("ocean-config")
     os.chown(config, fleet.pw_uid, fleet.pw_gid)
     config.chmod(0o700)
-    keys = os.environ.pop("FLEET_JWKS", "")
-    try:
-        public = json.loads(keys)["keys"]
-        if not isinstance(public, list) or not public:
-            sys.exit("FLEET_JWKS must contain the public operator verification keys")
-    except (ValueError, KeyError, TypeError):
-        sys.exit("FLEET_JWKS must be a public JWKS")
-
     write_private(config, "origin", ("https://" + host).encode(), fleet)
 
     stopping = False
@@ -114,7 +105,7 @@ def main():
         )
         try:
             while not stopping:
-                service_credentials(config, public, fleet)
+                service_credentials(config, fleet)
                 native_fds = []
                 try:
                     native_fds.append(start(["bin/ocean"], native, watch, native_user=True))

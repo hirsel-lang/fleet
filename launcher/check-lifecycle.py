@@ -72,7 +72,7 @@ class Boat(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True})
 
     def do_POST(self):
-        if self.path == "/harbour/boat-owner":
+        if self.path == "/ocean/boat-owner":
             assert self.headers.get("Authorization") == f"Bearer {OWNER}"
             assert self.headers.get("Origin") == f"https://localhost:{self.server.server_port}"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -170,7 +170,7 @@ def run(hirsel, root):
         server.started = False
         port = server.server_port
         (state / "harbour-origin").write_text(f"https://localhost:{port}")
-        (state / "owner-0.jwt").write_text(OWNER)
+        (state / "owner-0.device").write_text(OWNER)
         for name in ("main.hirsel", "boat.hirsel", "journal.hirsel", "guest.hirsel"):
             shutil.copyfile(SOURCE / name, package / name)
         manifest = (SOURCE / "hirsel.hcfg").read_text()

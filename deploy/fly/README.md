@@ -16,22 +16,17 @@ app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
 ports. TURN/TCP uses the same public and internal port as TURN/UDP.
 
-Keep a single Ed25519 issuer key in a private directory on the operator host.
-Initialize it once and stage its public JWKS. The Machine signs its own
-loopback credentials with an ephemeral key and restarts the three Hirsel
-processes every 55 minutes to renew them. Returning browsers rejoin with their device credential. The Store remains attached across restarts.
+The Machine signs its loopback service credentials with an ephemeral
+Ed25519 key. It renews them every 55 minutes by restarting the three native
+processes. Returning captains rejoin with their browser device credentials.
 
 ```sh
-python3 deploy/fly/issuer.py --key /private/issuer.pem init
-python3 deploy/fly/issuer.py --key /private/issuer.pem stage --app hirsel-fleet
 fly deploy --config deploy/fly/fly.toml --image hirsel-fleet:local \
   --local-only --ha=false --no-public-ips --yes
 ```
 
 The public page asks first-time captains for a name. Nearby screens stream
-automatically. Issue an operator credential with `issuer.py --key
-/private/issuer.pem owner /private/operator.jwt`. The operator credential
-expires in one hour. The `/licenses` page links to the matching VM sources.
+automatically. The `/licenses` page links to the matching VM sources.
 
 Captains can open `/measure` after claiming a name. Signed records in
 `ocean-volume/harbour-private/measure-results` include the captain and
