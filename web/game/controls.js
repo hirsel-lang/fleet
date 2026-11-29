@@ -1,45 +1,6 @@
 // Helm input (keyboard, gamepad, touch), camera drag, and the focus-mode sail view.
 // Everything leaves as intents through `emit`; nothing here talks to the network.
 
-const CSS = `
-.hv-root{--hv-ink:#0E1630;--hv-panel:rgba(14,22,48,.86);--hv-line:rgba(244,251,255,.22);--hv-text:#F4FBFF;
-  --hv-dim:#B9C6E4;--hv-accent:#FFD84A;--hv-stale:#FFB84A;--hv-live:#5CFF8A;
-  position:absolute;inset:0;pointer-events:none;font:500 14px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--hv-text)}
-.hv-root button,.hv-root input{pointer-events:auto;font:inherit}
-.hv-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-.hv-focus{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:12px 16px;box-sizing:border-box}
-.hv-focus[hidden]{display:none}
-.hv-bar{pointer-events:auto;display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:center;background:var(--hv-panel);
-  border:1px solid var(--hv-line);border-radius:12px;padding:6px 8px 6px 14px;max-width:100%}
-.hv-captain{font-weight:650;letter-spacing:.01em}
-.hv-captain b{color:var(--hv-accent);font-weight:700}
-.hv-status{color:var(--hv-dim);font-variant-numeric:tabular-nums}
-.hv-status.stale{color:var(--hv-stale)}
-.hv-btn{border:1px solid var(--hv-line);background:#1B2A6B;color:var(--hv-text);border-radius:9px;padding:6px 12px;cursor:pointer;min-height:36px}
-.hv-btn:hover{background:#26398A}
-.hv-btn:focus-visible,.hv-screen:focus-visible{outline:3px solid var(--hv-accent);outline-offset:2px}
-.hv-helm{background:var(--hv-accent);color:var(--hv-ink);font-weight:750;border-color:transparent}
-.hv-helm:hover{background:#FFE37A}
-.hv-helm kbd{font:600 11px/1 ui-monospace,monospace;opacity:.7;margin-left:6px}
-.hv-stage{position:relative;pointer-events:auto;display:grid;place-items:center}
-.hv-screen{display:block;background:#0E1630;image-rendering:auto;box-shadow:0 0 0 6px #E4CFA0,0 12px 40px rgba(0,0,0,.35);border-radius:2px;cursor:default}
-.hv-screen.pixel{image-rendering:pixelated}
-.hv-stage.stale .hv-screen{filter:saturate(.35) brightness(.8)}
-.hv-empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--hv-dim);padding:12px}
-.hv-empty[hidden]{display:none}
-.hv-keys{pointer-events:auto;display:flex;flex-wrap:wrap;gap:6px;justify-content:center;background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:12px;padding:6px}
-.hv-key{min-width:44px}
-.hv-key[aria-pressed="true"]{background:var(--hv-accent);color:var(--hv-ink);border-color:transparent}
-.hv-touch{position:absolute;right:16px;bottom:16px;display:flex;gap:8px;align-items:center;background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:12px;padding:8px 10px}
-.hv-touch[hidden]{display:none}
-.hv-touch label{display:flex;gap:8px;align-items:center;pointer-events:auto}
-.hv-touch input[type=range]{width:min(40vw,180px);accent-color:var(--hv-accent)}
-.hv-note{position:absolute;left:50%;top:12px;transform:translateX(-50%);background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:10px;padding:5px 12px;color:var(--hv-dim)}
-.hv-note[hidden]{display:none}
-@media (prefers-reduced-motion:no-preference){.hv-focus{animation:hv-in .18s ease-out}}
-@keyframes hv-in{from{opacity:0}to{opacity:1}}
-`;
-
 const MODS = [
   ['Ctrl', 'ControlLeft'],
   ['Alt', 'AltLeft'],
@@ -65,7 +26,7 @@ function el(tag, attrs = {}, children = []) {
 }
 
 export function createControls({ canvas, root, emit, view, touch, reducedMotion }) {
-  const style = el('style', { text: CSS });
+  const style = el('link', { rel: 'stylesheet', href: new URL('./controls.css', import.meta.url).href });
   const hud = el('div', { class: 'hv-root' });
   const overlay = el('canvas', { class: 'hv-overlay', 'aria-hidden': 'true' });
   const note = el('div', { class: 'hv-note', role: 'status', hidden: '' });

@@ -10,7 +10,7 @@ or later. From the Fleet checkout:
 ```sh
 python3 vm/pack.py
 hirsel run harbour --locked --set build.root_limit=536870912 \
-  --dir web --dir vm/dist \
+  --dir web --dir vm/dist --dir vm \
   --grant 'Net=Listen 127.0.0.1/32 8080-8080' --grant Clock \
   --grant Tasks --grant Random --grant Stdout
 ```
@@ -74,3 +74,59 @@ hirsel fleet sim --placement --seed 8004
 ```
 
 The JSON report should show `desk_recovery.double_redemptions` equal to `0`.
+
+## Invite harbour
+
+The ocean, SFU and harbour run on the same host. Create the private
+`ocean-config` and `ocean-volume` directories described in
+[the ocean instructions](harbour/ocean/README.md). Keep `world.jwt` in
+the private directory. Use the same issuer to sign two service credentials
+with audience `fleet.media`. Put subject `fleet.gateway` in `gateway.jwt`
+and subject `fleet.sfu` in `sfu.jwt`. Only the public verification keys go in `vm/dist`.
+Build and run the three programs from the Fleet checkout:
+
+```sh
+mkdir -p .local
+hirsel build harbour/ocean --locked -o .local/ocean
+hirsel build harbour/sfu --locked -o .local/sfu --dir ocean-config \
+  --grant Clock --grant Tasks --grant Random --grant Stdout \
+  --grant 'Net=Connect 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 13478-13478;UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 1-65535' \
+  --set build.root_limit=1610612736
+hirsel build harbour --locked -o .local/harbour --dir web --dir vm/dist --dir ocean-config \
+  --grant Clock --grant Tasks --grant Random --grant Stdout \
+  --grant 'Net=Listen 127.0.0.1/32 8080-8080;Connect 127.0.0.1/32 18004-18005' \
+  --set build.root_limit=536870912
+```
+
+Start `.local/ocean`, then `.local/sfu`, then `.local/harbour`. Open
+`http://127.0.0.1:8080/` and enter a captain's invite token. Weigh anchor
+to sail. **Share my sail** publishes the Alpine display. Select a captain
+and choose **Watch** to admit their publication. **Hide** clears its pixels.
+The first playable admits one remote decoder per viewer. The SFU sends
+640×480 within 70 m, 320×240 within 160 m and 160×120 beyond that. A new
+subscription can start through 250 m and ends at 280 m. Focus, the spyglass
+and the projected sail size can request a higher layer within that range. Select **TCP relay
+only** before reconnecting media to force that route. Closing the display
+or losing media leaves the helm available.
+
+The SFU's three optional IPv4 arguments are the UDP bind IP, advertised IP
+and TURN/TCP bind IP. The media port is 17810 and TURN uses 13478. The
+service credential joins the private signaling Room on the SFU loopback listener at port 18005.
+The harbour checks the captain's authenticated ship generation for every
+signaling request. The gateway retires seats after five seconds without
+a fresh authorized heartbeat. TURN credentials last five minutes.
+
+For the two-browser voyage, put two distinct captain invites in
+`ocean-config/north.jwt` and `ocean-config/south.jwt`. Build the harbour
+with permission to listen on loopback ports 0–65535 so the harness can
+request an ephemeral port. From the Fleet checkout run:
+
+```sh
+python3 harbour/trial/check-playable.py --ocean .local/ocean --sfu .local/sfu \
+  --harbour .local/harbour --ocean-dir . --chrome chromium --chromedriver chromedriver \
+  --evidence .local/voyage
+```
+
+The harness creates a fresh ocean and two browser profiles for each route.
+Each captain's screenshots and decoder statistics are under `direct/` and
+`tcp/` in the evidence directory.

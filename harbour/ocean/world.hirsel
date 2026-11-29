@@ -26,6 +26,8 @@ pub type Ship: codec + send {
 pub type Captain: codec + shareable + send {
     ship: u32,
     name: String,
+    generation: u64,
+    attached: bool,
     agent: bool
 }
 
@@ -84,7 +86,8 @@ fn snapshot(sea: Ocean, id: u32, generation: u64, accepted: u64, ships: List[Shi
     for seat in sea.seats {
         let name = result.unwrap(string.from_utf8(clone(seat.owner)))
         let agent = std.string.starts_with(name, "agent/")
-        list.push(mut captains, Captain(ship: seat.ship.hull.id, name: take name, agent))
+        list.push(mut captains, Captain(ship: seat.ship.hull.id, name: take name,
+            generation: seat.generation, attached: seat.detached_until == None, agent))
     }
     Snapshot(seed: sea.seed, tick: sea.tick, ship: id, generation, accepted, fleet: clone(ships),
         captains: take captains)

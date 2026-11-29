@@ -1,0 +1,129 @@
+// The invite harbour admits one receiving sail until the device-cap trial.
+pub type Sail: key + codec + send {
+    ship: u32,
+    generation: u64,
+    admission: u64,
+    publication: u64,
+}
+
+pub type Watch: codec + send {
+    sail: Sail,
+    tier: u8,
+    mid: String,
+}
+
+pub type Ice: codec + send {
+    url: String,
+    username: String,
+    password: String,
+}
+
+pub type Action: codec + send = Join(bool) | Offer(String) | Pulse(u8) | WatchSail(Sail) | Hide
+    | Leave
+
+pub type Request: codec + send {
+    generation: u64,
+    admission: u64,
+    action: Action,
+}
+
+pub type State: codec + send {
+    admission: u64,
+    ice: Option[Ice],
+    answer: Option[String],
+    sails: List[Sail],
+    watch: Option[Watch],
+    spent: bool,
+}
+
+fn distance2(image: ocean.world.Snapshot, a: u32, b: u32) -> Option[i64] {
+    let mut x: Option[Point] = None
+    let mut y: Option[Point] = None
+    for ship in image.fleet {
+        if ship.hull.id == a {
+            x = Some(Point(x: ship.hull.x, z: ship.hull.z))
+        }
+        if ship.hull.id == b {
+            y = Some(Point(x: ship.hull.x, z: ship.hull.z))
+        }
+    }
+    let (Some(left), Some(right)) = (x, y) else {
+        return None
+    }
+    let dx: i64 = (int.widen(left.x) : i64) - (int.widen(right.x) : i64)
+    let dz: i64 = (int.widen(left.z) : i64) - (int.widen(right.z) : i64)
+    // Outside the exit circle the exact distance cannot affect the decision.
+    if int.abs(dx) >= 280000 || int.abs(dz) >= 280000 {
+        return None
+    }
+    Some(dx * dx + dz * dz)
+}
+
+type Point {
+    x: i32,
+    z: i32
+}
+
+fn tier(image: ocean.world.Snapshot, a: u32, b: u32, holding: bool) -> Option[u8] {
+    let Some(d) = distance2(image, a, b) else {
+        return None
+    }
+    if d >= 78400000000i64 || !holding && d > 62500000000i64 {
+        return None
+    }
+    if d <= 4900000000i64 {
+        Some(2)
+    } else if d <= 25600000000i64 {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+fn attached(image: ocean.world.Snapshot, ship: u32, generation: u64) -> bool {
+    for captain in image.captains {
+        if captain.ship == ship {
+            return captain.attached && captain.generation == generation
+        }
+    }
+    false
+}
+
+fn allowed_offer(text: Bytes, publish: bool) -> bool {
+    let mut desc = webrtc_sfu.sdp.description()
+    if let Error(_) = webrtc_sfu.sdp.parse(text, mut desc) {
+        return false
+    }
+    let mut sends = 0u8
+    let mut receives = 0u8
+    for m in desc.sections {
+        if m.media != Video {
+            return false
+        }
+        let mut vp8 = false
+        for f in m.formats {
+            if f.codec == Vp8 {
+                vp8 = true
+            } else if f.codec != Rtx {
+                return false
+            }
+        }
+        if !vp8 {
+            return false
+        }
+        match m.dir {
+            SendOnly => {
+                sends += 1
+            },
+            RecvOnly => {
+                receives += 1
+            },
+            _ => return false,
+        }
+    }
+    receives == 1 && sends == (if publish {
+        1u8
+    } else {
+        0u8
+    })
+}

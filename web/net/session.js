@@ -7,9 +7,9 @@ class Refused extends Error {
   }
 }
 
-async function post(url, link, packet) {
+async function post(url, link, packet, limit = 4096) {
   const body = JSON.stringify(packet);
-  if (new TextEncoder().encode(body).length > 4096) throw new RangeError('Harbour packet exceeds 4096 bytes');
+  if (new TextEncoder().encode(body).length > limit) throw new RangeError(`Harbour packet exceeds ${limit} bytes`);
   const reply = await fetch(url, {
     method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + link.token },
@@ -121,6 +121,15 @@ export class HarbourSession {
     } finally {
       link.signaling = false;
     }
+  }
+
+  async media(admission, action) {
+    const link = this.link;
+    if (!link?.generation) throw new Error('Harbour disconnected');
+    const reply = await post(new URL('media', this.url), link,
+      { generation: link.generation, admission, action }, 40960);
+    if (this.link !== link) throw new Error('Retired harbour session');
+    return reply;
   }
 
   async close() {

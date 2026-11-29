@@ -30,20 +30,23 @@ CHECK_LEASE_MS = 250
 
 
 @contextmanager
-def start(command, log, ready):
+def start(command, log, ready, *, cwd=ROOT, keep=None):
     with log.open("w", encoding="utf-8") as out, subprocess.Popen(
-        command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     ) as process:
-        def copy_output():
-            for line in process.stdout:
+        def record(line):
+            if keep is None or keep(line):
                 out.write(line)
                 out.flush()
+
+        def copy_output():
+            for line in process.stdout:
+                record(line)
 
         reader = None
         try:
             for line in process.stdout:
-                out.write(line)
-                out.flush()
+                record(line)
                 if match := re.search(ready, line):
                     reader = threading.Thread(target=copy_output)
                     reader.start()
@@ -65,7 +68,7 @@ def start(command, log, ready):
 
 
 class Chrome:
-    def __init__(self, port, args, capture, profile):
+    def __init__(self, port, args, capture, profile, *, netlog=True):
         self.endpoint = f"http://127.0.0.1:{port}"
         self.session = ""
         self.capabilities = self.call("POST", "/session", {"capabilities": {"alwaysMatch": {
@@ -75,7 +78,8 @@ class Chrome:
                 **({"binary": args.chrome} if args.chrome else {}),
                 "args": [
                     "--headless=new", "--window-size=900,900", "--disable-background-networking",
-                    f"--user-data-dir={profile}", f"--log-net-log={capture / 'netlog.json'}",
+                    f"--user-data-dir={profile}",
+                    *([f"--log-net-log={capture / 'netlog.json'}"] if netlog else []),
                     *args.chrome_arg,
                 ],
             },
@@ -398,7 +402,7 @@ def run(args, capture):
         server = str(Path(build) / "hirsel-fleet-harbour")
         command = [args.hirsel, "build", "harbour", "-o", server,
                    "--locked", "--set", "build.root_limit=536870912",
-                   "--dir", "web", "--dir", "vm/dist",
+                   "--dir", "web", "--dir", "vm/dist", "--dir", "vm",
                    "--grant", "Net=Listen 127.0.0.1/32 0-65535",
                    "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout"]
         with (capture / "build.log").open("w") as log:

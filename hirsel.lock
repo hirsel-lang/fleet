@@ -2,10 +2,23 @@
 version = 2
 
 [[package]]
+id = "hirsel.ai/dtls@1"
+version = "1.0.0"
+root = "sha256:20a07809c27d847a0018e74832f7d64ee864dcd3e250e34286e7bfacf3bec7d8"
+source = "via:hirsel.ai/webrtc_sfu@1"
+edges = ["std@1"]
+
+[[package]]
 id = "hirsel.ai/fleet/harbour@1"
 version = "1.0.0"
 source = "member:harbour"
-edges = ["hirsel.ai/fleet/ocean@1", "jwtbind@1", "mcp@1", "runner@1", "std@1"]
+edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "jwtbind@1", "mcp@1", "runner@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/media@1"
+version = "1.0.0"
+source = "member:harbour/media"
+edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/webrtc_sfu@1", "jwtbind@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/ocean@1"
@@ -32,9 +45,97 @@ source = "member:sim/trace"
 edges = ["hirsel.ai/fleet/sailing@1", "std@1"]
 
 [[package]]
+id = "hirsel.ai/fleet/sfu@1"
+version = "1.0.0"
+source = "member:harbour/sfu"
+edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/turn@1", "hirsel.ai/webrtc_sfu@1", "jwtbind@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/media_bits@1"
+version = "1.0.0"
+root = "sha256:2b7351f5509d5e425b1f7fd392e3293afed4b04d75a9d4e8252c85045f5b5ff8"
+source = "via:hirsel.ai/rtp_jitter@1"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/moq@1"
+version = "1.0.0"
+root = "sha256:060c86527dc81753a23418bb50ee9f48f48dd38cddfede9f0c96f46e83acfe5e"
+source = "via:hirsel.ai/webrtc_sfu@1"
+edges = ["hirsel.ai/quic@1", "hirsel.ai/sframe@1", "hirsel.ai/webtransport@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/quic@1"
+version = "1.0.0"
+root = "sha256:05abd204af91f9a61a2d2c58a89af600d4d11a5fb5830d31ae3cd44ac374a5f3"
+source = "via:hirsel.ai/moq@1"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/rtp@1"
+version = "1.0.0"
+root = "sha256:cb2fa49cd46cf2ca30b8eb41c6faba82ac1be64c0e6daf7384775dbcad16ddc4"
+source = "via:hirsel.ai/rtp_jitter@1"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/rtp_jitter@1"
+version = "1.0.0"
+root = "sha256:e51c747deee60800ee55eacacff6e38969eda9c866aea70f53554a430d685803"
+source = "via:hirsel.ai/webrtc_sfu@1"
+edges = ["hirsel.ai/media_bits@1", "hirsel.ai/rtp@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/sframe@1"
+version = "1.0.0"
+root = "sha256:b2b8ce23a91e388b7f8bd2bbf40d520fad7e8c0f0eb21789e407592ed8da7d04"
+source = "via:hirsel.ai/moq@1"
+edges = ["hirsel.ai/media_bits@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/srtp@1"
+version = "1.0.0"
+root = "sha256:8f91e69151cc2fc8c6a2d9a22283dbfd80cee1034cff2f0f48d262edaeee94af"
+source = "via:hirsel.ai/webrtc_sfu@1"
+edges = ["hirsel.ai/rtp@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/stun_ice@1"
+version = "1.0.0"
+root = "sha256:15cb6b8c7fdc37b80f2317e0c227eecb6000e7bc6f192e9c0bd89c875776e22f"
+source = "via:hirsel.ai/turn@1"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/turn@1"
+version = "1.0.0"
+root = "sha256:668ddc55d5e8f7d86ca079001816c5264756264584f4ef2065b548099c61fd95"
+source = "git:https://github.com/hirsel-lang/realtime#2201f49212d8bc2e23e7110467f2b2ab849ddb35/turn"
+edges = ["hirsel.ai/stun_ice@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/webrtc_sfu@1"
+version = "1.0.0"
+root = "sha256:da888ca31d60e2d25ac2453322702a48963b2bfc3f5f2f270eaa4974fd155ff9"
+source = "git:https://github.com/hirsel-lang/realtime#2201f49212d8bc2e23e7110467f2b2ab849ddb35/webrtc_sfu"
+edges = ["hirsel.ai/dtls@1", "hirsel.ai/media_bits@1", "hirsel.ai/moq@1", "hirsel.ai/quic@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "hirsel.ai/stun_ice@1", "hirsel.ai/turn@1", "hirsel.ai/webtransport@1", "lease_directory@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/webtransport@1"
+version = "1.0.0"
+root = "sha256:ee9f823725cee6b31b5f1db210b8db4f24f9b0d7f623f547db55551090d5699a"
+source = "via:hirsel.ai/moq@1"
+edges = ["hirsel.ai/quic@1", "std@1"]
+
+[[package]]
 id = "jwtbind@1"
 source = "toolchain"
 edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "lease_directory@1"
+source = "toolchain"
+edges = ["std@1", "store@1"]
 
 [[package]]
 id = "mcp@1"

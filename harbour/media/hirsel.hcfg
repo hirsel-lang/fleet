@@ -1,0 +1,26 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fleet/media",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("room.hirsel", "room"), ("seats.hirsel", "seats"), ("admission.hirsel", "seats")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("ocean", Path(package: "hirsel.ai/fleet/ocean", major: 1, path: "../ocean",
+            authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred])),
+        ("webrtc_sfu", Published(
+            package: "hirsel.ai/webrtc_sfu",
+            major: 1,
+            root: "sha256:da888ca31d60e2d25ac2453322702a48963b2bfc3f5f2f270eaa4974fd155ff9",
+            locator: Git(
+                url: "https://github.com/hirsel-lang/realtime",
+                rev: "2201f49212d8bc2e23e7110467f2b2ab849ddb35",
+                reference: None,
+                dir: Some("webrtc_sfu"),
+            ),
+            authority: [Net, Clock, Random, Stdout, Tasks, Secret],
+        )),
+    ],
+)

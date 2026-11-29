@@ -715,6 +715,18 @@ export function createHarbourView(canvas, opts = {}) {
     applyFrame,
     applyAuthority: (frame) => audio.authority(frame),
     setSailSource,
+    requestedSailLayer(id) {
+      if (F.id === id || spyTarget === id) return 2;
+      const st = ships.get(id);
+      if (!st || !cam.vp) return 0;
+      const f = sailFrame(st);
+      const edge = sign => transformPoint(cam.vp, add(f.center, f.right.map(v => sign * v * f.w / 2)));
+      const a = edge(-1), b = edge(1);
+      if (a[3] <= 0 || b[3] <= 0) return 0;
+      const width = Math.hypot((a[0] / a[3] - b[0] / b[3]) * canvas.width / 2,
+        (a[1] / a[3] - b[1] / b[3]) * canvas.height / 2);
+      return width > 320 ? 2 : width > 160 ? 1 : 0;
+    },
     focusSail(shipId) { if (shipId == null) exitFocus('api'); else enterFocus(shipId, 'api'); },
     onIntent(cb) { intentCbs.add(cb); return () => intentCbs.delete(cb); },
     onFocusChange(cb) { focusCbs.add(cb); return () => focusCbs.delete(cb); },

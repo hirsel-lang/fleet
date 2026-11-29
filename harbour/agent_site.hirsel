@@ -8,7 +8,7 @@ fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Respo
 
 fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
     random: Random, take cfg: std.http.Config, take routing: std.router.Router[Harbour],
-    make: scoped[view] fn() -> Harbour, config: Dir, port: u16) -> Result[(),
+    make: scoped[view] fn() -> Harbour, config: Dir, private_dir: Dir, port: u16) -> Result[(),
     std.http.ServeError] waits {
     // Only the issuer's public key set belongs in the harbour distribution directory.
     let verifier: Option[jwtbind.Verifier] = match std.file.read_string_bounded(config,
@@ -39,13 +39,24 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         clock, tasks, random)
     let hub = task.spawn(tasks, bytes 134217728, ocean.agents.Hub(ports: take ports,
         requests: take receive), ocean.agents.serve)
+    let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
+        channel.new(16)
+    let gateway = match std.file.read_bounded(private_dir, "gateway.jwt", 8192) {
+        Ok(take token) => {
+            let dial = media.room.dial(tasks, net, clock, random, take token)
+            Some(task.spawn(tasks, bytes 67108864, media.seats.Service(dial: take dial,
+                calls: take media_calls), media.seats.serve))
+        },
+        Error(_) => None,
+    }
     let plan: scoped[view] fn() -> std.http.ConnectionPlan[Harbour, Receiver[mcp.server.Invocation[
         ocean.agents.Principal]]] = fn() -> std.http.ConnectionPlan[Harbour, Receiver[
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
         if let Some(keys) = view verifier {
             state.browser = Some(BrowserSite(auth: ocean.agents.Params(verifier: jwtbind.grant(
-                keys), requests: channel.sender(requests)), origin: clone(origin)))
+                keys), requests: channel.sender(requests)), origin: clone(origin),
+                media: channel.sender(media_to)))
             let params = ocean.agents.Params(verifier: jwtbind.grant(keys),
                 requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
@@ -61,6 +72,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         false
     }, fn(take _from: Receiver[mcp.server.Invocation[ocean.agents.Principal]]) {}, 0,
         mcp.server.promote, mcp.server.drive, fn() {}, None)
+    if let Some(take media_worker) = take gateway {
+        let _ = std.task.cancel_join(take media_worker)
+    }
     let _ = std.task.cancel_join(take hub)
     let _ = std.task.cancel_join(take sessions)
     served

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fleet · Invite harbour</title><link rel="stylesheet" href="./harbour.css"></head>
+<body><main id="harbour"><canvas id="water" aria-label="Invite harbour"></canvas></main>
+<aside aria-label="Captain's log"><h1>Invite harbour</h1>
+<form id="join"><label>Captain invite <input id="ticket" type="password" required autocomplete="off"></label>
+<button>Enter harbour</button></form><p id="status" role="status"></p>
+<div id="aboard" hidden><div class="row"><button id="moor">Moor</button><button id="cast">Cast off</button>
+<button id="anchor">Weigh anchor</button></div>
+<p id="position"></p><div class="row"><button id="share" disabled>Share my sail</button>
+<button id="close-vm">Close display</button></div>
+<p id="guest" role="status"></p><div class="row"><select id="nearby" aria-label="Nearby sails"></select>
+<button id="watch" disabled>Watch</button><button id="hide" disabled>Hide</button></div>
+<p id="media-state" role="status">Sailcloth</p><button id="rejoin">Reconnect media</button>
+<label><input type="checkbox" id="tcp"> TCP relay only</label>
+<details><summary>Helm controls</summary><p>A/D steer. W/S trim. Space anchors. Enter focuses your sail. Double Shift returns to helm.</p></details>
+</div></aside><script type="module" src="./harbour.js"></script></body></html>

@@ -1,0 +1,38 @@
+// UDP sockets and advertised candidates share their ports. TURN/TCP has its own bind IP.
+pub type Resolved {
+    media: webrtc_sfu.signal.Endpoint,
+    turn: webrtc_sfu.signal.Endpoint,
+    tcp: Ip,
+}
+
+pub fn resolve(argv: Args) -> Result[Resolved, Exit] {
+    let local: Ip = V4(0x7f000001u32)
+    let mut bind = local
+    let mut advertise = local
+    let mut tcp = local
+    if args.len(argv) != 0 {
+        if args.len(argv) != 3 {
+            return Error(Exit(status: 2))
+        }
+        let (Some(V4(b)), Some(V4(a)), Some(V4(t))) = (ip_arg(argv, 0), ip_arg(argv, 1), ip_arg(
+            argv, 2)) else {
+            return Error(Exit(status: 2))
+        }
+        if a == 0 {
+            return Error(Exit(status: 2))
+        }
+        bind = V4(b)
+        advertise = V4(a)
+        tcp = V4(t)
+    }
+    Ok(Resolved(media: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind, port: 17810),
+        advertise: Some(advertise)), turn: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind,
+        port: 13478), advertise: Some(advertise)), tcp))
+}
+
+fn ip_arg(argv: Args, i: u64) -> Option[Ip] {
+    let Some(text) = args.get(argv, i) else {
+        return None
+    }
+    std.ingress_policy.parse_ip(text)
+}

@@ -207,7 +207,11 @@ fn load_audio(dir: Dir) -> List[(String, Arc[Bytes])] waits {
 fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     _state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut reply = std.http.response(302, b"", false)?
-    std.http.header(mut reply, b"Location", b"/vm/boot.html")?
+    std.http.header(mut reply, b"Location", if let Some(_) = view _state.browser {
+        b"/play/index.html"
+    } else {
+        b"/vm/boot.html"
+    })?
     document_headers(mut reply)?
     Ok(Reply(take reply))
 }
@@ -306,7 +310,7 @@ fn stream_lease(argv: Args) -> Result[std.stream.Lease, Exit] {
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
-    vm: Dir) -> Result[(), Exit] waits {
+    vm: Dir, private_dir: Dir) -> Result[(), Exit] waits {
     let port = listen_port(argv)?
     let lease = stream_lease(argv)?
     let release = result.unwrap(std.dir.narrow(host.read_only(vm), VERSION))
@@ -337,7 +341,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
             sources: share_source(sources), random, browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, take cfg, take routing,
-        make, vm, address.port)
+        make, vm, private_dir, address.port)
     let _ = std.task.cancel_join(take source_reader)
     let _ = std.task.cancel_join(take alpine_reader)
     service ?=> |_| Exit(status: 1)

@@ -1,0 +1,99 @@
+fn secret_bytes(random: Random) -> Bytes {
+    let mut key: Bytes = list.with_capacity(32)
+    list.fill(mut key, 32, 0)
+    host.random(random, mut key)
+    take key
+}
+
+pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
+    argv: Args) -> Result[(), Exit] waits {
+    let endpoint = media_endpoint.resolve(argv)?
+    let token = std.file.read_bounded(config, "sfu.jwt", 8192) ?=> |_| Exit(status: 2)
+    let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
+    let host_task = start_room(config, net, clock, tasks, random, out, take stop)?
+    let dial = media.room.dial(tasks, net, clock, random, take token)
+    let name = webrtc_sfu.signal.room_name(dial.arg)
+    let media_at = option.unwrap(webrtc_sfu.signal.advertised(endpoint.media,
+        endpoint.media.bind.port))
+    let relay = option.unwrap(webrtc_sfu.signal.advertised(endpoint.turn, endpoint.turn.bind.port))
+    let allow = turn.Allow(prefix: turn.Prefix(ip: media_at.ip, bits: 32), ports_lo: media_at.port,
+        ports_hi: media_at.port)
+    let mut allowed: List[turn.Allow] = list.new()
+    list.push(mut allowed, take allow)
+    let mut hosts: List[Ip] = list.new()
+    list.push(mut hosts, relay.ip)
+    let plan = webrtc_sfu.signal.RelayPlan(server: relay, realm: b"fleet", lifetime_s: 300,
+        media: take allowed, host: take hosts, settings: None)
+    let local = match endpoint.media.bind.ip {
+        V4(0) => V4(0x7f000001u32),
+        ip => ip
+    }
+    let route = webrtc_sfu.turn_runtime.MediaRoute(local, public_ip: media_at.ip, lo: media_at.port,
+        hi: media_at.port)
+    let mut master = secret_bytes(random)
+    let relay_key = result.unwrap(secret.seal(clone(master), "mac kdf"))
+    let signal_key = result.unwrap(secret.seal(take master, "mac"))
+    let nonce = result.unwrap(secret.seal(secret_bytes(random), "mac"))
+    let until = 18446744073709551615u64
+    let (revokes, revoked): (Sender[webrtc_sfu.signal.RelayRevoke], Receiver[
+        webrtc_sfu.signal.RelayRevoke]) = channel.new(32)
+    let (ready, started): (Sender[Option[Shared[webrtc_sfu.units.AllocationRoute]]], Receiver[
+        Option[Shared[webrtc_sfu.units.AllocationRoute]]]) = channel.new(1)
+    let cfg = result.unwrap(webrtc_sfu.signal.relay_config(plan))
+    let queues = webrtc_sfu.units.media_queues(9)
+    let repair = webrtc_sfu.peer.DEFAULT_REPAIR
+    let sockets = option.unwrap(webrtc_sfu.signal.relay_socket_plan(16, queues.datagram_bytes,
+        repair.packets_per_second))
+    let bytes_needed = webrtc_sfu.turn_runtime.reserve_bytes(sockets, cfg.streams)
+    let job = webrtc_sfu.turn_runtime.Start(net, clock, random, tasks, out, endpoint: endpoint.turn,
+        tcp_ip: endpoint.tcp, media: route, master: take relay_key, nonce: take nonce,
+        config: take cfg, sockets, revokes: take revoked, ready: take ready, until)
+    let relay_task = task.try_spawn(tasks, bytes bytes_needed, take job,
+        webrtc_sfu.turn_runtime.run) ?=> |_| Exit(status: 3)
+    let allocations = channel.receive(started) ?=> |_| Exit(status: 3)
+    let limits = webrtc_sfu.router.RoomLimits(participants: 9, ids: 36, publications: 9,
+        down_tracks: 8, audio_forward: 0, pause_delay_ms: webrtc_sfu.router.DEFAULT_PAUSE_DELAY_MS,
+        pause: false)
+    let packets: u64 = int.widen(option.unwrap(webrtc_sfu.peer.repair_slots(repair)))
+    let session = webrtc_sfu.peer.PeerLimits(sections: 2, down_tracks: 1, rtx_bytes: packets *
+        webrtc_sfu.peer.SLOT, pacer_packets: 256, start_bps: 1000000,
+        dtls_transport: webrtc_sfu.peer.DTLS_DEFAULT, repair_profile: repair,
+        rtp_profile: webrtc_sfu.peer.DEFAULT_RTP_PROFILE,
+        session_profile: webrtc_sfu.peer.DEFAULT_SESSION)
+    let pool_limits = webrtc_sfu.signal.PoolLimits(units: 1, unit_bytes: 268435456, rooms: 1,
+        sessions: 9, funding: webrtc_sfu.signal.DEFAULT_FUNDING, media_take: 1024, room_pps: 100000,
+        open_pps: None)
+    let (open, orders): (Sender[webrtc_sfu.signal.PoolOrder[Bytes]], Receiver[
+        webrtc_sfu.signal.PoolOrder[Bytes]]) = channel.new(1)
+    let (reports, _results): (Sender[webrtc_sfu.signal.PoolReport], Receiver[
+        webrtc_sfu.signal.PoolReport]) = channel.new(4)
+    let embed = webrtc_sfu.signal.Embed(wrap: fn(take s: webrtc_sfu.signal.Signal) -> Bytes {
+        let mut raw: Bytes = list.new()
+        let codec: std.codec.Codec[webrtc_sfu.signal.Signal] = std.codec.of()
+        result.unwrap(std.codec.encode(codec, s, mut raw))
+        take raw
+    }, unwrap: fn(take raw: Bytes) -> Option[webrtc_sfu.signal.Signal] {
+        let codec: std.codec.Codec[webrtc_sfu.signal.Signal] = std.codec.of()
+        match std.codec.decode(codec, raw) {
+            Ok(take s) => Some(take s),
+            Error(_) => None,
+        }
+    }, admit: fn(j: webrtc_sfu.signal.PeerJoin) -> webrtc_sfu.signal.PeerRights {
+        webrtc_sfu.signal.PeerRights(publish: media.room.gateway(j.caller))
+    })
+    let _ = channel.send(open, Open(name, dial: take dial, limits, embed: take embed))
+    let mut endpoints: List[webrtc_sfu.signal.Endpoint] = list.new()
+    list.push(mut endpoints, endpoint.media)
+    let pool = webrtc_sfu.signal.Pool(tasks, net, clock, random, endpoints: take endpoints,
+        policy: webrtc_sfu.sdp.default_policy(), session, limits: pool_limits,
+        timing: webrtc_sfu.signal.DEFAULT_TIMING, queues, orders: take orders,
+        reports: take reports, until, relay: Some(webrtc_sfu.signal.RelayLink(
+        allocations: take allocations, master: take signal_key, plan: take plan,
+        revokes: take revokes)), bridge: None, cascade: None)
+    let result = webrtc_sfu.signal.serve_pool(take pool)
+    let _ = std.task.cancel_join(take relay_task)
+    let _ = channel.try_send(halt, ())
+    let _ = task.join(take host_task)
+    result ?=> |_| Exit(status: 3)
+    Ok(())
+}

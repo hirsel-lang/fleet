@@ -4,53 +4,27 @@ type Packet: codec = Open | Snapshot(u64) | Intent(u64, u64, ocean.world.Action)
 type BrowserSite: send {
     auth: ocean.agents.Params,
     origin: String,
+    media: Sender[media.seats.Call],
 }
 
 fn mount_session(mut routes: std.router.Builder[Harbour]) {
     result.unwrap(std.router.add(mut routes, "POST", "/harbour/session", std.router.Route(
         handler: session_request, body_max: Some(4096), upgrade_bytes: None, stream_bytes: None,
         steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/harbour/media", std.router.Route(
+        handler: media_request, body_max: Some(40960), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
 }
 
 fn session_request(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
     state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some(site) = view state.browser else {
-        return Ok(Reply(std.http.response(503, b"", false)?))
+    let who = match captain(req, state) {
+        Ok(take p) => take p,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
     }
-    let Some(origin) = std.http.field(req, b"origin") else {
-        return Ok(Reply(std.http.response(403, b"", false)?))
-    }
-    if origin != string.as_bytes(site.origin) || std.http.field_at(req, b"origin", 1) != None {
-        return Ok(Reply(std.http.response(403, b"", false)?))
-    }
-    let Some(auth) = std.http.field(req, b"authorization") else {
-        return Ok(Reply(std.http.response(401, b"", false)?))
-    }
-    if std.http.field_at(req, b"authorization", 1) != None || list.len(auth) <= 7 ||
-        !std.http1.equal_ascii(list.slice(auth, 0, 7), b"Bearer ") {
-        return Ok(Reply(std.http.response(401, b"", false)?))
-    }
-    let Ok(token) = string.from_utf8(std.http.copy_bytes(list.slice(auth, 7, list.len(
-        auth)))) else {
-        return Ok(Reply(std.http.response(401, b"", false)?))
-    }
-    let Some(who) = ocean.agents.verify(Some(take token), site.auth) else {
-        return Ok(Reply(std.http.response(401, b"", false)?))
-    }
-    let mut data: Bytes = list.with_capacity(4097)
-    if let Some(body) = std.http.inline_body(req) {
-        list.extend(mut data, body)
-    } else {
-        loop {
-            match std.http.read(mut out, mut data) {
-                Ok(0) => break,
-                Ok(_) => if list.len(data) > 4096 {
-                    return Ok(Reply(std.http.response(413, b"", true)?))
-                },
-                Error(problem) => return Ok(Reply(std.http.response(problem.status, b"",
-                    problem.close)?)),
-            }
-        }
+    let data = match read_packet(req, mut out, 4096) {
+        Ok(take d) => take d,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", true)?)),
     }
     let wire: std.json.Format[Packet] = result.unwrap(std.json.typed())
     let Ok(take packet) = std.json.decode_typed(wire, take data, 4096) else {
@@ -85,4 +59,96 @@ fn session_request(req: std.http.Request, _scratch: Region, mut out: std.http.Re
     let mut reply = result.unwrap(std.http.response_typed(200, frames, image))
     std.http.header(mut reply, b"Cache-Control", b"no-store")?
     Ok(Reply(take reply))
+}
+
+fn captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Principal, u16] {
+    let Some(site) = view state.browser else {
+        return Error(503)
+    }
+    let Some(origin) = std.http.field(req, b"origin") else {
+        return Error(403)
+    }
+    if origin != string.as_bytes(site.origin) || std.http.field_at(req, b"origin", 1) != None {
+        return Error(403)
+    }
+    let Some(auth) = std.http.field(req, b"authorization") else {
+        return Error(401)
+    }
+    if std.http.field_at(req, b"authorization", 1) != None || list.len(auth) <= 7 ||
+        !std.http1.equal_ascii(list.slice(auth, 0, 7), b"Bearer ") {
+        return Error(401)
+    }
+    let Ok(token) = string.from_utf8(std.http.copy_bytes(list.slice(auth, 7, list.len(
+        auth)))) else {
+        return Error(401)
+    }
+    let Some(who) = ocean.agents.verify(Some(take token), site.auth) else {
+        return Error(401)
+    }
+    Ok(take who)
+}
+
+fn read_packet(req: std.http.Request, mut out: std.http.Responder, limit: u64) -> Result[Bytes,
+    u16] waits {
+    let mut data: Bytes = list.with_capacity(order.min(limit + 1, 4097))
+    if let Some(body) = std.http.inline_body(req) {
+        if list.len(body) > limit {
+            return Error(413)
+        }
+        list.extend(mut data, body)
+    } else {
+        loop {
+            match std.http.read(mut out, mut data) {
+                Ok(0) => break,
+                Ok(_) => if list.len(data) > limit {
+                    return Error(413)
+                },
+                Error(problem) => return Error(problem.status),
+            }
+        }
+    }
+    Ok(take data)
+}
+
+fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let who = match captain(req, state) {
+        Ok(take p) => take p,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
+    }
+    let Some(site) = view state.browser else {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    let data = match read_packet(req, mut out, 40960) {
+        Ok(take d) => take d,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", true)?)),
+    }
+    let format: std.json.Format[media.seats.Request] = result.unwrap(std.json.typed())
+    let Ok(take request) = std.json.decode_typed(format, take data, 40960) else {
+        return Ok(Reply(std.http.response(400, b"", false)?))
+    }
+    let image = match ocean.agents.submit(who, Observe(Some(request.generation))) {
+        Ok(take s) => take s,
+        Error(problem) => return Ok(Reply(std.http.response(match problem {
+            Stale => 409,
+            Occupied => 429,
+            Forbidden => 403,
+            _ => 503,
+        }, b"", false)?)),
+    }
+    let (reply, response_from): (Sender[Result[media.seats.State, u16]], Receiver[Result[
+        media.seats.State, u16]]) = channel.new(1)
+    if let Error(_) = channel.try_send(site.media, media.seats.Call(request: take request,
+        image: take image, reply: take reply)) {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    let answer = match channel.receive(response_from) {
+        Ok(Ok(take s)) => take s,
+        Ok(Error(status)) => return Ok(Reply(std.http.response(status, b"", false)?)),
+        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+    let wire: std.json.Format[media.seats.State] = result.unwrap(std.json.typed())
+    let mut response = result.unwrap(std.http.response_typed(200, wire, answer))
+    std.http.header(mut response, b"Cache-Control", b"no-store")?
+    Ok(Reply(take response))
 }

@@ -106,6 +106,19 @@ export class SailVm {
     this.#frame = requestAnimationFrame(this.#paint);
   };
 
+  key(code, down) {
+    const key = domCodeToLinux(code);
+    if (key !== undefined) this.#guest.kernel.evdev.key(key, down);
+  }
+
+  pointer({ x, y, buttons }) {
+    const input = this.#guest.kernel.evdev;
+    input.moveTo(x, y);
+    for (const [button, mask] of [[0, 1], [1, 4], [2, 2]]) {
+      input.tabletButton(domButtonToLinux(button), Boolean(buttons & mask));
+    }
+  }
+
   focus({ target = this.canvas, projectPointer = canvasPoint } = {}) {
     if (this.#closing || (target === this.#inputTarget && projectPointer === this.#projectPointer)) return;
     this.blur();

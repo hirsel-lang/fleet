@@ -1,0 +1,64 @@
+fn schema(mut d: store.Declare) -> Result[(), store.Error] {
+    Ok(())
+}
+
+type RoomHost: send {
+    config: runner.PlaceConfig[jwtbind.Grant, (), jwtbind.Grant],
+    stop: Receiver[()],
+    watch: Sender[Receiver[runner.Phase]],
+    out: Stdout,
+}
+
+fn serve_room(take host_config: RoomHost) -> Result[runner.Ended, runner.StartError] waits {
+    let RoomHost(config: take config, stop: take stop, watch: take watch, out) = take host_config
+    let ended = runner.operate(take config, take stop, result.unwrap(runner.status_root()), Some(
+        take watch))
+    if let Error(problem) = ended {
+        let mut line = string.from("media Room: ")
+        string.push(mut line, runner.start_text(problem))
+        string.push(mut line, "\n")
+        let _ = stdout.write(out, line)
+    }
+    take ended
+}
+
+fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
+    take stop: Receiver[()]) -> Result[Task[Result[runner.Ended, runner.StartError]], Exit] waits {
+    let keys = std.file.read_string_bounded(config, "jwks.json", 65536) ?=> |_| Exit(status: 2)
+    let issuer = jwtbind.issuer_defaults("fleet.harbour", "fleet.media", 3, std.jwt.allow(EdDsa))
+    let verifier = jwtbind.verifier(take issuer, Static(take keys), net, System, clock, random,
+        tasks) ?=> |_| Exit(status: 2)
+    let grants: runner.Grants[jwtbind.Grant, (), jwtbind.Grant] = runner.Grants(attempt: None,
+        call: None, claim: None, bind: Some(runner.Mint(seed: jwtbind.grant(verifier),
+        mint: media.room.mint, mint_bytes: 65536, mint_steps: runner.DEFAULT_STEPS)))
+    let mut wire = runner.wire_defaults(65536)
+    wire.n_pool = 33554432
+    wire.max_subs = 1
+    wire.socket.max_frame = 65536
+    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 12, 1, 10, 4))
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(1048576)
+    let place = runner.PlaceConfig(backing: Memory, sizes: take sizes, selection: Current(0),
+        place: code.describe(media.room.register), n_place: 1048576, on_migrate: None,
+        schema: code.describe(schema), session: take wire, max_sessions: 12, proxies: list.new(),
+        publisher_bytes: Some(4194304), listen: Tcp(media.room.address()), net, tasks, clock,
+        random, stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(code.describe(
+        media.room.bind), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)), grants: Some(take grants),
+        triggers: None, idle: None)
+    let reserve = runner.operate_bytes(place) ?=> |_| Exit(status: 3)
+    let writer = store.planned(Memory, 18446744073709551615u64, place.sizes) ?=> |_| Exit(status: 3)
+    let grant = reserve + runner.PLACE_KEEP + place.n_place + store.planned_bytes(writer) + 16777216
+    let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
+        channel.new(1)
+    let host = task.try_spawn(tasks, bytes grant, RoomHost(config: take place, stop: take stop,
+        watch: take watch, out), serve_room) ?=> |_| Exit(status: 3)
+    if let Ok(take events) = channel.receive(phases) {
+        while let Ok(phase) = channel.receive(events) {
+            if let Ready = phase {
+                return Ok(take host)
+            }
+        }
+    }
+    let _ = task.join(take host)
+    Error(Exit(status: 3))
+}
