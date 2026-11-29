@@ -23,6 +23,8 @@ const SHOTS = { flap: 'sfx-sail-flap.mp3', creak: 'sfx-hull-creak.mp3', bell: 's
 const STORE = 'fleet.audio';
 const FADE_S = 2.5;
 const OCEAN_GAIN = 0.25;
+// Music files are mastered to -16 LUFS; 0.5 puts them near -22 LUFS, under the sea and effects.
+const DEFAULTS = { muted: false, music: 0.5, effects: 0.8, track: 'auto' };
 const TOP_SPEED = 10000; // mm/s, the sailing model's ceiling
 const HARD_TURN_SPEED = 1500; // mm/s, above this the helm turns at double rate
 const CREAK_GAP_MS = 6000;
@@ -32,12 +34,12 @@ function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
     if (saved && typeof saved === 'object') {
-      const level = (v) => (typeof v === 'number' && v >= 0 && v <= 1 ? v : 0.8);
+      const level = (v, d) => (typeof v === 'number' && v >= 0 && v <= 1 ? v : d);
       const track = TRACKS.some(([k]) => k === saved.track) ? saved.track : 'auto';
-      return { muted: saved.muted === true, music: level(saved.music), effects: level(saved.effects), track };
+      return { muted: saved.muted === true, music: level(saved.music, DEFAULTS.music), effects: level(saved.effects, DEFAULTS.effects), track };
     }
   } catch {}
-  return { muted: false, music: 0.8, effects: 0.8, track: 'auto' };
+  return { ...DEFAULTS };
 }
 
 function save(settings) {
