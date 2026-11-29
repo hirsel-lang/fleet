@@ -1,0 +1,179 @@
+pkg type Error = Config | Install(boat_api.Error) | Setup | Pair(boat_api.Error)
+
+pkg type Config {
+    origin: String,
+    host: String,
+    source: String,
+    ca: Option[String],
+}
+
+type Upload: codec {
+    path: String,
+    content: String,
+}
+
+type Command: codec {
+    command: String,
+    timeoutSeconds: u64,
+}
+
+type Pairing: codec = Pair(String) | Retire(String)
+
+const HELPER: String = "/tmp/fleet-desktop.py"
+
+const CA: String = "/tmp/fleet-harbour-ca.pem"
+
+fn file(slot: u64, prefix: String, suffix: String) -> String {
+    let mut name = string.from(prefix)
+    string.push_u64(mut name, slot)
+    string.push(mut name, suffix)
+    take name
+}
+
+fn origin(dir: Dir) -> Result[(String, String), Error] waits {
+    let raw = std.file.read_string_bounded(dir, "harbour-origin", 512) ?=> |_| Config
+    let value = string.from(string.trim_ascii(raw))
+    let parsed = std.uri.parse(value) ?=> |_| Config
+    let Some(Name(span)) = parsed.host else {
+        return Error(Config)
+    }
+    if !string.starts_with(value, "https://") || parsed.userinfo != None || parsed.path.start !=
+        parsed.path.end || parsed.query != None || parsed.fragment != None {
+        return Error(Config)
+    }
+    // The only value interpolated in the guest shell command is this origin.
+    for byte in list.slice(string.as_bytes(value), 8, string.byte_len(value)) {
+        if !int.is_ascii_digit(byte) && !(byte >= b'a' && byte <= b'z') && byte != b'.' && byte !=
+            b'-' && byte != b':' {
+            return Error(Config)
+        }
+    }
+    let hostname = string.from(string.slice(value, span.start, span.end))
+    Ok((take value, take hostname))
+}
+
+fn owner(dir: Dir, hostname: String, slot: u64) -> Result[Secret, Error] waits {
+    let body = std.file.read_string_bounded(dir, file(slot, "owner-", ".jwt"), 8192) ?=> |_| Config
+    let token = string.from(string.trim_ascii(body))
+    let mut uses = string.from("tls_send(")
+    string.push(mut uses, hostname)
+    string.push(mut uses, ")")
+    Ok(secret.seal(string.into_bytes(take token), uses) ?=> |_| Config)
+}
+
+pkg fn load(dir: Dir, assets: Dir, ships: u64) -> Result[Config, Error] waits {
+    let (take url, take hostname) = origin(dir)?
+    for slot in 0u64 .. ships {
+        let _ = owner(dir, hostname, slot)?
+    }
+    let source = std.file.read_string_bounded(assets, "desktop.py", 65536) ?=> |_| Config
+    let ca: Option[String] = match std.file.read_string_bounded(dir, "harbour-ca.pem", 65536) {
+        Ok(take pem) => {
+            if !string.starts_with(pem, "-----BEGIN CERTIFICATE-----") || string.find(pem, 0,
+                "PRIVATE KEY") != None {
+                return Error(Config)
+            }
+            Some(take pem)
+        },
+        Error(ReadError(Io(NotFound))) => None,
+        Error(_) => return Error(Config),
+    }
+    Ok(Config(origin: take url, host: take hostname, source: take source, ca: take ca))
+}
+
+fn encode[T: codec](value: T) -> String {
+    let format: std.json.Format[T] = result.unwrap(std.json.interop())
+    result.unwrap(std.json.to_string(format, value))
+}
+
+fn safe_digest(text: String) -> bool {
+    if string.byte_len(text) != 64 {
+        return false
+    }
+    for byte in string.as_bytes(text) {
+        if !int.is_ascii_digit(byte) && !(byte >= b'a' && byte <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn output(reply: String) -> Result[String, Error] {
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Setup
+        let Obj(members) = doc else {
+            return Error(Setup)
+        }
+        let Some(code) = std.json.find(members, "exitCode") else {
+            return Error(Setup)
+        }
+        if std.json.as_i64(code) != Some(0i64) {
+            return Error(Setup)
+        }
+        let Some(Str(stdout)) = std.json.find(members, "stdout") else {
+            return Error(Setup)
+        }
+        let digest = string.from(string.trim_ascii(text.as_string(stdout)))
+        if !safe_digest(digest) {
+            return Error(Setup)
+        }
+        return Ok(take digest)
+    }
+}
+
+fn pairing(api: boat_api.Api, dir: Dir, url: String, hostname: String, slot: u64,
+    take action: Pairing) -> Result[(), Error] waits {
+    let secret = owner(dir, hostname, slot)?
+    let format: std.json.Format[Pairing] = result.unwrap(std.json.typed())
+    let body = result.unwrap(std.json.to_string(format, action))
+    let _ = boat_api.request_to(api.pool, api.clock, url, secret, "POST", "/harbour/boat-owner",
+        body, Some(boat_api.public_header("Origin", url)), 200, 10000) ?=> Pair
+    Ok(())
+}
+
+fn upload(api: boat_api.Api, sandbox: String, path: String, source: String) -> Result[(),
+    Error] waits {
+    let body = encode(Upload(path: string.from(path), content: string.from(source)))
+    let _ = boat_api.request(api, "PUT", boat_api.join(sandbox, "/files"), body, None,
+        200) ?=> Install
+    Ok(())
+}
+
+pkg fn install(api: boat_api.Api, dir: Dir, cfg: Config, id: String, slot: u64) -> Result[(),
+    Error] waits {
+    let sandbox = boat_api.join("/api/v1/sandboxes/", id)
+    upload(api, sandbox, HELPER, cfg.source)?
+    if let Some(pem) = view cfg.ca {
+        upload(api, sandbox, CA, pem)?
+    }
+    let mut shell = string.from(
+        "command -v ffmpeg >/dev/null || { sudo -n apt-get update -qq >/dev/null 2>&1 && sudo -n apt-get install -y -qq ffmpeg >/dev/null 2>&1; }\nexec python3 ")
+    string.push(mut shell, HELPER)
+    string.push(mut shell, " '")
+    string.push(mut shell, cfg.origin)
+    string.push(mut shell, "'")
+    if cfg.ca != None {
+        string.push(mut shell, " --ca ")
+        string.push(mut shell, CA)
+    }
+    let body = encode(Command(command: take shell, timeoutSeconds: 180))
+    let reply = boat_api.request_until(api, "POST", boat_api.join(sandbox, "/commands"), body, None,
+        200, 185000) ?=> Install
+    let digest = output(reply)?
+    let mut record = host.open(dir, file(slot, "guest-", ".digest"), Write) ?=> |_| Setup
+    host.write(mut record, string.as_bytes(digest)) ?=> |_| Setup
+    host.sync(mut record) ?=> |_| Setup
+    host.close(take record) ?=> |_| Setup
+    host.sync_dir(dir) ?=> |_| Setup
+    pairing(api, dir, cfg.origin, cfg.host, slot, Pair(take digest))
+}
+
+pkg fn retire(api: boat_api.Api, dir: Dir, slot: u64) -> Result[(), Error] waits {
+    let digest = match std.file.read_string_bounded(dir, file(slot, "guest-", ".digest"), 64) {
+        Ok(take value) => take value,
+        Error(ReadError(Io(NotFound))) => return Ok(()),
+        Error(_) => return Error(Config),
+    }
+    let (take url, take hostname) = origin(dir)?
+    pairing(api, dir, url, hostname, slot, Retire(take digest))
+}

@@ -7,6 +7,7 @@ type BrowserSite: send {
     auth: ocean.agents.Params,
     origin: String,
     media: Sender[media.seats.Call],
+    boats: Sender[BoatCall],
 }
 
 fn mount_session(mut routes: std.router.Builder[Harbour]) {
@@ -94,6 +95,14 @@ fn captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Princip
     let Some(site) = view state.browser else {
         return Error(503)
     }
+    let token = browser_token(req, site)?
+    let Some(who) = ocean.agents.verify(Some(take token), site.auth) else {
+        return Error(401)
+    }
+    Ok(take who)
+}
+
+fn browser_token(req: std.http.Request, site: BrowserSite) -> Result[String, u16] {
     let Some(origin) = std.http.field(req, b"origin") else {
         return Error(403)
     }
@@ -111,10 +120,7 @@ fn captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Princip
         auth)))) else {
         return Error(401)
     }
-    let Some(who) = ocean.agents.verify(Some(take token), site.auth) else {
-        return Error(401)
-    }
-    Ok(take who)
+    Ok(take token)
 }
 
 fn read_packet(req: std.http.Request, mut out: std.http.Responder, limit: u64) -> Result[Bytes,
@@ -171,19 +177,26 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
             _ => 503,
         }, b"", false)?)),
     }
-    let (reply, response_from): (Sender[Result[media.seats.State, u16]], Receiver[Result[
-        media.seats.State, u16]]) = channel.new(1)
-    if let Error(_) = channel.try_send(site.media, media.seats.Call(image: media.seats.policy(
-        image), action: Exchange(take request, limit, take reply))) {
-        return Ok(Reply(std.http.response(503, b"", false)?))
-    }
-    let answer = match channel.receive(response_from) {
-        Ok(Ok(take s)) => take s,
-        Ok(Error(status)) => return Ok(Reply(std.http.response(status, b"", false)?)),
-        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
+    let answer = match exchange_media(site.media, image, take request, limit) {
+        Ok(take s) => take s,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
     }
     let wire: std.json.Format[media.seats.State] = result.unwrap(std.json.typed())
     let mut response = result.unwrap(std.http.response_typed(200, wire, answer))
     std.http.header(mut response, b"Cache-Control", b"no-store")?
     Ok(Reply(take response))
+}
+
+fn exchange_media(to: Sender[media.seats.Call], image: ocean.world.Snapshot,
+    take request: media.seats.Request, limit: u8) -> Result[media.seats.State, u16] waits {
+    let (reply, response_from): (Sender[Result[media.seats.State, u16]], Receiver[Result[
+        media.seats.State, u16]]) = channel.new(1)
+    if let Error(_) = channel.try_send(to, media.seats.Call(image: media.seats.policy(image),
+        action: Exchange(take request, limit, take reply))) {
+        return Error(503)
+    }
+    match channel.receive(response_from) {
+        Ok(take answer) => take answer,
+        Error(_) => Error(503),
+    }
 }

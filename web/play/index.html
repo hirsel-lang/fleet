@@ -5,7 +5,7 @@
 <aside aria-label="Captain's log"><h1>Invite harbour</h1>
 <form id="join"><label>Captain invite <input id="ticket" type="password" required autocomplete="off"></label>
 <label>Guest <select id="disk"><option value="persistent">My disk</option>
-<option value="disposable">Disposable disk for handover</option><option value="none">Spectate without a guest</option></select></label>
+<option value="disposable">Disposable disk for handover</option><option value="boat">My Boat desktop</option><option value="none">Spectate without a guest</option></select></label>
 <button>Enter harbour</button></form><p id="status" role="status"></p>
 <div id="aboard" hidden><div class="row"><button id="moor">Moor</button><button id="cast">Cast off</button>
 <button id="anchor">Weigh anchor</button></div>
@@ -14,6 +14,7 @@
 <div class="row"><label>Display <select id="sail-workload">
 <option value="glimmer">Glimmer Meadow</option><option value="terminal">Framebuffer terminal</option>
 <option value="scroll">Scrolling text</option></select></label><button id="run-vm" disabled>Run</button></div>
+<button id="boat-focus" hidden>Control my Boat desktop</button>
 <p id="guest" role="status"></p><div class="row"><select id="nearby" aria-label="Nearby sails"></select>
 <button id="watch" disabled>Watch</button><button id="hide" disabled>Hide</button></div>
 <div class="row"><button id="stage" disabled>Show on stage</button><button id="watch-stage" disabled>Watch stage</button>

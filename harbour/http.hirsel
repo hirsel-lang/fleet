@@ -101,6 +101,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let mut routes: std.router.Builder[Harbour] = std.router.builder()
     mount_routes(mut routes)
     mount_session(mut routes)
+    mount_boats(mut routes)
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
     let mut cfg = std.http.defaults()

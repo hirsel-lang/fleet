@@ -2,7 +2,8 @@ const USAGE: String = "usage: captain armada --ships N | captain attach ID | cap
 
 type Command = Armada(u64) | Attach(String) | Down
 
-type Error = Usage(String) | UpUnavailable | Api(boat_api.Error) | State(journal.Error) | Output
+type Error = Usage(String) | UpUnavailable | Api(boat_api.Error) | State(journal.Error) | Desktop(
+    guest.Error) | Output
 
 fn command(argv: Args) -> Result[Command, Error] {
     let Some(name) = args.get(argv, 0) else {
@@ -111,8 +112,8 @@ fn receipt(out: Stdout, state: journal.Journal) -> Result[(), Error] waits {
     Ok(())
 }
 
-fn provision(dir: Dir, api: boat_api.Api, random: Random, mut state: journal.Journal, ships: u64) ->
-    Result[(), Error] waits {
+fn provision(dir: Dir, api: boat_api.Api, random: Random, mut state: journal.Journal, ships: u64,
+    cfg: guest.Config) -> Result[(), Error] waits {
     let mut slot = 0u64
     while slot < ships {
         let create = plan(state.run.id, slot, random)
@@ -133,6 +134,7 @@ fn provision(dir: Dir, api: boat_api.Api, random: Random, mut state: journal.Jou
         state.run.entries[slot].phase = Owned(clone(id))
         journal.save(dir, state) ?=> State
         boat_api.await_ready(api, id) ?=> Api
+        guest.install(api, dir, cfg, id, slot) ?=> Desktop
         slot = slot + 1
     }
     Ok(())
@@ -184,6 +186,9 @@ fn down(dir: Dir, api: boat_api.Api, mut state: journal.Journal) -> Result[(), E
     }
     let mut result: Result[(), Error] = Ok(())
     for index in 0u64 .. count {
+        if let Error(e) = guest.retire(api, dir, state.run.entries[index].plan.slot) {
+            result = Error(Desktop(e))
+        }
         if let Error(e) = delete_owned(dir, api, mut state, index) {
             result = Error(e)
         }
@@ -192,10 +197,11 @@ fn down(dir: Dir, api: boat_api.Api, mut state: journal.Journal) -> Result[(), E
 }
 
 fn armada(dir: Dir, api: boat_api.Api, random: Random, mut state: journal.Journal, ships: u64,
-    out: Stdout) -> Result[(), Error] waits {
+    assets: Dir, out: Stdout) -> Result[(), Error] waits {
     if state.run.id != "" {
         return Error(State(AlreadyStarted))
     }
+    let cfg = guest.load(dir, assets, ships) ?=> Desktop
     let estimated_price = boat_api.preflight(api, ships) ?=> Api
     let mut estimate = string.from("VM time at the full TTL before included credit: $")
     std.float.push_fixed64(mut estimate, estimated_price, 3)
@@ -203,7 +209,7 @@ fn armada(dir: Dir, api: boat_api.Api, random: Random, mut state: journal.Journa
     stdout.write(out, estimate) ?=> |_| Output
     state.run = journal.Run(id: identifier(random), account: boat_api.account(api) ?=> Api,
         wallet: string.from(boat_api.WALLET), intended: ships, entries: list.new())
-    let outcome = provision(dir, api, random, mut state, ships)
+    let outcome = provision(dir, api, random, mut state, ships, cfg)
     if let Error(_) = outcome {
         let cleanup = down(dir, api, mut state)
         receipt(out, state)?
@@ -239,11 +245,11 @@ fn attach(dir: Dir, api: boat_api.Api, mut state: journal.Journal, id: String) -
     Ok(())
 }
 
-fn dispatch(dir: Dir, api: boat_api.Api, random: Random, cmd: Command, out: Stdout) -> Result[(),
-    Error] waits {
+fn dispatch(dir: Dir, assets: Dir, api: boat_api.Api, random: Random, cmd: Command, out: Stdout) ->
+    Result[(), Error] waits {
     let mut state = journal.read(dir) ?=> State
     match cmd {
-        Armada(ships) => armada(dir, api, random, mut state, ships, out),
+        Armada(ships) => armada(dir, api, random, mut state, ships, assets, out),
         Attach(id) => {
             attach(dir, api, mut state, id)?
             receipt(out, state)
@@ -256,19 +262,19 @@ fn dispatch(dir: Dir, api: boat_api.Api, random: Random, cmd: Command, out: Stdo
     }
 }
 
-fn launch_at(argv: Args, boat: Secret, dir: Dir, n: Net, c: Clock, r: Random, tasks: Tasks,
-    out: Stdout, origin: String) -> Result[(), Error] waits {
+fn launch_at(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Clock, r: Random,
+    tasks: Tasks, out: Stdout, origin: String) -> Result[(), Error] waits {
     let cmd = command(argv)?
     let lock = journal.lock(dir) ?=> State
     let pool = boat_api.connect(n, c, tasks) ?=> Api
-    let api = boat_api.Api(client: std.http_client.handle(pool), origin: string.from(origin),
-        clock: c, token: secret.share(boat))
-    let outcome = dispatch(dir, api, r, cmd, out)
+    let api = boat_api.Api(pool: take pool, origin: string.from(origin), clock: c,
+        token: secret.share(boat))
+    let outcome = dispatch(dir, assets, api, r, cmd, out)
     host.close(take lock) ?=> |_| State(Io)
     outcome
 }
 
-pub fn main(argv: Args, boat: Secret, dir: Dir, n: Net, c: Clock, r: Random, tasks: Tasks,
-    out: Stdout) -> Result[(), Error] waits {
-    launch_at(argv, boat, dir, n, c, r, tasks, out, "https://boat.dev")
+pub fn main(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Clock, r: Random,
+    tasks: Tasks, out: Stdout) -> Result[(), Error] waits {
+    launch_at(argv, boat, dir, assets, n, c, r, tasks, out, "https://boat.dev")
 }

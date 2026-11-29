@@ -14,6 +14,8 @@ import threading
 
 TOKEN = "fixture-only-credential"
 REDACTED = "fixture-only-viewer-url"
+OWNER = "fixture-only-owner-credential"
+DIGEST = "d" * 64
 OWNED = "bx_23456789"
 BORROWED = "bx_98765432"
 OPERATION = "bdop_" + "a" * 32
@@ -59,8 +61,39 @@ class Boat(BaseHTTPRequestHandler):
         else:
             self.send_json(403, {"error": "api_key_sandbox_forbidden", "details": REDACTED})
 
-    def do_POST(self):
+    def do_PUT(self):
         self.authorized()
+        assert self.path == f"/api/v1/sandboxes/{OWNED}/files"
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert self.server.readiness_seen
+        assert payload == {"path": "/tmp/fleet-desktop.py",
+                           "content": (SOURCE.parent / "guest/desktop.py").read_text()}
+        self.server.uploaded = True
+        self.send_json(200, {"ok": True})
+
+    def do_POST(self):
+        if self.path == "/harbour/boat-owner":
+            assert self.headers.get("Authorization") == f"Bearer {OWNER}"
+            assert self.headers.get("Origin") == f"https://localhost:{self.server.server_port}"
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if payload == {"Pair": DIGEST}:
+                assert self.server.started
+                assert (self.server.state / "guest-0.digest").read_text() == DIGEST
+                self.server.paired = True
+            else:
+                assert payload == {"Retire": DIGEST}
+                self.server.paired = False
+            self.send_json(200, {"paired": self.server.paired})
+            return
+        self.authorized()
+        if self.path == f"/api/v1/sandboxes/{OWNED}/commands":
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            assert self.server.uploaded
+            assert TOKEN.encode() not in body and OWNER.encode() not in body
+            assert b"exec python3 /tmp/fleet-desktop.py " in body
+            self.server.started = True
+            self.send_json(200, {"exitCode": 0, "stdout": DIGEST + "\n"})
+            return
         assert self.path == "/api/v1/sandboxes?org=personal"
         body = self.rfile.read(int(self.headers["Content-Length"]))
         key = self.headers["Idempotency-Key"].encode()
@@ -90,6 +123,7 @@ class Boat(BaseHTTPRequestHandler):
         self.authorized()
         assert self.path == f"/api/v1/sandboxes/{OWNED}"
         assert self.headers["X-Ascii-Confirm-Delete"] == OWNED
+        assert not self.server.paired
         self.send_operation(202, "pending")
 
 
@@ -131,22 +165,27 @@ def run(hirsel, root):
         server.readiness_seen = False
         server.refuse_create = False
         server.deletion_status = "blocked"
+        server.paired = False
+        server.uploaded = False
+        server.started = False
         port = server.server_port
-        for name in ("main.hirsel", "boat.hirsel", "journal.hirsel"):
+        (state / "harbour-origin").write_text(f"https://localhost:{port}")
+        (state / "owner-0.jwt").write_text(OWNER)
+        for name in ("main.hirsel", "boat.hirsel", "journal.hirsel", "guest.hirsel"):
             shutil.copyfile(SOURCE / name, package / name)
         manifest = (SOURCE / "hirsel.hcfg").read_text()
         manifest = manifest.replace('("main.hirsel", "main")',
                                     '("main.hirsel", "main"), ("fixture.hirsel", "main")')
         (package / "hirsel.hcfg").write_text(manifest)
         (package / "fixture.hirsel").write_text(f"""
-pub fn loopback(argv: Args, boat: Secret, dir: Dir, n: Net, c: Clock, r: Random,
+pub fn loopback(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Clock, r: Random,
     tasks: Tasks, out: Stdout) -> Result[(), Error] waits {{
-    launch_at(argv, boat, dir, n, c, r, tasks, out, "https://localhost:{port}")
+    launch_at(argv, boat, dir, assets, n, c, r, tasks, out, "https://localhost:{port}")
 }}
 """)
         executable = root / "captain"
         subprocess.run([hirsel, "build", package, "--entry", "hirsel.ai/fleet/captain@1/main/loopback",
-                        "--dir", state,
+                        "--dir", state, "--dir", SOURCE.parent / "guest",
                         "--grant", f"Net=Resolve localhost;Connect 127.0.0.1/32 {port}-{port};Tls localhost {port}-{port} System",
                         "--grant", "Clock", "--grant", "Random", "--grant", "Tasks",
                         "--grant", "Stdout", "--grant", f"Secret:boat=file:{token} to localhost",
@@ -157,7 +196,7 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, n: Net, c: Clock, r: Random,
         def launch(*args, ok=True):
             result = subprocess.run([executable, *args], env=env, capture_output=True, text=True)
             output = result.stdout + result.stderr
-            assert TOKEN not in output and REDACTED not in output, "launcher disclosed fixture data"
+            assert TOKEN not in output and OWNER not in output and REDACTED not in output, "launcher disclosed fixture data"
             assert (result.returncode == 0) == ok, (args, output)
             return output
 
@@ -170,13 +209,15 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, n: Net, c: Clock, r: Random,
             refused = launch("attach", "bx_aaaaaaaa", ok=False)
             assert "Http(403)" in refused
             assert f"owned {OWNED}" in launch("armada", "--ships", "1")
+            assert server.paired, "launcher returned before guest pairing"
             first = launch("down", ok=False)
             assert "DeleteBlocked" in first and "deleted 0" in first
             server.deletion_status = "completed"
             assert "deleted 1" in launch("down")
             deletes = [path for method, path in server.requests if method == "DELETE"]
             assert deletes == [f"/api/v1/sandboxes/{OWNED}"], deletes
-            posts = [path for method, path in server.requests if method == "POST"]
+            posts = [path for method, path in server.requests if method == "POST"
+                     and path == "/api/v1/sandboxes?org=personal"]
             assert len(posts) == 2, posts
 
             (state / "captain-v1.journal").unlink()

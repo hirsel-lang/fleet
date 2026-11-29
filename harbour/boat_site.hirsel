@@ -1,0 +1,315 @@
+// The guest proves possession of an ephemeral ticket. Only its digest and the
+// authenticated owner's current generation take part in the pairing.
+type BoatEvent: codec + send = Key(u16, bool) | Pointer(u16, u16, u8) | Release
+
+type BoatOwner: codec + send = Pair(String) | Drive(ocean.world.Member, List[BoatEvent]) | Retire(
+    String) | Status
+
+type BoatOwnerState: codec + send {
+    paired: bool,
+}
+
+type BoatStroke: codec + send {
+    sequence: u64,
+    event: BoatEvent,
+}
+
+type BoatGuest: codec + send {
+    admission: u64,
+    ack: u64,
+    action: media.seats.Action,
+}
+
+type BoatGuestState: codec + send {
+    media: media.seats.State,
+    reset: bool,
+    floor: u64,
+    events: List[BoatStroke],
+}
+
+type BoatTicket {
+    digest: Bytes,
+    member: ocean.world.Member,
+    principal: ocean.agents.Principal,
+    expiry: u64,
+    admission: u64,
+    sequence: u64,
+    input_until: u64,
+    events: List[BoatStroke],
+}
+
+type BoatCall: send = Owner(ocean.agents.Principal, ocean.world.Member, BoatOwner, Sender[Result[
+    BoatOwnerState, u16]]) | Guest(Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]])
+
+type BoatService: send {
+    clock: Clock,
+    media: Sender[media.seats.Call],
+    calls: Receiver[BoatCall],
+}
+
+fn boat_digest(text: String) -> Option[Bytes] {
+    if string.byte_len(text) != 64 {
+        return None
+    }
+    std.hex.decode(string.as_bytes(text))
+}
+
+fn boat_owner(mut tickets: List[BoatTicket], now: u64, take principal: ocean.agents.Principal,
+    member: ocean.world.Member, take command: BoatOwner) -> Result[BoatOwnerState, u16] {
+    let mut current: Option[u64] = None
+    for i in 0u64 .. list.len(tickets) {
+        if tickets[i].member == member {
+            current = Some(i)
+        }
+    }
+    match take command {
+        Pair(hash) => {
+            let Some(take digest) = boat_digest(hash) else {
+                return Error(422)
+            }
+            for ticket in tickets {
+                if std.hmac.equal(ticket.digest, digest) {
+                    return Error(409)
+                }
+            }
+            if current != None {
+                return Error(409)
+            }
+            if list.len(tickets) >= 12 {
+                return Error(429)
+            }
+            list.push(mut tickets, BoatTicket(digest: take digest, member,
+                principal: take principal, expiry: now + 600000000000, admission: 0, sequence: 0,
+                input_until: 0, events: list.new()))
+        },
+        Drive(target, take batch) => {
+            if member != target {
+                return Error(403)
+            }
+            let Some(i) = current else {
+                return Error(409)
+            }
+            if tickets[i].member != member || tickets[i].admission == 0 {
+                return Error(409)
+            }
+            if list.len(batch) > 16 {
+                return Error(422)
+            }
+            for event in batch {
+                match event {
+                    Key(code, _) if code == 0 || code > 247 => return Error(422),
+                    Pointer(_, _, buttons) if buttons > 7 => return Error(422),
+                    _ => {},
+                }
+            }
+            if now >= tickets[i].input_until {
+                list.clear(mut tickets[i].events)
+            }
+            if list.len(tickets[i].events) + list.len(batch) > 64 {
+                tickets[i].input_until = 0
+                list.clear(mut tickets[i].events)
+                return Error(429)
+            }
+            for event in batch {
+                tickets[i].sequence += 1
+                let sequence = tickets[i].sequence
+                list.push(mut tickets[i].events, BoatStroke(sequence, event: clone(event)))
+            }
+            tickets[i].input_until = now + 1500000000
+        },
+        Retire(hash) => {
+            let Some(digest) = boat_digest(hash) else {
+                return Error(422)
+            }
+            if let Some(i) = current {
+                if !std.hmac.equal(tickets[i].digest, digest) {
+                    return Error(403)
+                }
+                let _ = list.remove(mut tickets, i)
+            }
+            return Ok(BoatOwnerState(paired: false))
+        },
+        Status => {
+            let paired = match current {
+                Some(i) => tickets[i].member == member && tickets[i].admission != 0,
+                None => false
+            }
+            return Ok(BoatOwnerState(paired))
+        },
+    }
+    Ok(BoatOwnerState(paired: true))
+}
+
+fn boat_guest(mut tickets: List[BoatTicket], service: BoatService, now: u64, digest: Bytes,
+    take packet: BoatGuest) -> Result[BoatGuestState, u16] waits {
+    let mut current: Option[u64] = None
+    for i in 0u64 .. list.len(tickets) {
+        if std.hmac.equal(tickets[i].digest, digest) {
+            current = Some(i)
+        }
+    }
+    let Some(i) = current else {
+        return Error(404)
+    }
+    let BoatGuest(admission: admission, ack: ack, action: take action) = take packet
+    let leaving = match view action {
+        Join(true, Desktop) if admission == 0 && tickets[i].admission == 0 => false,
+        Offer(_) if admission != 0 && admission == tickets[i].admission => false,
+        Pulse(requested) if list.len(requested) == 0 && admission != 0 && admission ==
+            tickets[i].admission => false,
+        Leave if admission != 0 && admission == tickets[i].admission => true,
+        _ => return Error(403),
+    }
+    if ack > tickets[i].sequence {
+        return Error(422)
+    }
+    let member = tickets[i].member
+    let image = match ocean.agents.submit(tickets[i].principal, Observe(Some(member.generation))) {
+        Ok(take snapshot) if snapshot.ship == member.ship => take snapshot,
+        Error(Stale) => {
+            let _ = list.remove(mut tickets, i)
+            return Error(409)
+        },
+        _ => return Error(503),
+    }
+    let mut state = exchange_media(service.media, image, media.seats.Request(
+        generation: member.generation, admission: admission, action: take action), 0)?
+    list.clear(mut state.sails)
+    state.stage = None
+    if leaving {
+        let _ = list.remove(mut tickets, i)
+        return Ok(BoatGuestState(media: take state, reset: true, floor: ack, events: list.new()))
+    }
+    tickets[i].admission = state.admission
+    let reset = now >= tickets[i].input_until
+    while list.len(tickets[i].events) != 0 && (reset || tickets[i].events[0].sequence <= ack) {
+        let _ = list.remove(mut tickets[i].events, 0)
+    }
+    let floor = if list.len(tickets[i].events) == 0 {
+        tickets[i].sequence
+    } else {
+        tickets[i].events[0].sequence - 1
+    }
+    Ok(BoatGuestState(media: take state, reset: reset || ack < floor, floor, events: clone(
+        tickets[i].events)))
+}
+
+fn serve_boats(take service: BoatService) waits {
+    let mut tickets: List[BoatTicket] = list.new()
+    while let Ok(take call) = channel.receive(service.calls) {
+        let now = host.mono_ns(service.clock)
+        let mut i = list.len(tickets)
+        while i > 0 {
+            i -= 1
+            if now >= tickets[i].expiry {
+                let _ = list.remove(mut tickets, i)
+            }
+        }
+        match take call {
+            Owner(take who, member, take command, take reply) => {
+                let answer = boat_owner(mut tickets, now, take who, member, take command)
+                let _ = channel.try_send(reply, take answer)
+            },
+            Guest(take digest, take packet, take reply) => {
+                let answer = boat_guest(mut tickets, service, now, digest, take packet)
+                let _ = channel.try_send(reply, take answer)
+            },
+        }
+    }
+}
+
+fn mount_boats(mut routes: std.router.Builder[Harbour]) {
+    result.unwrap(std.router.add(mut routes, "POST", "/harbour/boat-owner", std.router.Route(
+        handler: owner_request, body_max: Some(4096), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/harbour/boat-guest", std.router.Route(
+        handler: guest_request, body_max: Some(40960), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+}
+
+fn boat_reply[T: codec](take answer: Result[T, u16]) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    match take answer {
+        Error(status) => Ok(Reply(std.http.response(status, b"", false)?)),
+        Ok(take value) => {
+            let format: std.json.Format[T] = result.unwrap(std.json.typed())
+            let mut reply = result.unwrap(std.http.response_typed(200, format, value))
+            std.http.header(mut reply, b"Cache-Control", b"no-store")?
+            Ok(Reply(take reply))
+        },
+    }
+}
+
+fn owner_request(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let who = match captain(req, state) {
+        Ok(take p) => take p,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
+    }
+    let Some(site) = view state.browser else {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    let data = match read_packet(req, mut out, 4096) {
+        Ok(take d) => take d,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", true)?)),
+    }
+    let wire: std.json.Format[BoatOwner] = result.unwrap(std.json.typed())
+    let Ok(take command) = std.json.decode_typed(wire, take data, 4096) else {
+        return Ok(Reply(std.http.response(400, b"", false)?))
+    }
+    let observation: ocean.agents.Operation = match view command {
+        Drive(target, _) => Observe(Some(target.generation)),
+        _ => Observe(None),
+    }
+    let image = match ocean.agents.submit(who, take observation) {
+        Ok(take i) => take i,
+        Error(Stale) => return Ok(Reply(std.http.response(403, b"", false)?)),
+        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+    let member = ocean.world.Member(ship: image.ship, generation: image.generation)
+    let (to, from): (Sender[Result[BoatOwnerState, u16]], Receiver[Result[BoatOwnerState, u16]]) =
+        channel.new(1)
+    if let Error(_) = channel.try_send(site.boats, Owner(take who, member, take command, take to)) {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    match channel.receive(from) {
+        Ok(take answer) => boat_reply(take answer),
+        Error(_) => Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+}
+
+fn guest_request(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = view state.browser else {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    let token = match browser_token(req, site) {
+        Ok(take value) => take value,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
+    }
+    if let None = boat_digest(token) {
+        return Ok(Reply(std.http.response(401, b"", false)?))
+    }
+    let mut digest: Bytes = list.with_capacity(32)
+    let hash = std.sha256.hash(string.as_bytes(token))
+    for i in 0u64 .. 32u64 {
+        list.push(mut digest, hash[i])
+    }
+    let data = match read_packet(req, mut out, 40960) {
+        Ok(take d) => take d,
+        Error(status) => return Ok(Reply(std.http.response(status, b"", true)?)),
+    }
+    let wire: std.json.Format[BoatGuest] = result.unwrap(std.json.typed())
+    let Ok(take packet) = std.json.decode_typed(wire, take data, 40960) else {
+        return Ok(Reply(std.http.response(400, b"", false)?))
+    }
+    let (to, from): (Sender[Result[BoatGuestState, u16]], Receiver[Result[BoatGuestState, u16]]) =
+        channel.new(1)
+    if let Error(_) = channel.try_send(site.boats, Guest(take digest, take packet, take to)) {
+        return Ok(Reply(std.http.response(503, b"", false)?))
+    }
+    match channel.receive(from) {
+        Ok(take answer) => boat_reply(take answer),
+        Error(_) => Ok(Reply(std.http.response(503, b"", false)?)),
+    }
+}

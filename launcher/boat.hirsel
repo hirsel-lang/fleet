@@ -8,7 +8,7 @@ pkg type Error = Pool | Network(std.http_client.FetchError) | Http(u16) | Respon
     | ReadyDeadline | SandboxStopped | DeleteDeadline | DeleteBlocked | WrongAccount
 
 pkg type Api {
-    client: std.http_client.Client,
+    pool: std.http_client.Pool,
     origin: String,
     clock: Clock,
     token: Secret,
@@ -28,16 +28,28 @@ pkg fn join(prefix: String, suffix: String) -> String {
     take result
 }
 
-fn public_header(name: String, value: String) -> std.http_client.Header {
+pkg fn public_header(name: String, value: String) -> std.http_client.Header {
     std.http_client.Header(name: string.from(name), value: Public(string.into_bytes(string.from(
         value))))
 }
 
-fn request(api: Api, method: String, target: String, body: String, take extra: Option[
+pkg fn request(api: Api, method: String, target: String, body: String, take extra: Option[
     std.http_client.Header], expected: u16) -> Result[String, Error] waits {
+    request_until(api, method, target, body, take extra, expected, 10000)
+}
+
+pkg fn request_until(api: Api, method: String, target: String, body: String, take extra: Option[
+    std.http_client.Header], expected: u16, ms: u64) -> Result[String, Error] waits {
+    request_to(api.pool, api.clock, api.origin, api.token, method, target, body, take extra,
+        expected, ms)
+}
+
+pkg fn request_to(pool: std.http_client.Pool, clock: Clock, origin: String, token: Secret,
+    method: String, target: String, body: String, take extra: Option[std.http_client.Header],
+    expected: u16, ms: u64) -> Result[String, Error] waits {
     let mut headers: List[std.http_client.Header] = list.new()
     list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
-        string.into_bytes("Bearer "), secret.share(api.token))))
+        string.into_bytes("Bearer "), secret.share(token))))
     if let Some(take header) = take extra {
         list.push(mut headers, take header)
     }
@@ -46,11 +58,11 @@ fn request(api: Api, method: String, target: String, body: String, take extra: O
         list.push(mut headers, public_header("Content-Type", "application/json"))
         list.push(mut segments, Plain(string.into_bytes(string.from(body))))
     }
-    let req = std.http_client.Fetch(method: string.from(method), url: join(api.origin, target),
+    let req = std.http_client.Fetch(method: string.from(method), url: join(origin, target),
         headers: take headers, body: take segments)
     let mut reply: Bytes = list.new()
-    let head = std.http_client.fetch_all(api.client, take req, mut reply,
-        std.clock.deadline_after_ms(host.mono_ns(api.clock), 10000)) ?=> Network
+    let head = std.http_client.fetch_all(std.http_client.handle(pool), take req, mut reply,
+        std.clock.deadline_after_ms(host.mono_ns(clock), ms)) ?=> Network
     let status = std.http_client.status(head)
     if status != expected {
         return Error(Http(status))

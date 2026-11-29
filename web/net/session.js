@@ -143,6 +143,14 @@ export class HarbourSession {
     return reply;
   }
 
+  async boat(action) {
+    const link = this.link;
+    if (!link?.generation) throw new Error('Harbour disconnected');
+    const reply = await post(new URL('boat-owner', this.url), link, action);
+    if (this.link !== link) throw new Error('Retired harbour session');
+    return reply;
+  }
+
   async close() {
     const link = this.detach();
     if (link?.generation) {

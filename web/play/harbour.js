@@ -2,13 +2,14 @@ import { HarbourSession } from '../net/session.js';
 import { SailMedia, sameSail } from '../net/media.js';
 import { createHarbourView } from '../game/harbour.js';
 import { RaftControl } from './raft.js';
+import { BoatControl } from './boat.js';
 import { SailVm } from '../vm/sail.js';
 
 const el = id => document.getElementById(id);
 const view = createHarbourView(el('water'), { hudRoot: el('harbour') });
 const canvas = document.createElement('canvas');
 let session, media, vm, ship, display = false, publishing = false;
-let raft, registered = null;
+let raft, boat, registered = null;
 let helm, sent, course, trimRate = 0, busy = false, timer;
 const status = text => { el('status').textContent = text; };
 const error = e => status(e.message);
@@ -167,6 +168,16 @@ el('moor').onclick = async () => {
 };
 el('cast').onclick = () => session.intent('CastOff').catch(error);
 el('anchor').onclick = () => { helm.anchored = !helm.anchored; };
+el('boat-focus').onclick = async () => {
+  try {
+    if (!(await session.boat('Status')).paired) throw Error('Your Boat desktop is offline');
+    view.focusSail(ship);
+    boat?.focus(true);
+  } catch (e) { error(e); }
+};
+view.onFocusChange(({ shipId, focused }) => {
+  if (shipId === ship) boat?.focus(focused);
+});
 view.onIntent(it => {
   if (!session?.link || !helm) return;
   switch (it.kind) {
@@ -180,6 +191,7 @@ view.onIntent(it => {
     case 'sail-pointer':
     case 'sail-release-all':
       if (it.shipId !== ship) { raft?.input(it); break; }
+      if (boat) { boat.input(it); break; }
       if (raft?.publisher && raft.active) void raft.release('local takeover');
       if (it.kind === 'sail-key' && display && it.shipId === ship) vm?.key(it.code, it.down);
       if (it.kind === 'sail-pointer' && display) vm?.pointer(it);
@@ -214,6 +226,7 @@ async function tick() {
 el('reconnect').onclick = () => {
   clearInterval(timer);
   raft?.stop('generation changed');
+  boat?.focus(false);
   media?.close('Harbour reconnecting');
   session?.detach();
   el('join').requestSubmit();
@@ -232,6 +245,7 @@ el('join').onsubmit = async event => {
       onFrame: frame => { media?.reconcile(frame.social); raft?.receive(frame); socialState(); },
       onError: e => {
         raft?.stop('disconnected');
+        boat?.focus(false);
         media?.close('Harbour disconnected'); clearInterval(timer); vm?.releaseAll();
         el('join').hidden = false; el('aboard').hidden = true; error(e);
       } });
@@ -240,23 +254,37 @@ el('join').onsubmit = async event => {
     const initial = session.prediction.current;
     const prior = ship;
     ship = initial.ship;
-    if ((prior !== ship || el('disk').value === 'none' || vm?.disposable !== (el('disk').value === 'disposable')) && vm) { await vm.close(); view.setSailSource(prior, null); vm = null; }
+    const backend = el('disk').value;
+    const local = backend === 'persistent' || backend === 'disposable';
+    boat = backend === 'boat' ? new BoatControl(session, initial, error) : null;
+    el('boat-focus').hidden = !boat;
+    el('rejoin').disabled = Boolean(boat);
+    el('run-vm').disabled = !local;
+
+    if ((prior !== ship || !local || vm?.disposable !== (el('disk').value === 'disposable')) && vm) { await vm.close(); view.setSailSource(prior, null); vm = null; }
     helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
     sent = JSON.stringify(helm);
     el('join').hidden = true; el('aboard').hidden = false;
     status(initial.captains.find(c => c.ship === ship).name);
     await tick(); timer = setInterval(() => void tick().catch(error), 100);
-    void openMedia(false).catch(error);
-    if (el('disk').value !== 'none') await changeDisplay(() => runDisplay(el('sail-workload').value));
+    if (!boat) void openMedia(false).catch(error);
+    if (local) await changeDisplay(() => runDisplay(el('sail-workload').value));
   } catch (e) { error(e); }
   finally { el('join').querySelector('button').disabled = false; }
 };
-window.addEventListener('blur', () => { void raft?.release('window blurred'); });
+window.addEventListener('blur', () => {
+  boat?.focus(false);
+  void raft?.release('window blurred');
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) void raft?.release('page hidden');
+  if (document.hidden) {
+    boat?.focus(false);
+    void raft?.release('page hidden');
+  }
 });
 window.addEventListener('pagehide', () => {
   raft?.stop('page closed');
+  boat?.focus(false);
   clearInterval(timer); media?.close(); void vm?.close().catch(() => {});
   void session?.close().catch(() => {}); view.dispose();
 }, { once: true });
