@@ -8,6 +8,18 @@ source = "member:harbour"
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/fleet/sailing@1"
+version = "1.0.0"
+source = "member:sim"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/sailing_trace@1"
+version = "1.0.0"
+source = "member:sim/trace"
+edges = ["hirsel.ai/fleet/sailing@1", "std@1"]
+
+[[package]]
 id = "std@1"
 source = "toolchain"
 edges = []

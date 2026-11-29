@@ -1,0 +1,213 @@
+// Positions are millimetres, speed is mm/s, heading is degrees from +x toward +z.
+// Every hull in a tick samples the same previous image, including neighbours.
+pub type Hull: codec + send {
+    id: u32,
+    x: i32,
+    z: i32,
+    heading: i32,
+    speed: i32,
+}
+
+pub type Helm: codec + send {
+    turn: i32,
+    sheet: i32,
+    anchored: bool,
+}
+
+pub type Wind: codec + send {
+    from: i32,
+    strength: i32,
+}
+
+pub type Point: codec + send {
+    x: i32,
+    z: i32,
+}
+
+pub type Formation: codec + send = Line | Vee | Grid
+
+fn clamp(value: i32, low: i32, high: i32) -> i32 {
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+fn degrees(value: i32) -> i32 {
+    (value % 360 + 360) % 360
+}
+
+// Bhaskara's sine approximation in thousandths. The largest product is 129600000.
+fn sine(angle: i32) -> i32 {
+    let a = degrees(angle)
+    let x = a % 180
+    let product = x * (180 - x)
+    let magnitude = 16000 * product / (40500 - product) / 4
+    if a >= 180 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+fn gust(seed: u64, period: u64) -> Wind {
+    let mut rng = std.rand.new(seed, period)
+    Wind(from: int.narrow(std.rand.below(mut rng, 41)), strength: 850i32 + int.narrow(
+        std.rand.below(mut rng, 151)))
+}
+
+pub fn weather(seed: u64, tick: u64) -> Wind {
+    let period = tick / 150
+    let phase: i32 = int.narrow(tick % 150)
+    let a = gust(seed, period)
+    let b = gust(seed, period + 1)
+    let bearing: i32 = int.narrow(seed % 360)
+    Wind(from: degrees(bearing + a.from - 20 + (b.from - a.from) * phase / 150),
+        strength: a.strength + (b.strength - a.strength) * phase / 150)
+}
+
+fn drive(heading: i32, sheet: i32, wind: Wind) -> i32 {
+    let angle = int.abs(degrees(heading - wind.from + 180) - 180)
+    let polar: i32 = if angle <= 25 {
+        0
+    } else if angle <= 110 {
+        (angle - 25) * 8500 / 85
+    } else {
+        8500 - (angle - 110) * 3000 / 70
+    }
+    let trim: i32 = if sheet == -1 {
+        850
+    } else {
+        1000 - clamp(int.abs(sheet - angle * 100 / 180) * 5, 0, 500)
+    }
+    // Paddling sets the floor. Auto-trim reaches 85% of a manual broad reach.
+    let target = (1500 + polar) * trim / 1000 * wind.strength / 1000
+    clamp(target, 1500, 10000)
+}
+
+fn within(x: i32, z: i32, radius: i32) -> bool {
+    if int.abs(x) > radius || int.abs(z) > radius {
+        return false
+    }
+    let dx: i64 = int.widen(x)
+    let dz: i64 = int.widen(z)
+    let r: i64 = int.widen(radius)
+    dx * dx + dz * dz <= r * r
+}
+
+fn land(x: i32, z: i32) -> bool {
+    int.abs(x) >= 500000 || int.abs(z) >= 500000 || within(x, z, 21500) || within(x + 64000, z -
+        52000, 11000) || within(x - 82000, z + 38000, 14000) || within(x - 40000, z - 122000,
+        10000) || within(x + 135000, z + 84000, 18000) || within(x - 196000, z - 74000, 21000) ||
+        within(x + 250000, z - 262000, 32000) || within(x - 310000, z - 236000, 27000) || within(x +
+        60000, z + 230000, 24000) || within(x - 250000, z + 210000, 28000)
+}
+
+// The four rings sit outside the lighthouse's hull exclusion circle.
+pub fn mooring(ring: u32) -> Option[Point] {
+    match ring {
+        0 => Some(Point(x: -1676, z: -24443)),
+        1 => Some(Point(x: -15211, z: -19206)),
+        2 => Some(Point(x: -23409, z: -7230)),
+        3 => Some(Point(x: -23393, z: 7283)),
+        _ => None,
+    }
+}
+
+pub fn can_moor(hull: Hull, ring: u32) -> bool {
+    let Some(point) = mooring(ring) else {
+        return false
+    }
+    hull.speed <= 2000 && within(hull.x - point.x, hull.z - point.z, 4000)
+}
+
+pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]) -> Hull {
+    if helm.anchored {
+        return Hull(id: hull.id, x: hull.x, z: hull.z, heading: hull.heading, speed: 0)
+    }
+    let turn: i32 = clamp(helm.turn, -1, 1) * (if hull.speed < 1500 {
+        1
+    } else {
+        2
+    })
+    let heading = degrees(hull.heading + turn)
+    let target = drive(heading, helm.sheet, weather(seed, tick))
+    let speed = hull.speed + clamp(target - hull.speed, -200, 100)
+    let mut x = hull.x + speed * sine(heading + 90) / 30000
+    let mut z = hull.z + speed * sine(heading) / 30000
+    // Closest hull wins, lowest id breaks ties. Separation is bounded per tick.
+    let mut nearest: i32 = 36000001
+    let mut other_id = 0u32
+    let mut push_x: i32 = 0
+    let mut push_z: i32 = 0
+    for other in neighbours {
+        let dx = x - other.x
+        let dz = z - other.z
+        if other.id == hull.id || !within(dx, dz, 6000) {
+            continue
+        }
+        let squared = dx * dx + dz * dz
+        if squared < nearest || squared == nearest && other.id < other_id {
+            nearest = squared
+            other_id = other.id
+            let distance: i32 = int.narrow(std.int.isqrt(int.narrow(squared)))
+            let amount = clamp(6000 - distance, 0, 45)
+            push_x = if distance > 0 {
+                dx * amount / distance
+            } else if hull.id < other.id {
+                -amount
+            } else {
+                amount
+            }
+            push_z = if distance > 0 {
+                dz * amount / distance
+            } else {
+                0
+            }
+        }
+    }
+    x += push_x
+    z += push_z
+    if land(x, z) {
+        return Hull(id: hull.id, x: hull.x, z: hull.z, heading: heading, speed: 0)
+    }
+    Hull(id: hull.id, x: x, z: z, heading: heading, speed: speed)
+}
+
+// Slots start at zero. A follower turns its helm toward its assigned offset.
+pub fn slot(leader: Hull, formation: Formation, index: u16) -> Point {
+    let n: i32 = int.widen(index)
+    let (back, side): (i32, i32) = match formation {
+        Line => ((n + 1) * 12000, 0),
+        Vee => ((n / 2 + 1) * 10000, (1 - 2 * (n % 2)) * (n / 2 + 1) * 9000),
+        Grid => ((n / 3 + 1) * 12000, (n % 3 - 1) * 12000),
+    }
+    let c = sine(leader.heading + 90)
+    let s = sine(leader.heading)
+    let bx: i64 = int.widen(back)
+    let sy: i64 = int.widen(side)
+    let cs: i64 = int.widen(c)
+    let sn: i64 = int.widen(s)
+    Point(x: leader.x - int.narrow((bx * cs + sy * sn) / 1000), z: leader.z + int.narrow((sy * cs -
+        bx * sn) / 1000))
+}
+
+pub fn steer_to(hull: Hull, target: Point, sheet: i32) -> Helm {
+    let dx: i64 = int.widen(target.x - hull.x)
+    let dz: i64 = int.widen(target.z - hull.z)
+    let c: i64 = int.widen(sine(hull.heading + 90))
+    let s: i64 = int.widen(sine(hull.heading))
+    let cross = c * dz - s * dx
+    let dot = c * dx + s * dz
+    let turn: i32 = if dot > 0 && int.abs(cross) < dot / 50 {
+        0
+    } else if cross < 0 {
+        -1
+    } else {
+        1
+    }
+    Helm(turn: turn, sheet: sheet, anchored: within(target.x - hull.x, target.z - hull.z, 2500))
+}

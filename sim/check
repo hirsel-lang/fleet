@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+driver=${HIRSEL:-hirsel}
+python=${PYTHON:-python3}
+work=$(mktemp -d)
+mkdir -p .local
+exe=$(mktemp -d .local/sailing-trace.XXXXXX)
+trap 'rm -rf -- "$work" "$exe"' EXIT
+"$driver" test sim --exact hirsel.ai/fleet/sailing@1/sailing/wind_land_and_ring --test-timeout 300 --store "$work/laws"
+HIRSEL="$driver" sim/build-browser
+"$driver" build sim/trace --store "$work/native" -o "$exe/trace"
+"$exe/trace" > "$work/native.frames"
+"$python" sim/parity.py web/net/sailing/compute.wasm "$work/native.frames"

@@ -1,0 +1,6 @@
+// The compute ABI accepts bytes. The world and client use the same SEM-10 hull list.
+pub fn step(seed: u64, tick: u64, hull: sailing.Hull, helm: sailing.Helm, contacts: Bytes) ->
+    sailing.Hull {
+    let coding: std.codec.Codec[List[sailing.Hull]] = std.codec.of()
+    sailing.step(seed, tick, hull, helm, result.unwrap(std.codec.decode(coding, contacts)))
+}

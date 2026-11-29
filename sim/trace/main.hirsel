@@ -1,0 +1,65 @@
+fn record[A: codec, R: codec](mut trace: Bytes, name: String, input: A, output: R) {
+    let arguments: std.codec.Codec[A] = std.codec.of()
+    let result_codec: std.codec.Codec[R] = std.codec.of()
+    let mut args: Bytes = list.new()
+    let mut reply: Bytes = list.new()
+    result.unwrap(std.codec.encode(arguments, input, mut args))
+    result.unwrap(std.codec.encode(result_codec, output, mut reply))
+    let row: std.codec.Codec[(String, Bytes, Bytes)] = std.codec.of()
+    result.unwrap(std.codec.encode(row, (clone(name), args, reply), mut trace))
+}
+
+pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    let seed = 8004u64
+    let mut a = sailing.Hull(id: 1, x: -22000, z: 0, heading: 0, speed: 9000)
+    let ring = option.unwrap(sailing.mooring(0))
+    let mut b = sailing.Hull(id: 2, x: ring.x, z: ring.z + 400, heading: 180, speed: 3000)
+    let mut trace: Bytes = list.new()
+    let mut struck_land = false
+    let mut entered_ring = false
+    let mut outside_ring = false
+    let initial_wind = sailing.weather(seed, 130)
+    let mut gust_changed = false
+    for tick in 130u64 .. 195u64 {
+        let wind = sailing.weather(seed, tick)
+        if wind.from != initial_wind.from || wind.strength != initial_wind.strength {
+            gust_changed = true
+        }
+        record(mut trace, "weather", (seed, tick), wind)
+        let steer = sailing.Helm(turn: if tick < 145 {
+            0
+        } else {
+            1
+        }, sheet: -1, anchored: false)
+        let hold = sailing.Helm(turn: 0, sheet: 61, anchored: tick >= 133)
+        let mut neighbours: List[sailing.Hull] = list.with_capacity(2)
+        list.push(mut neighbours, a)
+        list.push(mut neighbours, b)
+        let next_a = sailing.step(seed, tick, a, steer, neighbours)
+        let next_b = sailing.step(seed, tick, b, hold, neighbours)
+        let coding: std.codec.Codec[List[sailing.Hull]] = std.codec.of()
+        let mut contacts: Bytes = list.new()
+        result.unwrap(std.codec.encode(coding, neighbours, mut contacts))
+        let first_contacts: Bytes = clone(contacts)
+        record(mut trace, "step", (seed, tick, a, steer, first_contacts), next_a)
+        record(mut trace, "step", (seed, tick, b, hold, contacts), next_b)
+        let dock = sailing.can_moor(next_b, 0)
+        if a.speed > 0 && next_a.speed == 0 && a.x == next_a.x && a.z == next_a.z {
+            struck_land = true
+        }
+        if !dock {
+            outside_ring = true
+        }
+        if outside_ring && dock {
+            entered_ring = true
+        }
+        record(mut trace, "can_moor", (next_b, 0u32), dock)
+        a = next_a
+        b = next_b
+    }
+    if !struck_land || !entered_ring || !gust_changed {
+        return Error(Exit(status: 1))
+    }
+    result.unwrap(stdout.write_bytes(out, trace))
+    Ok(())
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+exec "${HIRSEL:-hirsel}" sdk ts . --target wasm32-unknown-unknown \
+    --entry hirsel.ai/fleet/sailing@1/browser/step \
+    --entry hirsel.ai/fleet/sailing@1/sailing/weather \
+    --entry hirsel.ai/fleet/sailing@1/sailing/can_moor \
+    --entry hirsel.ai/fleet/sailing@1/sailing/slot \
+    --entry hirsel.ai/fleet/sailing@1/sailing/steer_to \
+    --output ../web/net/sailing

@@ -1,0 +1,50 @@
+@test
+fn wind_land_and_ring() -> Result[(), u64] {
+    let (take stream, _) = std.sim.world.new(8004, 0, 0)
+    let mut world = take stream
+    let seed = std.sim.world.choose(mut world, 1000000)
+    let wind = weather(seed, 180)
+    let auto = Helm(turn: 0, sheet: -1, anchored: false)
+    if drive(wind.from, auto.sheet, wind) != 1500 || drive(wind.from + 110, 61, wind) <= drive(
+        wind.from + 110, auto.sheet, wind) {
+        return Error(1)
+    }
+    let boat = Hull(id: 1, x: -21501, z: 0, heading: 0, speed: 9000)
+    let collision = step(seed, 180, boat, auto, list.new())
+    if collision.x != boat.x || collision.speed != 0 {
+        return Error(2)
+    }
+    let ring = option.unwrap(mooring(0))
+    let at = Hull(id: 2, x: ring.x, z: ring.z, heading: 90, speed: 8000)
+    if can_moor(at, 0) {
+        return Error(3)
+    }
+    let mut nearby: List[Hull] = list.new()
+    list.push(mut nearby, boat)
+    let held = step(seed, 181, at, Helm(turn: 1, sheet: 100, anchored: true), nearby)
+    if !can_moor(held, 0) || held.x != at.x || held.z != at.z || can_moor(held, 1) {
+        return Error(4)
+    }
+    let broad = drive(wind.from + 110, 61, wind)
+    if broad <= drive(wind.from + 180, 100, wind) || broad <= drive(wind.from + 50, 28, wind) {
+        return Error(5)
+    }
+    let open = Hull(id: 3, x: 30000, z: 40000, heading: 0, speed: 0)
+    let overlap = Hull(id: 4, x: 30003, z: 40000, heading: 0, speed: 0)
+    let alone = step(seed, 182, open, auto, list.new())
+    nearby[0] = overlap
+    let apart = step(seed, 182, open, auto, nearby)
+    if apart.x >= alone.x || alone.x - apart.x > 45 || apart.z != alone.z {
+        return Error(6)
+    }
+    let stern = slot(open, Line, 0)
+    let port = slot(open, Vee, 0)
+    let starboard = slot(open, Vee, 1)
+    let grid = slot(open, Grid, 4)
+    if stern.x != 18000 || stern.z != 40000 || port.z <= open.z || starboard.z >= open.z ||
+        grid.x != 6000 || grid.z != open.z || !steer_to(open, Point(x: open.x, z: open.z),
+        -1).anchored {
+        return Error(7)
+    }
+    Ok(())
+}
