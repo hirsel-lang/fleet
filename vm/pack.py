@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 VM = Path(__file__).resolve().parent
+AUDIO = VM.parent / "web" / "game" / "audio"
 NOTICES = ("THIRD-PARTY.md", "COPYING", "LICENSE-MIT")
 
 
@@ -127,6 +128,11 @@ def pack(cache, root, release, lock, alpine):
             f'<li><a href="{prefix}{name}">{html.escape(name)}</a></li>\n'
             for name in (*sorted(binaries), bundle.name, *NOTICES)
         )
+        audio = "".join(
+            f'<li><a href="/game/audio/{html.escape(path.name)}">{html.escape(path.name)}</a>: '
+            f'{"music" if path.name.startswith("fleet-") else "sound effect"} supplied by the Fleet project owner</li>\n'
+            for path in sorted(AUDIO.glob("*.mp3"))
+        )
         (stage / "licenses.html").write_text(
             '<!doctype html>\n<html lang="en"><meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width">\n'
@@ -134,7 +140,9 @@ def pack(cache, root, release, lock, alpine):
             f'<p><a href="{manifest_url}">{release_label} manifest</a></p>\n'
             '<p>The unkernel SDK uses MIT. Linux and the static BusyBox use GPL-2.0. '
             'Alpine packages retain their individual licenses.</p>\n'
-            f'<ul>{links}</ul><p><a href="/">Fleet</a></p>\n</html>\n',
+            f'<ul>{links}</ul>\n'
+            '<h2>Audio</h2>\n<p>Music and sound effects supplied by the Fleet project owner.</p>\n'
+            f'<ul>{audio}</ul><p><a href="/">Fleet</a></p>\n</html>\n',
             encoding="utf-8",
         )
         destination = root / release

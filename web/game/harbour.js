@@ -8,6 +8,7 @@ import * as S from './shaders.js';
 import { buildShip, buildHarbour, buildCloud, sailGrid, ribbonStrip, waterGrid, beamCone } from './meshes.js';
 import { paletteAt } from './palette.js';
 import { createControls } from './controls.js';
+import { createAudio } from './audio.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
@@ -201,6 +202,7 @@ export function createHarbourView(canvas, opts = {}) {
       st.data = s;
     }
     for (const id of [...ships.keys()]) if (!seen.has(id)) ships.delete(id);
+    audio.view(frame);
   }
 
   function setSailSource(shipId, source, meta = {}) {
@@ -278,6 +280,7 @@ export function createHarbourView(canvas, opts = {}) {
     F.camFrom = { eye: cam.eye.slice(), at: cam.at.slice(), fov: cam.fov };
     const st = ships.get(id);
     if (st.data.isSelf) emit({ kind: 'lash', on: true });
+    audio.hide(true);
     for (const cb of focusCbs) cb({ shipId: id, focused: true, reason });
   }
   function exitFocus(reason = 'api') {
@@ -291,6 +294,7 @@ export function createHarbourView(canvas, opts = {}) {
     if (st?.data.isSelf) emit({ kind: 'lash', on: false });
     F.id = null;
     F.leftId = id;
+    audio.hide(false);
     for (const cb of focusCbs) cb({ shipId: null, focused: false, reason, previous: id });
   }
 
@@ -409,6 +413,7 @@ export function createHarbourView(canvas, opts = {}) {
     },
   });
   const octx = controls.overlay.getContext('2d');
+  const audio = createAudio({ root });
 
   // ---- per-frame ship dynamics ----
   function stepShips(dt, now, dirs) {
@@ -708,6 +713,7 @@ export function createHarbourView(canvas, opts = {}) {
 
   return {
     applyFrame,
+    applyAuthority: (frame) => audio.authority(frame),
     setSailSource,
     focusSail(shipId) { if (shipId == null) exitFocus('api'); else enterFocus(shipId, 'api'); },
     onIntent(cb) { intentCbs.add(cb); return () => intentCbs.delete(cb); },
@@ -717,6 +723,7 @@ export function createHarbourView(canvas, opts = {}) {
       disposed = true;
       cancelAnimationFrame(raf);
       controls.dispose();
+      audio.dispose();
       sails.clear();
       intentCbs.clear();
       focusCbs.clear();

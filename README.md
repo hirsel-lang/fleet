@@ -32,6 +32,22 @@ notices against `vm/unkernel.lock.json`, `vm/alpine-sources.lock.json` and
 `vm/manifest.json`. It publishes into the ignored `vm/dist/` directory. See
 `/licenses` on the running harbour.
 
+## Audio credits
+
+The game's music and sound effects in `web/game/audio/` were supplied by the
+Fleet project owner. No license is stated for them here.
+
+- `fleet-shanty-instrumental.mp3`: music supplied by the Fleet project owner
+- `fleet-shanty-wordless-crew.mp3`: music supplied by the Fleet project owner
+- `fleet-theme-harbour-dusk.mp3`: music supplied by the Fleet project owner
+- `sfx-ocean-bed.mp3`: sound effect supplied by the Fleet project owner
+- `sfx-wind-loop.mp3`: sound effect supplied by the Fleet project owner
+- `sfx-sail-flap.mp3`: sound effect supplied by the Fleet project owner
+- `sfx-hull-creak.mp3`: sound effect supplied by the Fleet project owner
+- `sfx-ship-bell.mp3`: sound effect supplied by the Fleet project owner
+- `sfx-ship-horn.mp3`: sound effect supplied by the Fleet project owner
+- `sfx-ui-click.mp3`: sound effect supplied by the Fleet project owner
+
 ## Browser check
 
 Install Chrome and its matching ChromeDriver, then run:

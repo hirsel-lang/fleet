@@ -7,6 +7,7 @@ type FileSource: send {
 
 type Harbour: send {
     files: Arc[std.assets.Manifest],
+    audio: Arc[List[(String, Arc[Bytes])]],
     alpine: FileSource,
     sources: FileSource,
     random: Random,
@@ -69,6 +70,8 @@ fn media_type(name: String) -> String {
         "image/png"
     } else if suffix == Some("webp") {
         "image/webp"
+    } else if suffix == Some("mp3") {
+        "audio/mpeg"
     } else if suffix == Some("jpg") || suffix == Some("jpeg") {
         "image/jpeg"
     } else {
@@ -81,6 +84,9 @@ fn mount_assets(web: Dir, release: Dir) -> std.assets.Manifest waits {
     let mut walk = std.dir.walk(web, None)
     while let Some(take item) = result.unwrap(std.dir.next(mut walk)) {
         if let File = item.kind {
+            if string.starts_with(item.name, "game/audio/") {
+                continue
+            }
             asset(mut entries, web, item.name, item.name, media_type(item.name))
         }
     }
@@ -103,7 +109,7 @@ fn document_headers(mut reply: std.http.Response) -> Result[(), std.http.Handler
     std.http.header(mut reply, b"Cross-Origin-Embedder-Policy", b"require-corp")?
     std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
     std.http.header(mut reply, b"Content-Security-Policy",
-        b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; style-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'")
+        b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'")
 }
 
 fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
@@ -111,6 +117,91 @@ fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Resp
     let mut reply = std.assets.respond(req, state.files)?
     document_headers(mut reply)?
     Ok(Reply(take reply))
+}
+
+// workaround until std.assets Range (STD-RANGE)
+fn audio_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let Some(name) = std.http.capture(req, "name") else {
+        return Ok(Reply(std.http.response(404, b"", false)?))
+    }
+    if !string.ends_with(name, ".mp3") || string.starts_with(name, ".") {
+        return Ok(Reply(std.http.response(404, b"", false)?))
+    }
+    let found = audio_file(state.audio, name)
+    let Some(take body) = take found else {
+        return Ok(Reply(std.http.response(404, b"", false)?))
+    }
+    let size = list.len(body)
+    let want = match std.http.field(req, b"range") {
+        Some(value) => std.http_object.parse_range(value),
+        None => None,
+    }
+    let (status, first, end) = match want {
+        None => (200u16, 0u64, size),
+        Some(w) => match std.object.range_span(w, size) {
+            Some((lo, hi)) => (206u16, lo, hi),
+            None => (416u16, 0u64, 0u64),
+        },
+    }
+    let mut span = string.from("bytes ")
+    if status == 416 {
+        string.push(mut span, "*/")
+    } else {
+        string.push_u64(mut span, first)
+        string.push_char(mut span, '-')
+        string.push_u64(mut span, end - 1)
+        string.push_char(mut span, '/')
+    }
+    string.push_u64(mut span, size)
+    let length = if status == 416 {
+        0u64
+    } else {
+        end - first
+    }
+    let write: std.http.BodyWriter = fn(mut _buffer: Bytes, flush: scoped fn(Bytes) ->
+        bool waits) -> bool waits {
+        let mut at = first
+        while at < end {
+            let next = order.min(at + 65536, end)
+            if !flush(list.slice(body, at, next)) {
+                return false
+            }
+            at = next
+        }
+        true
+    }
+    let mut reply = std.http.response_measured(status, length, take write)?
+    std.http.header(mut reply, b"Content-Type", b"audio/mpeg")?
+    std.http.header(mut reply, b"Accept-Ranges", b"bytes")?
+    std.http.header(mut reply, b"Cache-Control", b"no-cache")?
+    std.http.header(mut reply, b"Cross-Origin-Resource-Policy", b"same-origin")?
+    if status != 200 {
+        std.http.header(mut reply, b"Content-Range", std.http.copy_bytes(string.as_bytes(span)))?
+    }
+    document_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn audio_file(files: List[(String, Arc[Bytes])], name: String) -> Option[Arc[Bytes]] {
+    for (file, data) in files {
+        if file == name {
+            return Some(arc.share(data))
+        }
+    }
+    None
+}
+
+fn load_audio(dir: Dir) -> List[(String, Arc[Bytes])] waits {
+    let mut files: List[(String, Arc[Bytes])] = list.new()
+    let mut walk = std.dir.walk(dir, None)
+    while let Some(take item) = result.unwrap(std.dir.next(mut walk)) {
+        if let File = item.kind {
+            let data = result.unwrap(std.file.read_bounded(dir, item.name, 16777216))
+            list.push(mut files, (string.from(item.name), arc.new(take data)))
+        }
+    }
+    take files
 }
 
 fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
@@ -181,6 +272,8 @@ fn mount_routes(mut routes: std.router.Builder[Harbour]) {
         result.unwrap(std.router.add(mut routes, method, "/", std.router.raw(boot_page)))
         result.unwrap(std.router.add(mut routes, method, "/{path...}", std.router.raw(
             static_asset)))
+        result.unwrap(std.router.add(mut routes, method, "/game/audio/{name}", std.router.raw(
+            audio_asset)))
         result.unwrap(std.router.add(mut routes, method, release_url("alpine.erofs"),
             std.router.Route(handler: distro, body_max: None, upgrade_bytes: None,
             stream_bytes: Some(1048576), steps: None)))
@@ -218,6 +311,8 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let lease = stream_lease(argv)?
     let release = result.unwrap(std.dir.narrow(host.read_only(vm), VERSION))
     let files = arc.new(mount_assets(host.read_only(web), release))
+    let audio = arc.new(load_audio(result.unwrap(std.dir.narrow(host.read_only(web),
+        "game/audio"))))
     let (take alpine, take alpine_reader) = open_source(release, "alpine.erofs", tasks)
     let (take sources, take source_reader) = open_source(release, "corresponding-source.tar", tasks)
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
@@ -238,8 +333,8 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(files: arc.share(files), alpine: share_source(alpine), sources: share_source(
-            sources), random, browser: None, agent: None)
+        Harbour(files: arc.share(files), audio: arc.share(audio), alpine: share_source(alpine),
+            sources: share_source(sources), random, browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, take cfg, take routing,
         make, vm, address.port)

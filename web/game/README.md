@@ -69,6 +69,24 @@ with the active-captain label, a live/stale status and a persistent Helm button.
 Double-Shift, a click on the sea, gamepad B or the Helm/touch button. Enter with a tap on a
 sail, Enter (own sail) or gamepad Y.
 
+## Audio
+
+`audio.js` owns the music, foley and the sound HUD (top left, hidden while a sail screen is
+focused). It creates nothing and fetches nothing until the first click, key or touch.
+The sailing theme and crew variant then alternate. While your ship is moored, the dusk loop
+plays, with a 2.5 s crossfade each way. Each track is one `<audio>` element feeding one
+`AudioContext`. One-shots are decoded once into `AudioBuffer`s.
+
+| call | effect |
+|---|---|
+| `applyAuthority(sessionFrame)` | the authoritative session snapshot (`session.prediction.current`): wind gain follows own `hull.speed` (0 at anchor, 1 at 10 m/s), the bell rings when own `berth` becomes set, the hull creaks on hard turns (at most every 6 s) |
+
+`applyFrame` also drives the sail flap (heading crosses the wind) and the moored music state.
+`M` toggles mute and `H` sounds the horn (local only). HUD buttons click. Mute, Music and
+Effects are saved in `localStorage` under `fleet.audio`. `window.__fleetAudio` exposes
+`gains()`, `tracks()`, `counts`, `current` and `settings` for checks.
+`harbour/trial/check-audio.py` runs the Chromium ending check against a local harbour and ocean.
+
 ## Scene viewer
 
 `scene/index.html` is a viewer driven by scripted 10 Hz frames, not a game session: 8 ships
