@@ -29,7 +29,12 @@ Store, then starts Ocean normally. A same-release restart uses ordinary
 open. An install refusal leaves the release unhealthy and records Runner's
 diagnostic in the Machine log.
 
-The Machine needs one encrypted `fleet_store_v21` volume in the configured region,
+A release whose Store format the running Store cannot open needs a fresh
+volume under a new `[mounts] source` name. Fly cannot move a Machine to
+another volume, so destroy the Machine (its volume stays) and deploy; the
+deploy creates one Machine on the new volume.
+
+The Machine needs one encrypted `fleet_store_v24` volume in the configured region,
 a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted
 app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
