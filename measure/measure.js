@@ -88,7 +88,8 @@ function scene(viewer, moving, start, now) {
 async function inbound(viewer) {
   const reports = await viewer.pc.getStats();
   return [...viewer.watches.values()].map(w => {
-    const row = [...reports.values()].find(s => s.type === 'inbound-rtp' && s.ssrc === w.source);
+    const row = [...reports.values()].find(s => s.type === 'inbound-rtp' &&
+      s.ssrc === w.binding?.source.primary);
     if (!row || !w.last || w.stale || !w.video || w.canvas?.width !== widths[requested.get(w.sail.ship)] ||
         reports.get(row.codecId)?.mimeType?.toLowerCase() !== 'video/vp8') throw Error('Missing live VP8 tier for ship ' + w.sail.ship);
     return {ship: w.sail.ship, ssrc: row.ssrc, tier: w.tier, width: w.canvas.width,

@@ -32,10 +32,10 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
         const kind = typeof action === 'string' ? action : Object.keys(action || {})[0];
         try {
           const res = await fetch(url,init);
-          diagnostics.push([path, kind, res.status]);
+          diagnostics.push([Math.round(performance.now()), path, kind, res.status]);
           if (diagnostics.length > 40) diagnostics.shift();
           return res;
-        } catch(e) { diagnostics.push([path,kind,e.message]); throw e; }
+        } catch(e) { diagnostics.push([Math.round(performance.now()), path, kind, e.message]); throw e; }
       };
       const {SailMedia} = await import('/net/media.js');
       const frame = SailMedia.prototype.frame;
@@ -82,8 +82,8 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
       };
       document.querySelector('#name').value=args[0]; document.querySelector('#join').requestSubmit();
     """, "viewer")
-    until("window.viewer?.ready && viewer.pc.connectionState === 'connected'")
-    print("Viewer connected", flush=True)
+    until("window.viewer?.ready")
+    print("Viewer admitted", flush=True)
     ships, publishers = [], []
     def paint(index):
         directory = profiles / f"paint-{index}"
@@ -149,7 +149,8 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
     until("sailSamples()[4].lod === 'far' && sailSamples()[4].width === 160")
     assert [s["lod"] for s in receipt("replacement")] == ["far", "pennant", "far", "far", "far"]
     offers = c.evaluate("return negotiations")
-    assert all(row["sections"] == 5 and row["bytes"] <= 32000 for row in offers), offers
+    assert all(1 <= row["sections"] <= 5 and row["bytes"] <= 32000 for row in offers), offers
+    assert min(row["sections"] for row in offers) < 5, offers
     assert any(row["type"] == "offer" for row in offers), offers
     (evidence / "negotiations.json").write_text(json.dumps(offers, indent=2))
     print("multi passed", flush=True)
@@ -176,7 +177,7 @@ def publisher(c, origin, name, color):
         ctx.fillRect((seq++ * 7) % 620,40,8,40);
       }
       paint(); setInterval(paint,66);
-      await publisher.start(canvas,false);
+      await publisher.start(canvas, false, {publisherOnly: true});
       return session.prediction.current.ship;
     """, name, color)
     return tab, ship

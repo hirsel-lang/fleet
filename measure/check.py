@@ -56,7 +56,7 @@ def main():
         services.callback(stop)
         browser.wait_listener(ocean, 18004)
         services.enter_context(browser.start([str(ROOT / '.local/sfu'), '--origin', origin,
-            '127.0.0.1', '127.0.0.1', '127.0.0.1'], tmp / 'sfu.log', r'^turn listening (\d+)$', keep=lambda _: False))
+            '127.0.0.1', '127.0.0.1', '127.0.0.1'], tmp / 'sfu.log', r'^turn listening (\d+)$'))
         driver = services.enter_context(browser.start([str(chrome / 'chromedriver'), '--port=0'], tmp / 'driver.log', r'started successfully on port (\d+)'))
         options = SimpleNamespace(chrome=str(chrome / 'chrome'), chrome_arg=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'])
         c = browser.Chrome(driver, options, tmp, tmp / 'profile', netlog=False)
@@ -100,7 +100,7 @@ def main():
                 seat = await s.media('0',{Join:[false,'Phone']});
                 for (let i = 0; i < 2; i++) pc.addTransceiver('video',{direction:'recvonly'}).setCodecPreferences(codecs);
                 await pc.setLocalDescription(await pc.createOffer());
-                try { await s.media(seat.admission, {Offer:pc.localDescription.sdp}); }
+                try { await s.media(seat.admission, {Offer:['1', pc.localDescription.sdp]}); }
                 catch (e) { over = e.status; }
                 return {desktop, phone:seat.limit, over, measurement};
               } finally {

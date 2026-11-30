@@ -10,9 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import re
 
 import multi_sail
+import signaling
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
@@ -297,7 +297,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for exe in ("harbour", "ocean", "sfu", "chromedriver", "chrome"):
         p.add_argument("--" + exe, required=True)
-    p.add_argument("--route", choices=("direct", "tcp", "both", "multi"), default="both")
+    p.add_argument("--route", choices=("direct", "tcp", "both", "multi", "signaling-direct",
+                                       "signaling-tcp", "signaling"), default="both")
     p.add_argument("--chrome-arg", action="append", default=[])
     p.add_argument("--ocean-dir", type=Path, required=True)
     p.add_argument("--evidence", type=Path, required=True)
@@ -312,7 +313,8 @@ def main():
         path = Path(scratch)
         driver = services.enter_context(start([args.chromedriver, "--port=0"], args.evidence / "driver.log",
                                               r"started successfully on port (\d+)"))
-        for route in (("direct", "tcp") if args.route == "both" else (args.route,)):
+        routes = {"both": ("direct", "tcp"), "signaling": ("signaling-direct", "signaling-tcp")}
+        for route in routes.get(args.route, (args.route,)):
             # Separate durable oceans give both voyages the same real spawn positions.
             with tempfile.TemporaryDirectory(dir=scratch) as home, ExitStack() as voyage:
                 home = Path(home)
@@ -325,13 +327,13 @@ def main():
                     p.error("ocean-config/origin must name the loopback HTTP page port")
                 origin = voyage.enter_context(edge(port, page.port))
                 voyage.enter_context(service(args.ocean, home, args.evidence / (route + "-ocean.log")))
-                # Keep lifecycle events. TURN's packet diagnostics contain wire bytes.
                 voyage.enter_context(start([args.sfu, "--origin", origin, "127.0.0.1", "127.0.0.1", "127.0.0.1"], args.evidence / (route + "-sfu.log"),
-                    r"^turn listening (\d+)$", cwd=home,
-                    keep=re.compile(r"^(?:media Room:|turn listening |served |SFU )").match))
+                    r"^turn listening (\d+)$", cwd=home))
                 browsers = []
                 try:
-                    if route == "multi":
+                    if route.startswith("signaling-"):
+                        signaling.voyage(args, driver, origin, voyage, path, route, browsers)
+                    elif route == "multi":
                         multi_sail.voyage(args, driver, origin, voyage, path, route, browsers, wait)
                     else:
                         run(args, driver, origin, voyage, path, route, browsers)
@@ -342,7 +344,7 @@ def main():
                             media:document.querySelector('#media-state')?.textContent,
                             guest:document.querySelector('#guest')?.textContent,
                             pcs:window.pcs?.map(p => [p.connectionState,p.signalingState]),
-                            diagnostics:window.diagnostics}""")
+                            diagnostics:window.diagnostics, mediaFailure:window.mediaFailure}""")
                         (evidence / "console.json").write_text(json.dumps(c.call("POST", "/log", {"type":"browser"}), indent=2))
                         (evidence / "failure.json").write_text(json.dumps(state, indent=2))
                         print({key: state[key] for key in ("status", "media", "guest")}, flush=True)

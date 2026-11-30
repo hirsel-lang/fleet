@@ -20,8 +20,13 @@ type Subscription {
     tier: u8,
     requested: u8,
     ceiling: u8,
-    mid: Option[String],
-    after: u64,
+    binding: Option[Binding],
+    releasing: bool,
+}
+
+type Proposal: key {
+    version: u64,
+    slots: u8,
 }
 
 type Seat {
@@ -36,13 +41,13 @@ type Seat {
     ice: Option[Ice],
     slots: u8,
     limit: u8,
-    offered: bool,
-    version: u64,
+    client_version: u64,
+    proposal: Option[Proposal],
     offer: Option[Offer],
-    answered: bool,
-    answer: Option[String],
+    result: Option[OfferResult],
     publication: Option[u64],
     watches: List[Subscription],
+    releases: List[Release],
 }
 
 fn signal(mut seat: Seat, take message: webrtc_sfu.signal.Signal) -> Result[(), u16] waits {
@@ -75,12 +80,31 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
             seat.ice = Some(Ice(url: take url, username: result.unwrap(string.from_utf8(take user)),
                 password: result.unwrap(string.from_utf8(take pass))))
         },
-        Answer(1, take text) if seat.service == Some(from) => {
-            seat.answered = true
-            seat.answer = Some(result.unwrap(string.from_utf8(take text)))
+        Answer(version, take text) if seat.service == Some(from) => {
+            if let Some(proposal) = seat.proposal {
+                if proposal.version == version {
+                    seat.slots = proposal.slots
+                    seat.proposal = None
+                    seat.result = Some(Accepted(version, result.unwrap(string.from_utf8(
+                        take text))))
+                }
+            }
+        },
+        Glare(version) if seat.service == Some(from) => {
+            if seat.proposal != None {
+                seat.proposal = None
+                seat.result = Some(Glare(version))
+            }
+        },
+        Refused(code, ForOffer(version)) if seat.service == Some(from) => {
+            if let Some(proposal) = seat.proposal {
+                if proposal.version == version {
+                    seat.proposal = None
+                    seat.result = Some(Refused(code, version))
+                }
+            }
         },
         Offer(version, take text) if seat.service == Some(from) => {
-            seat.version = version
             seat.offer = Some(Offer(version, sdp: result.unwrap(string.from_utf8(take text))))
         },
         Published(owner, id, _, _) if seat.service == Some(from) => {
@@ -90,25 +114,26 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
                 }
             }
         },
-        Subscribed(id, _, take mid, _, _) if seat.service == Some(from) => {
+        Subscribed(id, _, take mid, epoch, source) if seat.service == Some(from) => {
             if let Some(i) = watching(seat, id) {
-                seat.watches[i].after = seat.version
-                seat.watches[i].mid = Some(result.unwrap(string.from_utf8(take mid)))
+                seat.watches[i].binding = Some(Binding(mid: result.unwrap(string.from_utf8(
+                    take mid)), epoch, source))
             }
         },
         Refused(_, ForSubscribe(id)) if seat.service == Some(from) => {
             if let Some(i) = watching(seat, id) {
-                let _ = list.remove(mut seat.watches, i)
+                if !seat.watches[i].releasing {
+                    let _ = list.remove(mut seat.watches, i)
+                }
             }
         },
-        Refused(code, ForTarget(id)) if seat.service == Some(from) && code ==
-            webrtc_sfu.signal.code(NoPublication) => {
-            if let Some(i) = watching(seat, id) {
-                let _ = list.remove(mut seat.watches, i)
-            }
+        Unsubscribed(id, stop) if seat.service == Some(from) => {
+            release(mut seat, id, Some(stop))
         },
-        Refused(code, ForUnsubscribe(_)) if seat.service == Some(from) && code ==
-            webrtc_sfu.signal.code(NoPublication) => {},
+        Refused(code, ForUnsubscribe(id)) if seat.service == Some(from) && code ==
+            webrtc_sfu.signal.code(NoPublication) => release(mut seat, id, None),
+        Refused(code, ForTarget(_)) if seat.service == Some(from) && code == webrtc_sfu.signal.code(
+            NoPublication) => {},
         Refused(_, _) if seat.service == Some(from) => return false,
         _ => {},
     }
@@ -175,14 +200,26 @@ fn watching(seat: Seat, publication: u64) -> Option[u64] {
 fn hide(mut seat: Seat, i: u64) -> Result[(), u16] waits {
     let id = seat.watches[i].sail.publication
     signal(mut seat, Unsubscribe(id))?
-    let _ = list.remove(mut seat.watches, i)
+    seat.watches[i].releasing = true
     Ok(())
+}
+
+fn release(mut seat: Seat, id: u64, stop: Option[webrtc_sfu.peer.TrackStop]) {
+    if let Some(i) = watching(seat, id) {
+        if seat.watches[i].releasing {
+            let _ = list.remove(mut seat.watches, i)
+            list.push(mut seat.releases, Release(publication: id, stop))
+        }
+    }
 }
 
 fn refresh(mut seat: Seat, sea: Policy, live: List[ocean.world.Sail]) -> Result[(), u16] waits {
     let mut i = list.len(seat.watches)
     while i > 0 {
         i -= 1
+        if seat.watches[i].releasing {
+            continue
+        }
         let sail = seat.watches[i].sail
         let Some(distance_layer) = tier(sea, seat.ship, sail.ship, true) else {
             hide(mut seat, i)?
@@ -194,7 +231,7 @@ fn refresh(mut seat: Seat, sea: Policy, live: List[ocean.world.Sail]) -> Result[
         }
         let layer = order.min(seat.watches[i].ceiling, order.max(distance_layer,
             seat.watches[i].requested))
-        if layer != seat.watches[i].tier {
+        if seat.watches[i].binding != None && layer != seat.watches[i].tier {
             signal(mut seat, Target(sail.publication, Layer(encoding: layer, spatial: 0,
                 temporal: 255)))?
             seat.watches[i].tier = layer
@@ -211,33 +248,32 @@ fn subscribe(mut seat: Seat, sail: ocean.world.Sail, sea: Policy, live: List[oce
     let Some(layer) = tier(sea, seat.ship, sail.ship, false) else {
         return Error(403)
     }
-    if list.len(seat.watches) >= int.widen(seat.slots) || !seat.answered || watching(seat,
-        sail.publication) != None {
+    if list.len(seat.watches) >= int.widen(seat.slots) || watching(seat, sail.publication) != None {
         return Error(409)
     }
     signal(mut seat, Subscribe(sail.publication, Layer(encoding: layer, spatial: 0,
         temporal: 255)))?
-    list.push(mut seat.watches, Subscription(sail, tier: layer, requested: 0, ceiling: 2, mid: None,
-        after: seat.version))
+    list.push(mut seat.watches, Subscription(sail, tier: layer, requested: 0, ceiling: 2,
+        binding: None, releasing: false))
     Ok(())
 }
 
 fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]) -> Result[State,
     u16] waits {
     match action {
-        Offer(text) => {
+        Offer(version, text) => {
             let Some(count) = receive_slots(string.as_bytes(text), seat.publish) else {
                 return Error(422)
             }
-            if count > seat.limit {
+            if count < seat.slots || count > seat.limit {
                 return Error(422)
             }
-            if seat.offered {
+            if seat.proposal != None || version <= seat.client_version {
                 return Error(409)
             }
-            signal(mut seat, Offer(1, clone(string.as_bytes(text))))?
-            seat.slots = count
-            seat.offered = true
+            signal(mut seat, Offer(version, clone(string.as_bytes(text))))?
+            seat.client_version = version
+            seat.proposal = Some(Proposal(version, slots: count))
         },
         Answer(version, text) => {
             let pending = match view seat.offer {
@@ -259,15 +295,13 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
                     return Error(422)
                 }
             }
-            if seat.answered {
-                for sail in live {
-                    if list.len(seat.watches) >= int.widen(seat.slots) {
-                        break
-                    }
-                    if sail.ship != seat.ship && watching(seat, sail.publication) == None && tier(
-                        sea, seat.ship, sail.ship, false) != None {
-                        subscribe(mut seat, sail, sea, live)?
-                    }
+            for sail in live {
+                if list.len(seat.watches) >= int.widen(seat.slots) {
+                    break
+                }
+                if sail.ship != seat.ship && watching(seat, sail.publication) == None && tier(sea,
+                    seat.ship, sail.ship, false) != None {
+                    subscribe(mut seat, sail, sea, live)?
                 }
             }
             for r in requested {
@@ -280,18 +314,26 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
         _ => {},
     }
     let mut nearby: List[ocean.world.Sail] = list.new()
+    let mut needed = 0u64
     for sail in live {
         if sail.ship != seat.ship && tier(sea, seat.ship, sail.ship, false) != None {
             list.push(mut nearby, sail)
+            if watching(seat, sail.publication) == None {
+                needed += 1
+            }
         }
     }
     let mut watches: List[Watch] = list.new()
     for w in seat.watches {
-        list.push(mut watches, Watch(sail: w.sail, tier: w.tier, mid: clone(w.mid), after: w.after))
+        if !w.releasing {
+            needed += 1
+            list.push(mut watches, Watch(sail: w.sail, tier: w.tier, binding: clone(w.binding)))
+        }
     }
-    Ok(State(admission: seat.admission, ice: clone(seat.ice), answer: replace(mut seat.answer,
-        None), sails: take nearby, watches: take watches, limit: seat.limit, offer: clone(
-        seat.offer), own: match seat.publication {
+    Ok(State(admission: seat.admission, ice: clone(seat.ice), result: replace(mut seat.result,
+        None), sails: take nearby, watches: take watches, limit: seat.limit, needed: int.narrow(
+        order.min(needed, int.widen(seat.limit))), offer: clone(seat.offer), releases: replace(
+        mut seat.releases, list.new()), own: match seat.publication {
         Some(id) => Some(ocean.world.Sail(ship: seat.ship, generation: seat.generation,
             admission: seat.admission, publication: id)),
         None => None
@@ -335,8 +377,9 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
             admission: serial, deadline: now + 5000000000, publish, boat, room: take room,
-            service: None, ice: None, slots: 0, limit, offered: false, version: 0, offer: None,
-            answered: false, answer: None, publication: None, watches: list.new()))
+            service: None, ice: None, slots: 0, limit, client_version: 0, proposal: None,
+            offer: None, result: None, publication: None, watches: list.new(),
+            releases: list.new()))
         found = Some(i)
     }
     let Some(i) = found else {

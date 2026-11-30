@@ -22,15 +22,9 @@ function vp8(transceiver) {
   transceiver.setCodecPreferences(codecs);
 }
 
-// The SFU announces the primary and repair SSRCs together on each subscribed MID.
-function sources(sdp) {
-  const result = new Map();
-  for (const section of sdp.split(/\r?\nm=/).slice(1)) {
-    const mid = /^a=mid:(\S+)/m.exec(section)?.[1];
-    const pair = /^a=ssrc-group:FID (\d+) (\d+)/m.exec(section);
-    if (mid && pair) result.set(mid, Number(pair[1]));
-  }
-  return result;
+function originVersion(description) {
+  const origin = /^o=\S+ \d+ (\d+) /m.exec(description?.sdp ?? '');
+  return origin ? BigInt(origin[1]) : -1n;
 }
 
 export class SailMedia {
@@ -43,8 +37,9 @@ export class SailMedia {
     this.active = true;
     this.sails = [];
     this.watches = new Map();
-    this.sources = new Map();
-    this.version = 0n;
+    this.clientVersion = 0n;
+    this.serverAnswered = 0n;
+    this.slots = 0;
   }
 
   serial(work) {
@@ -69,38 +64,92 @@ export class SailMedia {
     this.admission = state.admission;
     this.sails = state.sails;
     this.own = state.own;
-    for (const row of state.watches) {
-      const existing = this.watches.get(row.sail.ship);
-      if (sameSail(existing?.sail, row.sail)) continue;
-      if (existing) this.clear(existing);
-      this.watches.set(row.sail.ship, { sail: row.sail, previous: new Map(this.sources),
-        last: 0, started: performance.now() });
-    }
-    this.limit = this.publisherOnly ? 0 : state.limit;
-    if (this.ready && state.offer) {
-      const {version, sdp} = state.offer;
-      await this.pc.setRemoteDescription({ type: 'offer', sdp });
-      await this.pc.setLocalDescription(await this.pc.createAnswer());
-      this.version = BigInt(version);
-      this.sources = sources(sdp);
-      return this.exchange({ Answer: [version, this.pc.localDescription.sdp] });
-    }
-    for (const w of this.watches.values()) {
-      const watch = state.watches.find(row => sameSail(row.sail, w.sail));
-      if (!watch || !this.currentCaptain(w.sail)) this.clear(w);
-      else {
-        w.tier = layers[watch.tier];
-        const source = this.sources.get(watch.mid);
-        // A recycled MID can still have its old SSRC in the last agreement.
-        // This publication needs an offer newer than its SFU subscription receipt.
-        if (source && this.version > BigInt(watch.after) && source !== w.previous.get(watch.mid)) {
-          w.source = source;
-          if (!w.video) this.bind(w, watch.mid);
+    for (const {publication, stop} of state.releases) {
+      for (const w of this.watches.values()) {
+        if (w.sail.publication !== publication) continue;
+        const source = w.binding?.source;
+        if (stop && source && (stop.primary.ssrc !== source.primary ||
+            (stop.rtx?.ssrc ?? null) !== (source.rtx ?? null))) {
+          throw Error('SFU stopped a different video source');
         }
+        this.clear(w);
       }
     }
+    for (const w of this.watches.values()) {
+      if (!this.currentCaptain(w.sail) || !state.watches.some(row => sameSail(row.sail, w.sail))) {
+        this.clear(w);
+      }
+    }
+    for (const row of state.watches) {
+      if (!this.currentCaptain(row.sail)) continue;
+      let watch = this.watches.get(row.sail.ship);
+      if (!watch) {
+        watch = { sail: row.sail, last: 0, started: performance.now() };
+        this.watches.set(row.sail.ship, watch);
+      }
+      watch.tier = layers[row.tier];
+      watch.binding = row.binding;
+    }
+    this.limit = this.publisherOnly ? 0 : state.limit;
     this.update(this);
     return state;
+  }
+
+  async negotiate(state) {
+    const pc = this.pc;
+    if (state.result?.Refused) {
+      const [code, version] = state.result.Refused;
+      throw Error(`SFU refused client offer ${version} (code ${code})`);
+    }
+    if (state.result?.Accepted) {
+      const [version, sdp] = state.result.Accepted;
+      if (version !== this.pending?.version) throw Error('Unexpected SFU answer version');
+      await pc.setRemoteDescription({ type: 'answer', sdp });
+      this.slots = this.pending.slots;
+      this.pending = null;
+      this.glare = null;
+      this.offerDeadline = null;
+    } else if (state.result?.Glare) {
+      this.glare = BigInt(state.result.Glare);
+      await pc.setLocalDescription({ type: 'rollback' });
+      this.pending = null;
+    }
+    if (!this.pending && state.offer) {
+      const {version, sdp} = state.offer;
+      await pc.setRemoteDescription({ type: 'offer', sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      await this.exchange({ Answer: [version, pc.localDescription.sdp] });
+      this.serverAnswered = BigInt(version);
+      return;
+    }
+    if (this.offerDeadline && performance.now() >= this.offerDeadline) {
+      throw Error('SFU did not settle negotiation');
+    }
+    if (this.pending || this.glare > this.serverAnswered) return;
+
+    const needed = Math.min(this.limit, state.needed);
+    if (!this.glare && needed <= this.slots && (pc.currentRemoteDescription || !this.capture)) return;
+    let slots = pc.getTransceivers().filter(t => t.direction === 'recvonly').length;
+    for (; slots < needed; slots++) vp8(pc.addTransceiver('video', { direction: 'recvonly' }));
+    await pc.setLocalDescription(await pc.createOffer());
+    const version = String(++this.clientVersion);
+    this.pending = {version, slots};
+    this.offerDeadline ??= performance.now() + 15000;
+    await this.exchange({ Offer: [version, pc.localDescription.sdp] });
+  }
+
+  async bindReadyWatches() {
+    const version = originVersion(this.pc.currentRemoteDescription);
+    for (const w of this.watches.values()) {
+      if (!w.binding || w.video || version < BigInt(w.binding.source.version)) continue;
+      const receiver = this.pc.getTransceivers().find(t => t.mid === w.binding.mid)?.receiver;
+      if (!receiver) throw Error('SFU admitted an unknown video section');
+      // A reused receiver can still hold decoded frames from the retired SSRC.
+      const stats = await receiver.getStats();
+      const inbound = Array.from(stats.values()).find(s =>
+        s.type === 'inbound-rtp' && s.ssrc === w.binding.source.primary);
+      if (inbound?.framesDecoded > 0 && this.watches.get(w.sail.ship) === w) this.bind(w, receiver);
+    }
   }
 
   async start(canvas, tcpOnly, {publisherOnly = false, measure = false} = {}) {
@@ -139,13 +188,15 @@ export class SailMedia {
         vp8(pc.addTransceiver(track,
           { direction: 'sendonly', sendEncodings: encoding }));
       }
-      for (let i = 0; i < this.limit; i++) {
-        vp8(pc.addTransceiver('video', { direction: 'recvonly' }));
+      if (canvas || state.needed) {
+        await this.negotiate(state);
+        while (this.pending || this.glare) {
+          if (performance.now() >= until) throw Error('SFU did not answer');
+          await new Promise(resolve => setTimeout(resolve, 100));
+          state = await this.exchange({ Pulse: this.requests() });
+          await this.negotiate(state);
+        }
       }
-      await pc.setLocalDescription(await pc.createOffer());
-      state = await this.exchange({ Offer: pc.localDescription.sdp });
-      await wait(s => s.answer);
-      await pc.setRemoteDescription({ type: 'answer', sdp: state.answer });
       this.ready = true;
       this.update(this);
       this.pulse();
@@ -154,7 +205,11 @@ export class SailMedia {
 
   pulse() {
     this.timer = setTimeout(() => {
-      this.serial(() => this.exchange({ Pulse: this.requests() })).then(() => {
+      this.serial(async () => {
+        const state = await this.exchange({ Pulse: this.requests() });
+        await this.negotiate(state);
+        await this.bindReadyWatches();
+      }).then(() => {
         if (this.active) this.pulse();
       }).catch(error => this.close(error.message));
     }, 200);
@@ -171,9 +226,7 @@ export class SailMedia {
       c.ship === sail.ship && c.attached && c.generation === sail.generation);
   }
 
-  bind(w, mid) {
-    const receiver = this.pc.getTransceivers().find(t => t.mid === mid)?.receiver;
-    if (!receiver) throw Error('SFU admitted an unknown video section');
+  bind(w, receiver) {
     const video = document.createElement('video');
     video.autoplay = true;
     video.muted = true;
@@ -182,29 +235,24 @@ export class SailMedia {
     w.video = video;
     w.canvas = document.createElement('canvas');
     const ctx = w.canvas.getContext('2d', { alpha: false });
-    const decoded = (now, metadata) => {
+    const decoded = now => {
       if (this.watches.get(w.sail.ship) !== w || w.video !== video) return;
       if (!this.currentCaptain(w.sail)) {
         this.clear(w);
         this.update(this);
         return;
       }
-      // A reused receiver can deliver an old decoded frame after subscription.
-      // Only copy the frame whose RTP timestamp belongs to the negotiated source.
-      const matching = receiver.getSynchronizationSources().filter(s => s.rtpTimestamp === metadata.rtpTimestamp);
-      if (matching.length === 1 && matching[0].source === w.source) {
-        if (w.canvas.width !== video.videoWidth || w.canvas.height !== video.videoHeight) {
-          w.canvas.width = video.videoWidth;
-          w.canvas.height = video.videoHeight;
-        }
-        ctx.drawImage(video, 0, 0);
-        const publish = !w.last || w.stale;
-        w.last = now;
-        if (publish) {
-          w.stale = false;
-          this.view.setSailSource(w.sail.ship, w.canvas);
-          this.update(this);
-        }
+      if (w.canvas.width !== video.videoWidth || w.canvas.height !== video.videoHeight) {
+        w.canvas.width = video.videoWidth;
+        w.canvas.height = video.videoHeight;
+      }
+      ctx.drawImage(video, 0, 0);
+      const publish = !w.last || w.stale;
+      w.last = now;
+      if (publish) {
+        w.stale = false;
+        this.view.setSailSource(w.sail.ship, w.canvas);
+        this.update(this);
       }
       w.frame = video.requestVideoFrameCallback(decoded);
     };

@@ -40,14 +40,13 @@ def wait_listener(process, port):
 
 
 @contextmanager
-def start(command, log, ready, *, cwd=ROOT, keep=None):
+def start(command, log, ready, *, cwd=ROOT):
     with log.open("w", encoding="utf-8") as out, subprocess.Popen(
         command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     ) as process:
         def record(line):
-            if keep is None or keep(line):
-                out.write(line)
-                out.flush()
+            out.write(line)
+            out.flush()
 
         def copy_output():
             for line in process.stdout:

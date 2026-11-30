@@ -159,7 +159,7 @@ fn boat_guest(mut tickets: List[BoatTicket], service: BoatService, now: u64, dig
     let BoatGuest(admission: admission, ack: ack, action: take action) = take packet
     let leaving = match view action {
         Join(true, Desktop) if admission == 0 && tickets[i].admission == 0 => false,
-        Offer(_) if admission != 0 && admission == tickets[i].admission => false,
+        Offer(_, _) if admission != 0 && admission == tickets[i].admission => false,
         Pulse(requested) if list.len(requested) == 0 && admission != 0 && admission ==
             tickets[i].admission => false,
         Leave if admission != 0 && admission == tickets[i].admission => true,

@@ -16,8 +16,18 @@ pub fn policy(image: ocean.world.Snapshot) -> Policy {
 pub type Watch: codec + send {
     sail: ocean.world.Sail,
     tier: u8,
-    mid: Option[String],
-    after: u64,
+    binding: Option[Binding],
+}
+
+pub type Binding: key + codec + send {
+    mid: String,
+    epoch: u64,
+    source: webrtc_sfu.peer.BindingSource,
+}
+
+pub type Release: codec + send {
+    publication: u64,
+    stop: Option[webrtc_sfu.peer.TrackStop],
 }
 
 pub type Ice: codec + send {
@@ -37,10 +47,12 @@ pub type Offer: codec + send {
     sdp: String,
 }
 
+pub type OfferResult: codec + send = Accepted(u64, String) | Glare(u64) | Refused(u32, u64)
+
 pub type Device: codec + send = Desktop | Phone | Measurement
 
-pub type Action: codec + send = Join(bool, Device) | Offer(String) | Answer(u64, String) | Pulse(
-    List[LayerRequest]) | Leave
+pub type Action: codec + send = Join(bool, Device) | Offer(u64, String) | Answer(u64, String)
+    | Pulse(List[LayerRequest]) | Leave
 
 pub type Request: codec + send {
     generation: u64,
@@ -51,11 +63,13 @@ pub type Request: codec + send {
 pub type State: codec + send {
     admission: u64,
     ice: Option[Ice],
-    answer: Option[String],
+    result: Option[OfferResult],
     sails: List[ocean.world.Sail],
     watches: List[Watch],
     limit: u8,
+    needed: u8,
     offer: Option[Offer],
+    releases: List[Release],
     own: Option[ocean.world.Sail],
 }
 
@@ -142,16 +156,6 @@ fn receive_slots(text: Bytes, publish: bool) -> Option[u8] {
                 sends += 1
             },
             RecvOnly => {
-                // The SFU announces the primary SSRC in the FID pair on a re-offer.
-                let mut paired = false
-                for f in m.formats {
-                    if f.codec == Rtx && f.apt == vp8 {
-                        paired = true
-                    }
-                }
-                if !paired {
-                    return None
-                }
                 receives += 1
             },
             _ => return None,
