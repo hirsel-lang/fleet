@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start
 
+# The minimap's half-width in metres (web/game/minimap.js SPAN).
+SPAN = 80
 SIZES = [("phone", 360, 780, 2, True), ("tablet", 768, 1024, 2, True), ("desktop", 1440, 900, 1, False)]
 
 # Every visible control must be the topmost element at its own centre (nothing covers it), and
@@ -91,10 +93,10 @@ MAP_LAYOUT = """
       rect: [r.left, r.top, r.right, r.bottom].map(Math.round) };
 """
 
-# Three named captains around the harbour. `place` puts the other two where the chart has a known
-# answer: north up, Bram 200 m along +x (right of centre) and Tove 200 m along -z (above centre).
-# Heading up, Tove is 120 m dead ahead (straight up) and Bram 120 m to the camera's right, which
-# lookAt puts along forward x up = (-cos h, sin h) for heading h (right of centre).
+# Three named captains around the harbour. The chart is centred on your ship, and `place` puts the
+# other two where it has a known answer: north up, Bram 70 m along +x (right of you) and Tove 70 m
+# along -z (above you). Heading up, Tove is 60 m dead ahead (straight up) and Bram 60 m to the
+# camera's right, which lookAt puts along forward x up = (-cos h, sin h) for heading h (right of you).
 MAP_SCENE = """
     const { createHarbourView } = await import('/game/harbour.js');
     const canvas = document.createElement('canvas');
@@ -112,8 +114,8 @@ MAP_SCENE = """
     window.place = mode => {
       const f = Math.sin(self.h), g = Math.cos(self.h);
       const [bram, tove] = mode === 'heading'
-        ? [[self.x - 120 * g, self.z + 120 * f], [self.x + 120 * f, self.z + 120 * g]]
-        : [[200, 0], [0, -200]];
+        ? [[self.x - 60 * g, self.z + 60 * f], [self.x + 60 * f, self.z + 60 * g]]
+        : [[self.x + 70, self.z], [self.x, self.z - 70]];
       sea.applyFrame({ tick: Date.now(), timeOfDay: 0.2, wind: { dir: 2.2, speed: 6 }, ships: [
         ship(7, 'Marlinspike', self.x, self.z, self.h, true),
         ship(8, 'Bram', bram[0], bram[1], 1.9, false),
@@ -124,7 +126,8 @@ MAP_SCENE = """
     await new Promise(r => setTimeout(r, 800));
 """
 
-# Where the chart should draw a world-frame offset (dx right, dy down, in metres at `span` half-width).
+# Where the chart should draw a world-frame offset from your ship (dx right, dy down, in metres at
+# `span` half-width).
 CHART_AT = """
     const c = document.querySelector('.mm-chart'), r = c.getBoundingClientRect();
     const s = c.clientWidth / (2 * arguments[2]);
@@ -320,15 +323,24 @@ def check_minimap(chrome, origin, shots):
         chart = chrome.guest(MAP_LAYOUT)
         assert chart["shown"] and chart["inside"] and not chart["covered"] and not chart["clash"], (name, chart)
         assert chart["touch"] == mobile, (name, chart)
-        names = {"Bram": named(chrome, 200, 0, 360, mobile), "Tove": named(chrome, 0, -200, 360, mobile),
-                 "Marlinspike": named(chrome, 30, -20, 360, mobile)}
+        names = {"Bram": named(chrome, 70, 0, SPAN, mobile), "Tove": named(chrome, 0, -70, SPAN, mobile),
+                 "Marlinspike": named(chrome, 0, 0, SPAN, mobile)}
         assert names == {"Bram": "Bram", "Tove": "Tove", "Marlinspike": "Marlinspike (you)"}, (name, names)
-        point(chrome, 4, height / 2, False)
-        chrome.wait_js("document.querySelector('.mm-tip').hidden || null") if not mobile else None
+        if mobile:
+            # A tapped name stays until the next tap elsewhere, which hides it at once.
+            time.sleep(3)
+            kept = chrome.guest("const t = document.querySelector('.mm-tip'); return !t.hidden && t.textContent")
+            point(chrome, width / 2, 120, True)
+            gone = chrome.guest("await new Promise(r => setTimeout(r, 150)); return document.querySelector('.mm-tip').hidden")
+            assert kept == "Marlinspike (you)" and gone, (name, kept, gone)
+        else:
+            point(chrome, 4, height / 2, False)
+            chrome.wait_js("document.querySelector('.mm-tip').hidden || null")
         chrome.screenshot(shots / f"minimap-{name}.png")
         out["widths"][name] = {"layout": chart, "names": names}
         print(f"Minimap {name} {width}px: {chart['rect']}, clear of every control; "
-              f"{'tapping' if mobile else 'hovering'} named Bram (east), Tove (north) and you.", flush=True)
+              f"{'tapping' if mobile else 'hovering'} named Bram (east), Tove (north) and you"
+              f"{'; the tapped name stayed until a tap elsewhere hid it' if mobile else ''}.", flush=True)
         chrome.guest("sea.dispose()")
 
     # 6. Heading up turns the chart with the camera; N and both switches persist across a reload.
@@ -339,8 +351,8 @@ def check_minimap(chrome, origin, shots):
     switches = "[...document.querySelectorAll('.fs-panel section')].find(s => s.querySelector('h3').textContent === 'Map').querySelectorAll('.fs-switch')"
     chrome.guest(f"{switches}[1].click(); document.querySelector('.fs-close').click(); place('heading');"
                  " await new Promise(r => setTimeout(r, 800))")
-    turned = {"Tove": named(chrome, 0, -120, 240, False), "Bram": named(chrome, 120, 0, 240, False),
-              "Marlinspike": named(chrome, 0, 0, 240, False)}
+    turned = {"Tove": named(chrome, 0, -60, SPAN, False), "Bram": named(chrome, 60, 0, SPAN, False),
+              "Marlinspike": named(chrome, 0, 0, SPAN, False)}
     assert turned == {"Tove": "Tove", "Bram": "Bram", "Marlinspike": "Marlinspike (you)"}, turned
     chrome.screenshot(shots / "minimap-heading-up.png")
     chrome.guest("document.activeElement.blur()")

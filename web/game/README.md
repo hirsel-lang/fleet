@@ -115,14 +115,25 @@ Every change applies at once. `window.__fleetSettings` exposes `open` and `quali
 ## Minimap
 
 `minimap.js` draws a chart in the HUD's bottom-left corner (lifted above the touch bar whenever
-they would share a column), hidden while a sail screen has focus. It shows the islands and the lighthouse with its
-berths, the ocean's edge, every ship in the last frame in its owner's colour (yours as the large
-yellow arrow, clamped to the rim when off the chart) and a wind vane pointing where the wind
-blows. Hover or tap a ship to see its captain. North up is a top-down view of the world frame:
-+x right, −z up, 720 m across centred on the lighthouse (every island). Heading up shows 480 m
-centred on your ship, turned so your heading points up, with an N marker on the rim. It reads
-the scene's smoothed ship state and draws into one 2D canvas at most 15 times a second, inside
-the frame (so `onFrame` includes it).
+they would share a column), hidden while a sail screen has focus. The chart is a top-down view of
+the world frame (+x right, −z up) 160 m across, centred on your ship; Heading up turns it so your
+heading points up and adds an N marker on the rim.
+
+- **Islands** are drawn at their real footprint. When the page loads, the minimap bakes each
+  island's outline from the harbour mesh the renderer draws: the parts above the waterline, seen
+  from above, as a ray-cast outline from the island's centre. Land, the island's top and the quay
+  are separate outlines. The shallows are the same 10 m and 22 m rings the water shader draws.
+- **The harbour** shows the quay, a foam ring at each berth (the `sim/sailing.hirsel` moorings)
+  and an anchor badge just outside them, at a fixed pixel size.
+- **Ships** are arrows in their owner's colour. Yours is white, drawn on top, with a translucent
+  cone from the renderer's camera showing where the view looks. Ships off the chart are clamped
+  to its rim.
+- **Names:** hover a ship with the mouse, or tap it, to see its captain. A tapped name follows
+  the ship until the next tap elsewhere.
+- A wind vane in the top-left corner points where the wind blows.
+
+It reads the scene's smoothed ship state and camera and draws into one 2D canvas at most 15 times
+a second, inside the frame (so `onFrame` includes it).
 
 ## Scene viewer
 

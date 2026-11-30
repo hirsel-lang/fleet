@@ -47,6 +47,9 @@ const MOORINGS = [[-1.676, -24.443], [-15.211, -19.206], [-23.409, -7.23], [-23.
 const OCEAN_HALF = 500;
 const renderIsles = ISLES.map(isle => ({ ...isle, z: -isle.z }));
 const renderMoorings = MOORINGS.map(([east, north]) => [east, -north]);
+// The lighthouse, quay and islets, built once: the renderer draws it and the minimap bakes its
+// coastlines from it.
+const HARBOUR_MESH = buildHarbour(ISLES);
 
 export function createHarbourView(canvas, opts = {}) {
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -75,7 +78,7 @@ export function createHarbourView(canvas, opts = {}) {
   const staticInst = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, staticInst);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]), gl.STATIC_DRAW);
-  const harbourMesh = celVao(gl, buildHarbour(ISLES), staticInst);
+  const harbourMesh = celVao(gl, HARBOUR_MESH, staticInst);
 
   const clouds = [];
   const cr = rng(5);
@@ -451,9 +454,10 @@ export function createHarbourView(canvas, opts = {}) {
   const octx = controls.overlay.getContext('2d');
   const audio = createAudio({ root });
   const minimap = createMinimap({
-    root, isles: renderIsles, moorings: renderMoorings, bound: OCEAN_HALF, touch,
+    root, isles: renderIsles, moorings: renderMoorings, land: HARBOUR_MESH, bound: OCEAN_HALF, touch,
     ships: () => ships.values(),
     wind: () => wind,
+    camera: () => cam,
     hidden: () => F.mode !== 'helm',
   });
   const settings = createSettings({
