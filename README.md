@@ -122,10 +122,9 @@ The harness creates a fresh ocean and two browser profiles for each route.
 Each captain's screenshots and decoder statistics are under `direct/` and
 `tcp/` in the evidence directory.
 
-## Multi-sail voyage
+## Guest media checks
 
-The multi-sail voyage uses `--route multi` and a test build with
-`MAX_WATCHES` set to four in `harbour/media/admission.hirsel`. Run the viewer and five publisher profiles together on Boat.
-Each publisher captures a different animated canvas. The voyage checks
-the colors and decoded sizes on the viewer, the fifth hull's pennant,
-and the remaining textures when a publisher leaves.
+`python3 harbour/trial/boat_media.py --suite capture` runs the guest helper on
+local X displays and checks capture, tiers, the decoder cap, pennants, offer
+limits and control. `--suite real` repeats the helper and two viewers on one
+Boat sandbox and deletes it afterwards.
