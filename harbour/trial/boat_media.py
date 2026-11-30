@@ -509,6 +509,8 @@ def capture_suite(args, evidence):
     shutil.rmtree(state, ignore_errors=True)
     for name in ("ocean-config", "ocean-volume"):
         (state / name).mkdir(parents=True)
+    # Four viewer browsers plus six sail owners exceed the default nine-seat ocean.
+    (state / "ocean-config/ocean-cap").write_text("16\n")
     subprocess.run([sys.executable, "-B", "measure/install.py", str(state), ORIGIN], cwd=ROOT,
                    check=True)
     # A measured desktop decoder cap of four, so a fifth source must stay a pennant.
