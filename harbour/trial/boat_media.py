@@ -855,6 +855,7 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
                 return true;""", i, os.getpid() % 1000, device)
         if opened is not True:
             raise Failed(f"sail owner {i} did not open: {opened}")
+    host.until("owners.every(s => s.prediction.current)", 60, "sail owners placed")
     ships = host.js("return owners.map(s => s.prediction.current.ship)")
     expected = {str(ship): DESK_RGB[c] for ship, c in zip(ships, colors)}
     viewer.js("watchColours(args[0]); return true", expected)
