@@ -29,6 +29,8 @@ import threading
 import time
 import urllib.parse
 
+from workspace import gateway_fixture
+
 FLEET = Path(__file__).resolve().parents[2]
 CLIENT_ID = "fixture-client"
 CLIENT_SECRET = "fixture +&=% client secret"
@@ -38,6 +40,7 @@ SENTINEL = "SENTINEL"
 # Fixed ports inside the private network namespace; grants are baked at build time.
 MOCK_PORT = 18443
 HARBOUR_PORT = 18080
+PUBLIC_ORIGIN = "http://localhost:8080"
 
 
 class Fail(Exception):
@@ -206,6 +209,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, {"user": {"login": profile["login"]}})
             return self.reply(200, {"user": {"id": user, "login": profile["login"],
                                              "displayName": profile["display"]}})
+        if url.path == "/api/v1/orgs":
+            return self.reply(200, {"orgs": [
+                {"id": user, "name": "Personal", "type": "personal"},
+                {"id": "team", "name": "Test team", "type": "org"},
+            ]})
+        target = re.fullmatch(r"/api/v1/sandboxes/([^/]+)", url.path)
+        if target:
+            sandbox = self.boat.sandboxes.get(target.group(1))
+            org = query.get("org", [""])[0]
+            if not sandbox or user not in sandbox["visible"] or sandbox["org"] != org:
+                return self.fail(404, "not_found")
+            return self.reply(200, {"sandbox": {k: sandbox[k] for k in ("id", "name", "state", "labels")}})
         if url.path == "/api/v1/sandboxes":
             self.boat.count(user, "list")
             org = query.get("org", [""])[0]
@@ -224,7 +239,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             status = "completed" if op["polls"] >= 2 else "processing"
             if status == "completed":
                 self.boat.sandboxes[op["sandbox"]]["state"] = "deleted"
-            return self.reply(200, {"operation": {"id": op["id"], "status": status}})
+            return self.reply(200, {"operation": {"id": op["id"], "status": status,
+                                                  "kind": "sandbox", "targetId": op["sandbox"]}})
         return self.fail(404, "not_found")
 
     def do_POST(self):
@@ -341,7 +357,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 self.boat.operations[op["id"]] = op
         if self.boat.once("delete-drop"):
             return self.drop()
-        return self.reply(202, {"operation": {"id": op["id"], "status": "pending"}})
+        return self.reply(202, {"operation": {"id": op["id"], "status": "pending",
+                                              "kind": "sandbox", "targetId": op["sandbox"]}})
 
 
 class Browser:
@@ -446,18 +463,27 @@ class Processes:
         self.digest = digest
         self.ocean = None
         self.harbour = None
+        self.fixture = root / "fixture/harbour"
         self.logs = root / "logs"
         self.logs.mkdir(exist_ok=True)
-        self.env = {"PATH": os.environ.get("PATH", os.defpath),
+        self.env = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath),
                     "TMPDIR": os.environ.get("TMPDIR", str(root)),
-                    "HIRSEL_JOBS": os.environ.get("HIRSEL_JOBS", "4")}
+                    "HIRSEL_JOBS": os.environ.get("HIRSEL_JOBS", "2")}
+        if "XDG_CACHE_HOME" in os.environ:
+            self.env["XDG_CACHE_HOME"] = os.environ["XDG_CACHE_HOME"]
 
     def build(self):
+        gateway_fixture(self.root / "fixture")
+        shutil.copytree(FLEET / "web", self.root / "web", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("sdk"))
         subprocess.run([self.hirsel, "build", str(FLEET / "harbour/ocean"), "-o",
                         str(self.root / "bin/ocean")], check=True, env=self.env, cwd=FLEET,
                        stdout=subprocess.DEVNULL)
         subprocess.run(self.harbour_build(), check=True, env=self.env, cwd=FLEET,
                        stdout=subprocess.DEVNULL)
+        subprocess.run([self.hirsel, "sdk", "ts", str(self.root / "bin/ocean"),
+                        "--output", str(self.root / "web/net/sdk/ocean")], check=True,
+                       env=self.env, cwd=FLEET, stdout=subprocess.DEVNULL)
 
     def start_ocean(self):
         for attempt in range(2):
@@ -483,8 +509,8 @@ class Processes:
                f"Connect 127.0.0.1/32 18004-18005;Resolve localhost;"
                f"Connect 127.0.0.1/32 {self.mock_port}-{self.mock_port};"
                f"Tls localhost {self.mock_port}-{self.mock_port} Roots=sha256:{self.digest}")
-        return [self.hirsel, "build", str(FLEET / "harbour"), "-o", str(self.root / "bin/harbour"),
-                "--dir", str(self.root / "web"), "--dir", str(self.root / "vm/dist"),
+        return [self.hirsel, "build", str(self.fixture), "--locked", "-o", str(self.root / "bin/harbour"),
+                "--dir", str(self.root / "web"),
                 "--dir", str(self.root / "ocean-volume/harbour-private"),
                 "--grant", net, "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
                 "--grant", "Stdout", "--grant", "Stderr", "--grant", "Env=BOAT_CLIENT_ID",
@@ -549,7 +575,7 @@ class Processes:
 
 
 def provision(root, origin, pem):
-    for d in ("ocean-config", "ocean-volume/harbour-private", "web", "vm/dist", "bin", "keys"):
+    for d in ("ocean-config", "ocean-volume/harbour-private", "web", "bin", "keys"):
         (root / d).mkdir(parents=True, exist_ok=True)
     for d in ("ocean-config", "ocean-volume", "ocean-volume/harbour-private"):
         (root / d).chmod(0o700)
@@ -617,13 +643,13 @@ def prepare(hirsel):
     store_laws(hirsel)
     root = Path(tempfile.mkdtemp(prefix="boat-oauth-", dir=os.environ.get("TMPDIR")))
     pem = mock_tls(root)
-    provision(root, f"http://127.0.0.1:{HARBOUR_PORT}", pem)
+    provision(root, PUBLIC_ORIGIN, pem)
     print("building ocean and harbour", flush=True)
     Processes(hirsel, root, MOCK_PORT, HARBOUR_PORT, hashlib.sha256(pem).hexdigest()).build()
     return root
 
 
-def lifecycle(root):
+def lifecycle(root, started=None):
     boat = Boat()
     boat.users = {
         "u-alice": {"login": "alice", "display": "Émeline", "scopes": SCOPES, "lifetime": 3600},
@@ -641,7 +667,7 @@ def lifecycle(root):
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     port = HARBOUR_PORT
-    origin = f"http://127.0.0.1:{port}"
+    origin = PUBLIC_ORIGIN
     procs = Processes(os.environ["BOAT_OAUTH_HIRSEL"], root, httpd.server_port,
                       port, hashlib.sha256(pem).hexdigest())
     passed = []
@@ -659,6 +685,8 @@ def lifecycle(root):
     try:
         procs.start_ocean()
         procs.start_harbour()
+        if started is not None:
+            started()
         print("lifecycle", flush=True)
 
         # Sign-in with reserved characters in the code, secret and tokens.
@@ -767,7 +795,7 @@ def lifecycle(root):
         boat.arm("create-in-progress")
         results = []
         tabs = [threading.Thread(target=lambda org=org: results.append(
-            alice.json("POST", "/boat/create", {"org": org}))) for org in ("personal", "team")]
+            alice.json("POST", "/boat/create", {"org": org, "environment": "trial"}))) for org in ("personal", "team")]
         for t in tabs:
             t.start()
         for t in tabs:
@@ -794,6 +822,8 @@ def lifecycle(root):
         procs.kill_ocean()
         procs.start_ocean()
         procs.start_harbour()
+        if started is not None:
+            started()
         bound = wait_for(lambda: (lambda v: v if v.get("phase") == "bound" else None)(
             erin.session()), "erin's create did not recover after restarts", timeout=60)
         check(boat.n("u-erin", "charged") == 1, "a crash charged a second sandbox")

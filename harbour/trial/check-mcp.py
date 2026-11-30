@@ -9,8 +9,7 @@ from urllib.request import Request, urlopen
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vm"))
-from check import Chrome, start
+from browser import Chrome, start
 
 
 class Captain:
@@ -122,7 +121,7 @@ if __name__ == "__main__":
         for credential, name in ((args.north, "North"), (args.south, "South")):
             browser = Chrome(driver, args, path, path / name, netlog=False)
             stack.callback(browser.quit)
-            browser.go(origin + "/licenses")
+            browser.go(origin + "/blank.html")
             browser.guest("""const {HarbourSession} = await import('/net/session.js');
                 window.session = await HarbourSession.open({name: args[0], credential: async () => args[1]});
             """, name, credential.read_text().strip())

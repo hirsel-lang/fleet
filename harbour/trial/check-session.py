@@ -12,8 +12,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "vm"))
-from check import Chrome, start, wait_listener
+from browser import Chrome, start, wait_listener
 from room_browser import NEXT_FRAME, edge
 
 
@@ -35,7 +34,7 @@ def ocean(args):
 
 
 def open_captain(chrome, origin, name):
-    chrome.go(origin + "/licenses")
+    chrome.go(origin + "/blank.html")
     return chrome.guest(NEXT_FRAME + """
         const { HarbourSession } = await import('/net/session.js');
         const { createHarbourView } = await import('/game/harbour.js');

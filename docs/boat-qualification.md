@@ -1,8 +1,18 @@
-# Real Boat sail qualification, lane 8008
+# Boat desktop qualification
 
-**Result: blocked before provisioning.** The browser harbour is the qualified release path. The real Boat sail did not run.
+Use the pinned Fleet toolchain and the sandboxed Chrome and ChromeDriver pair.
 
-- This trial used Hirsel `4bfca2bb`. `hirsel fleet sim --help` exited 0. `hirsel fleet armada --ships 1`, `hirsel fleet attach --help` and `hirsel fleet up --local` each exited 2 with `InvalidInput` and no effect.
-- Boat's personal-wallet limits query reported `canStart: true`. The lane had no `BOAT_API_KEY` grant. A request for a short-lived key with `account.read,sandbox.create,sandbox.read,sandbox.delete-own,exec,file.write` returned HTTP 403 `api_key_action_forbidden`. The host CLI credential has 18 actions and wildcard sandbox and environment access. The lane stopped before any create request.
-- VM count (intended/created/deleted): **1/0/0**. This lane owns zero VMs. There is no VM deletion operation to verify.
-- X display capture, owner input, off-host VP8 over direct UDP and forced TURN/TCP, and redaction of sail receipts remain unverified. The scope refusal above concerns credential provisioning.
+- `python3 harbour/trial/boat_oauth.py --suite lifecycle` runs the private TLS
+  provider fixture against a native Harbour and Disk Store.
+- `python3 harbour/trial/boat_media.py --suite capture` drives a real X desktop
+  through the guest capture helper and checks decoded streams and input.
+- `python3 harbour/trial/boat_media.py --suite real` is a host-only check that
+  provisions one short-lived sandbox and verifies its deletion. Its scoped
+  credential is available solely to the host Hirsel fixture through a file
+  Secret grant.
+- `python3 harbour/trial/boat_cutover.py --suite install` exercises the existing
+  Store with the 8026 toolchain, then opens it with the candidate. Set
+  `FLEET_8026_HIRSEL` to the 8026 CLI and `HIRSEL` to the current CLI.
+- `python3 harbour/trial/boat_cutover.py --suite deployed --origin https://fleet.hirsel.ai`
+  checks the public entry and the live Boat authorization redirect. Signing in
+  and viewing a desktop require a consenting Boat user.

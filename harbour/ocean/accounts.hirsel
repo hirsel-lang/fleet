@@ -33,6 +33,7 @@ pub type Step: codec + send = Issued | Created(String) | Retry(u64, String) | De
     | Accepted(String) | Released | Hold(String)
 
 pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Look(Credential) | Touch(Credential)
+    | ClaimDevice(Credential, Bytes) | SessionIdentity(String, Bytes)
     | Begin(Credential, Bytes, Bytes, String, berths.Endpoints)
     | Consume(Credential, Bytes, Option[String])
     | Stage(Bytes, berths.Staged) | Accept(Bytes, String, Option[String], Fresh) | Fail(Bytes)
@@ -41,6 +42,7 @@ pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Look(Credential) | Tou
     | Load(String) | RefreshBegin(String, u64) | RefreshDone(String, u64, berths.Staged)
     | Consent(String, u64) | Expire(String) | Advance(String, String, Step) | Revoked(String, bool)
     | Pair(String, String, Bytes, u64) | Guest(Bytes)
+    | GetCapture(String) | PublicationIdentity(u32, u64) | ControllerIdentity(u32, u64)
 
 pub type View: codec + send {
     subject: Bytes,
@@ -83,7 +85,7 @@ pub type Paired: codec + send {
 pub type Reply: codec + send = Viewed(View) | Done | Started(Exchange) | Users(List[String])
     | Loaded(Work) | Rotating(berths.Grant) | Publication(Paired)
     // A refusal whose bookkeeping must commit (a spent state, lost consent, a held claim).
-    | Refused(Fault)
+    | Target(Bytes, berths.Ownership, Option[berths.Publication]) | Controller(String, View) | Refused(Fault)
 
 // Phase tags let a caller test a row's state and then rewrite that row.
 fn bphase(p: berths.BindingPhase) -> u8 {
@@ -274,6 +276,7 @@ fn next_due(grant: Option[berths.Grant], binding: Option[berths.Binding], at: u6
         match view b.phase {
             Planned => consider(b.next_attempt),
             Issued => consider(b.next_attempt),
+            Bound => consider(b.next_attempt)
             Retiring => consider(b.next_attempt),
             Deleting => consider(b.next_attempt),
             _ => {},
@@ -310,6 +313,15 @@ fn ceremony(tx: store.Tx, t: berths.Private, state: Bytes) -> Result[berths.Cere
         return Error(Missing)
     }
     Ok(row)
+}
+
+fn retire_publication(mut tx: store.Tx, t: berths.Private, ship: u32) -> Result[(), Fault] {
+    if let Some(take existing) = store.fetch(tx, t.publications, ship) ?=> |_| Storage {
+        let mut retired = take existing
+        retired.digest = None
+        store.put(mut tx, t.publications, ship, retired) ?=> |_| Storage
+    }
+    Ok(())
 }
 
 fn fence_all(mut tx: store.Tx, t: berths.Private, user: String, at: u64) -> Result[(), Fault] {
@@ -351,9 +363,41 @@ fn fence_all(mut tx: store.Tx, t: berths.Private, user: String, at: u64) -> Resu
         }
     }
     for ship in ships {
-        let _ = store.delete(mut tx, t.publications, ship) ?=> |_| Storage
+        retire_publication(mut tx, t, ship)?
     }
     Ok(())
+}
+
+fn capture_allowed(grant: berths.Grant, at: u64) -> bool {
+    let Active = view grant.standing else {
+        return false
+    }
+    at < grant.fleet_expires && has(grant.scopes, "sandbox.read") &&
+        has(grant.scopes, "desktop") && has(grant.scopes, "exec")
+}
+
+fn current_publication(tx: store.Tx, tables: berths.Tables, ship: u32, row: berths.Publication,
+    at: u64) -> Result[Paired, Fault] {
+    let t = view tables.account
+    let Some(account) = store.fetch(tx, t.accounts, row.user) ?=> |_| Storage else {
+        return Error(Unauthorized)
+    }
+    let Some(grant) = store.fetch(tx, t.grants, row.user) ?=> |_| Storage else {
+        return Error(Unauthorized)
+    }
+    let Some(binding) = store.fetch(tx, t.bindings, row.user) ?=> |_| Storage else {
+        return Error(Unauthorized)
+    }
+    let Some(owner) = store.fetch(tx, tables.captains, account.captain) ?=> |_| Storage else {
+        return Error(Unauthorized)
+    }
+    if row.digest == None || at >= row.expires_at || !capture_allowed(grant, at) ||
+        grant.epoch != row.grant_epoch || bphase(binding.phase) != 2 ||
+        binding.target != Some(clone(row.target)) || owner.generation != row.ship_generation ||
+        owner.ship != ship {
+        return Error(Unauthorized)
+    }
+    Ok(Paired(ship, captain: clone(account.captain), publication: clone(row)))
 }
 
 pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take op: Op) ->
@@ -373,6 +417,31 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Viewed(view_of(tx, tables, row)?))
         },
         Look(take c) => Ok(Viewed(view_of(tx, tables, session(tx, t, c, at)?)?)),
+        ClaimDevice(take c, take subject) => {
+            let mut row = session(tx, t, c, at)?
+            if row.user != None || !list.starts_with(subject, b"device/") {
+                return Error(Forbidden)
+            }
+            if let Some(device) = view row.device {
+                if device != subject {
+                    return Error(Forbidden)
+                }
+            }
+            row.subject = clone(subject)
+            row.device = Some(take subject)
+            store.put(mut tx, t.sessions, c.id, row) ?=> |_| Storage
+            Ok(Viewed(view_of(tx, tables, row)?))
+        },
+        SessionIdentity(take id, take subject) => {
+            let Some(row) = store.fetch(tx, t.sessions, id) ?=> |_| Storage else {
+                return Error(Unauthorized)
+            }
+            if row.subject != subject {
+                return Error(Unauthorized)
+            }
+            let verified = session(tx, t, Credential(id: take id, digest: clone(row.digest)), at)?
+            Ok(Viewed(view_of(tx, tables, verified)?))
+        },
         Touch(take c) => {
             let row = session(tx, t, c, at)?
             if let Some(user) = view row.user {
@@ -642,7 +711,12 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             if grant.version != version {
                 return Error(Stale)
             }
-            let reduced = list.len(staged.scopes) < list.len(grant.scopes)
+            let mut reduced = false
+            for scope in grant.scopes {
+                if !has(staged.scopes, scope) {
+                    reduced = true
+                }
+            }
             grant.access = clone(staged.access)
             grant.refresh = clone(staged.refresh)
             grant.access_expires = at + staged.lifetime_ms
@@ -661,7 +735,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                     }
                 }
                 for ship in ships {
-                    let _ = store.delete(mut tx, t.publications, ship) ?=> |_| Storage
+                    retire_publication(mut tx, t, ship)?
                 }
             }
             store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
@@ -710,10 +784,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             match take step {
                 Issued => {
                     let phase = bphase(binding.phase)
-                    if phase == 1 {
-                        return Ok(Done)
-                    }
-                    if phase != 0 {
+                    if phase != 0 && phase != 1 {
                         return Error(Stale)
                     }
                     // Paid work never follows cancellation, expiry or missing consent.
@@ -726,6 +797,9 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                     if grant.epoch != binding.epoch || !has(grant.scopes, "sandbox.create") ||
                         !has(grant.scopes, "sandbox.delete-own") || at >= binding.deadline {
                         return Error(Forbidden)
+                    }
+                    if phase == 1 {
+                        return Ok(Done)
                     }
                     binding.phase = Issued
                     binding.attempts += 1
@@ -823,6 +897,51 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             reschedule(mut tx, t, user)?
             Ok(Done)
         },
+        GetCapture(take user) => {
+            let Some(account) = store.fetch(tx, t.accounts, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let Some(owner) = store.fetch(tx, tables.captains, account.captain) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let previous = store.fetch(tx, t.publications, owner.ship) ?=> |_| Storage
+            Ok(Target(clone(account.captain), clone(owner), take previous))
+        },
+        ControllerIdentity(ship, generation) => {
+            let mut sessions = store.range(tx, t.sessions, Unbounded, Unbounded) ?=> |_| Storage
+            let mut found: Option[Reply] = None
+            while let Some((id, row)) = store.next_in(tx, mut sessions) ?=> |_| Storage {
+                if row.expires_at <= at || list.len(row.subject) == 0 {
+                    continue
+                }
+                let Some(owner) = store.fetch(tx, tables.captains, row.subject) ?=> |_| Storage else {
+                    continue
+                }
+                if owner.ship != ship || owner.generation != generation {
+                    continue
+                }
+                let c = Credential(id: clone(id), digest: clone(row.digest))
+                if let Ok(live) = session(tx, t, c, at) {
+                    if let Some(_) = view found {
+                        return Error(Conflict)
+                    }
+                    found = Some(Controller(clone(id), view_of(tx, tables, live)?))
+                }
+            }
+            match take found {
+                Some(take reply) => Ok(take reply),
+                None => Error(Unauthorized),
+            }
+        },
+        PublicationIdentity(ship, epoch) => {
+            let Some(row) = store.fetch(tx, t.publications, ship) ?=> |_| Storage else {
+                return Error(Unauthorized)
+            }
+            if row.publish_epoch != epoch {
+                return Error(Stale)
+            }
+            Ok(Publication(current_publication(tx, tables, ship, row, at)?))
+        },
         Pair(take user, take intent, take digest, ship_generation) => {
             let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage else {
                 return Error(Missing)
@@ -842,10 +961,24 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             let Some(target) = view binding.target else {
                 return Error(Stale)
             }
-            if binding.intent != intent || list.len(digest) != 32 {
+            let Some(owner) = store.fetch(tx, tables.captains, account.captain) ?=> |_| Storage else {
+                return Error(Stale)
+            }
+            if binding.intent != intent || list.len(digest) != 32 ||
+                owner.generation != ship_generation || !capture_allowed(grant, at) {
                 return Error(Stale)
             }
             let previous = store.fetch(tx, t.publications, account.ship) ?=> |_| Storage
+            if let Some(p) = view previous {
+                if p.grant_epoch == grant.epoch && p.ship_generation == ship_generation &&
+                    p.target == target && p.digest == Some(clone(digest)) {
+                    if at >= p.expires_at {
+                        return Error(Expired)
+                    }
+                    return Ok(Publication(Paired(ship: account.ship, captain: clone(account.captain),
+                        publication: clone(p))))
+                }
+            }
             let publish_epoch = match view previous {
                 Some(p) => p.publish_epoch + 1,
                 None => 1,
@@ -854,18 +987,15 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 grant_epoch: grant.epoch, ship_generation, publish_epoch, digest: Some(take digest),
                 expires_at: at + CEREMONY_MS)
             store.put(mut tx, t.publications, account.ship, row) ?=> |_| Storage
-            Ok(Done)
+            Ok(Publication(Paired(ship: account.ship, captain: clone(account.captain),
+                publication: clone(row))))
         },
         Guest(take digest) => {
             let mut rows = store.range(tx, t.publications, Unbounded, Unbounded) ?=> |_| Storage
             while let Some((ship, row)) = store.next_in(tx, mut rows) ?=> |_| Storage {
                 if let Some(d) = view row.digest {
                     if std.hmac.equal(d, digest) && at < row.expires_at {
-                        let Some(account) = store.fetch(tx, t.accounts, row.user) ?=> |_| Storage else {
-                            return Error(Missing)
-                        }
-                        return Ok(Publication(Paired(ship, captain: clone(account.captain),
-                            publication: clone(row))))
+                        return Ok(Publication(current_publication(tx, tables, ship, row, at)?))
                     }
                 }
             }

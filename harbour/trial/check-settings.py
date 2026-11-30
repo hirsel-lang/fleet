@@ -13,8 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "vm"))
-from check import Chrome, start
+from browser import Chrome, start
 
 # The minimap's half-width in metres (web/game/minimap.js SPAN).
 SPAN = 80
@@ -258,7 +257,7 @@ def check(args):
 
         # 2. Esc opens and closes; M mutes from the helm.
         metrics(chrome, 1280, 800, 1, False)
-        chrome.go(origin + "/licenses")
+        chrome.go(origin + "/blank.html")
         chrome.guest(SCENE)
         press(chrome, 640, 600)  # first gesture starts audio
         playing(chrome, "sail")
@@ -325,7 +324,7 @@ def check(args):
               quality: __fleetSettings.quality }; })()""")
         assert high == 2560 and applied["canvas"] == 1280 and applied["quality"] == "low", (high, applied)
         chrome.guest("sea.dispose()")
-        chrome.go(origin + "/licenses")
+        chrome.go(origin + "/blank.html")
         reloaded = chrome.guest(SCENE)
         assert reloaded == {"settings": {"muted": False, "music": 0.25, "effects": 0.6, "track": "auto"},
                             "quality": "low"}, reloaded
@@ -353,7 +352,7 @@ def check_minimap(chrome, origin, shots):
     # 5. Three captains at each width: layout, names on hover (desktop) or tap (touch), north up.
     for name, width, height, scale, mobile in SIZES:
         metrics(chrome, width, height, scale, mobile)
-        chrome.go(origin + "/licenses")
+        chrome.go(origin + "/blank.html")
         chrome.guest("localStorage.removeItem('fleet.minimap')")
         chrome.guest(MAP_SCENE)
         chart = chrome.guest(MAP_LAYOUT)
@@ -381,7 +380,7 @@ def check_minimap(chrome, origin, shots):
 
     # 6. Heading up turns the chart with the camera; N and both switches persist across a reload.
     metrics(chrome, 1280, 800, 1, False)
-    chrome.go(origin + "/licenses")
+    chrome.go(origin + "/blank.html")
     chrome.guest(MAP_SCENE)
     chrome.guest("document.querySelector('.fs-gear').click()")
     switches = "[...document.querySelectorAll('.fs-panel section')].find(s => s.querySelector('h3').textContent === 'Map').querySelectorAll('.fs-switch')"
@@ -396,7 +395,7 @@ def check_minimap(chrome, origin, shots):
     hidden = chrome.wait_js("document.querySelector('.mm-root').hidden && localStorage.getItem('fleet.minimap')")
     assert json.loads(hidden) == {"show": False, "headingUp": True}, hidden
     chrome.guest("sea.dispose()")
-    chrome.go(origin + "/licenses")
+    chrome.go(origin + "/blank.html")
     chrome.guest(MAP_SCENE)
     restored = chrome.guest(f"""const [show, up] = {switches};
         return {{ hidden: document.querySelector('.mm-root').hidden, show: show.getAttribute('aria-checked'),

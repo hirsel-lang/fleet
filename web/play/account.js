@@ -3,7 +3,7 @@
 // stores a credential: the Place credential lives only in the caller's memory, and Boat tokens
 // never reach the browser.
 
-export const CSRF_HEADER = 'X-CSRF-Token';
+export const CSRF_HEADER = 'X-Fleet-CSRF';
 
 export class AccountError extends Error {
   constructor(status, body) {
@@ -22,21 +22,24 @@ async function readJson(reply) {
 // Normalize the session projection so the UI reads one shape.
 function project(raw) {
   const s = raw ?? {};
-  const caps = s.capabilities ?? {};
+  const caps = s.capabilities ?? s;
+  const phase = { bound: 'starting', deleting: 'cleanup' }[s.phase] ?? s.phase ?? 'none';
+  const missing = ['sandbox.read', 'desktop', 'exec', 'sandbox.create', 'sandbox.delete-own']
+    .filter(scope => !s.scopes?.includes(scope));
   return {
-    signedIn: s.status === 'signed-in',
+    signedIn: s.signed_in ?? s.status === 'signed-in',
     principal: String(s.principal ?? ''),
     name: s.name ?? null,
     ship: s.ship ?? null,
     generation: s.generation ?? null,
     csrf: String(s.csrf ?? ''),
     capabilities: { attach: !!caps.attach, create: !!caps.create, control: !!caps.control },
-    missing: Array.isArray(s.missing) ? s.missing : [],
+    missing: s.missing ?? missing,
     place: s.place ?? null,
-    binding: { phase: 'none', ...(s.binding ?? {}) },
+    binding: s.binding ?? { phase, provenance: s.provenance === 'owned' ? 'Owned' : 'Borrowed' },
     control: s.control ?? null,
-    cleanup: s.cleanup ?? null,
-    grantEpoch: s.grantEpoch ?? null,
+    cleanup: typeof s.cleanup === 'string' ? { state: s.cleanup } : s.cleanup ?? null,
+    grantEpoch: s.epoch ?? s.grantEpoch ?? null,
     notice: s.notice ?? null,
   };
 }
@@ -61,7 +64,7 @@ export class Account {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await readJson(reply);
-    if (data?.session) this.state = project(data.session);
+    if (data?.session || typeof data?.signed_in === "boolean") this.state = project(data.session ?? data);
     if (!reply.ok) throw new AccountError(reply.status, data);
     return { status: reply.status, data: data ?? {} };
   }
@@ -82,12 +85,12 @@ export class Account {
     return data;
   }
 
-  attach(org, sandboxId) { return this.send('POST', '/boat/attach', { org, sandboxId }); }
+  attach(org, sandboxId) { return this.send('POST', '/boat/attach', { org, id: sandboxId }); }
   create(org, environment) {
     return this.send('POST', '/boat/create', environment ? { org, environment } : { org });
   }
   grant(controller) { return this.send('POST', '/boat/control/grant', { controller }); }
-  revoke(epoch) { return this.send('POST', '/boat/control/revoke', { epoch }); }
+  revoke(epoch) { return this.send('POST', '/boat/control/revoke', { input_epoch: epoch }); }
   input(packet) { return this.send('POST', '/boat/input', packet); }
   disconnect() { return this.send('POST', '/auth/boat/disconnect', {}); }
 }

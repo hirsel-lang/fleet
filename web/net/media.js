@@ -58,7 +58,7 @@ export class SailMedia {
   }
 
   async exchange(action) {
-    const state = await this.session.media(this.admission, action);
+    const state = await this.session.media(this.admission, action, this.view.measureSources?.());
     if (!this.active) {
       if (typeof action === 'object' && 'Join' in action) {
         void this.session.media(state.admission, 'Leave').catch(() => {});
@@ -69,6 +69,7 @@ export class SailMedia {
     this.lease = setTimeout(() => this.close('Media admission expired'), 5000);
     this.admission = state.admission;
     this.sails = state.sails;
+    this.desktops = state.desktops;
     this.own = state.own;
     this.demand = state.demand;
     for (const {publication, stop} of state.releases) {

@@ -16,7 +16,7 @@ fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Respo
 fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
     random: Random, errors: Stderr, take cfg: std.http.Config, take routing: std.router.Router[
     Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, port: u16,
-    take boat: BoatConfig) -> Result[(), std.http.ServeError] waits {
+    take boat: BoatConfig, take helper: Option[String]) -> Result[(), std.http.ServeError] waits {
     let mut loopback = string.from("http://127.0.0.1:")
     string.push_u64(mut loopback, int.widen(port))
     let origin = match std.file.read_string_bounded(private_dir, "origin", 512) {
@@ -37,6 +37,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         clock, tasks, random, errors)
     let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
         channel.new(16)
+    let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
+    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
+        media_to), calls: take boat_calls), serve_boats)
     let gateway = match std.file.read_bounded(private_dir, "gateway.token", 32) {
         Ok(take token) => {
             let gateway_seed: Bytes = clone(token)
@@ -57,6 +60,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 address: ocean.ocean_route.resolve().address, keys: result.unwrap(
                 runner.client.entry_keys(code.describe(ocean.main.register))), net, clock, tasks,
                 random, errors), token: take gateway_seed, calls: take ledger_calls), serve_ledger)
+            let (verify, checks): (Sender[BoatVerify], Receiver[BoatVerify]) = channel.new(16)
+            let verifier = task.spawn(tasks, bytes 8388608, MediaVerifier(
+                ledger: channel.sender(ledger_to), calls: take checks), verify_media)
             let (worker_to, worker_calls): (Sender[WorkerCall], Receiver[WorkerCall]) =
                 channel.new(32)
             let BoatConfig(vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
@@ -64,7 +70,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             let worker_task = task.spawn(tasks, bytes 33554432, Worker(net, clock, tasks, random,
                 vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
                 mock: take mock, ledger: channel.sender(ledger_to), calls: take worker_calls,
-                errors), serve_worker)
+                errors, origin: clone(origin), helper: take helper, requests: channel.sender(requests),
+                boats: channel.sender(boats), verify: take verify), serve_worker)
             let place_key = match std.file.read_bounded(private_dir, "place.key", 128) {
                 Ok(take der) => match secret.seal(take der, "sign(ed25519)") {
                     Ok(take k) => Some(take k),
@@ -74,19 +81,16 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             }
             let site = AccountSite(clock, random, origin: clone(origin), ledger: take ledger_to,
                 worker: take worker_to, place_key: take place_key)
-            Some((take source, take media, take hub, take ledger_task, take worker_task,
+            Some((take source, take media, take hub, take ledger_task, take worker_task, take verifier,
                 take site))
         },
         Error(_) => None,
     }
-    let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
-    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
-        media_to), calls: take boat_calls), serve_boats)
     let plan: scoped[view] fn() -> std.http.ConnectionPlan[Harbour, Receiver[mcp.server.Invocation[
         ocean.agents.Principal]]] = fn() -> std.http.ConnectionPlan[Harbour, Receiver[
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
-        if let Some((_, _, _, _, _, site)) = view gateway {
+        if let Some((_, _, _, _, _, _, site)) = view gateway {
             state.browser = Some(BrowserSite(private_dir, random, requests: channel.sender(
                 requests), origin: clone(origin), media: channel.sender(media_to),
                 boats: channel.sender(boats), accounts: Some(share_site(site))))
@@ -108,9 +112,10 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     }, make_stream: mcp.server.promote, drive: mcp.server.drive, retired: None, make_session: None)
     let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, errors,
         take cfg, take routing, promotion, None)
-    if let Some((take source, take media_worker, take hub, take ledger_task, take worker_task, _)) =
+    if let Some((take source, take media_worker, take hub, take ledger_task, take worker_task, take verifier, _)) =
         take gateway {
         let _ = std.task.cancel_join(take worker_task)
+        let _ = std.task.cancel_join(take verifier)
         let _ = std.task.cancel_join(take ledger_task)
         let _ = std.task.cancel_join(take media_worker)
         let _ = std.task.cancel_join(take hub)

@@ -7,7 +7,7 @@ type Keys: shareable + send {
     origin: String,
 }
 
-pub type Grant: send = Binding(Arc[Keys], Clock) | Requests(Sender[peers.Request])
+pub type Grant: send = Binding(Arc[Keys], Clock, Sender[std.stream_watch.Probe]) | Requests(Sender[peers.Request])
 
 // The gateway signs short-lived Place credentials; the Place holds only the public key.
 pub const PLACE_ISSUER: String = "fleet.gateway"
@@ -75,7 +75,7 @@ pub fn access(grant: Grant, caller: runner.Caller, take request: peers.Access) -
 
 fn mint(grant: Grant, tables: berths.Tables, input: ()) -> Result[Grant, Capacity] {
     match view grant {
-        Binding(key, clock) => Ok(Binding(arc.share(key), clock)),
+        Binding(key, clock, probe) => Ok(Binding(arc.share(key), clock, channel.sender(probe))),
         Requests(to) => Ok(Requests(channel.sender(to))),
     }
 }
@@ -159,8 +159,14 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             Some(clone(seed))
         }))
         let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
+        let (probe_to, probe_from): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) =
+            channel.new(32)
+        let probe = task.spawn(tasks, bytes 16777216, SessionProbe(ports: bridge.Ports(
+            address: ocean_route.resolve().address, keys: result.unwrap(runner.client.entry_keys(
+            code.describe(register))), net, clock, tasks, random, errors),
+            token: clone(gateway), calls: take probe_from), probe_sessions)
         let binding = runner.Mint(seed: Binding(arc.new(Keys(world: take token,
-            gateway: take gateway, place: take place_key, origin: take audience)), clock), mint: mint, mint_bytes: 65536,
+            gateway: take gateway, place: take place_key, origin: take audience)), clock, take probe_to), mint: mint, mint_bytes: 65536,
             mint_steps: runner.DEFAULT_STEPS)
         let opens = runner.Mint(seed: Requests(take to), mint: mint, mint_bytes: 65536,
             mint_steps: runner.DEFAULT_STEPS)
@@ -184,7 +190,7 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(berths.schema),
             session: take wire, max_sessions: 32, proxies: list.new(), publisher_bytes: Some(
             8388608), listen: Tcp(ocean_route.resolve().address), net, tasks, clock, random,
-            stop: runner.Stop(lag_ms: 0, grace_ms: 1000), wire: Some(runner.wire(code.describe(
+            stop: runner.Stop(lag_ms: 0, grace_ms: 1000), wire: Some(runner.watched_wire(code.describe(
             verify), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None,
             idle: None)
         let env = peers.Environment(address: ocean_route.resolve().address, keys: result.unwrap(
@@ -207,43 +213,103 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             errors, status, watch: take watch), run_host)
         let ended = result.unwrap(task.join(take host))
         let _ = task.cancel_join(take world)
+        let _ = std.task.cancel_join(take probe)
         let _ = std.task.cancel_join(take source)
         let _ = task.join(take reporter)
         Ok(ended ?=> |problem| start_error(errors, take problem))
     })
 }
 
-fn verify(grant: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
-    let Binding(key, clock) = view grant else {
+fn verify(grant: Grant, credential: Bytes) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
+    let Binding(key, clock, monitor) = view grant else {
         return Error(Rejected)
     }
     if let Some(caller) = berths.device(credential) {
-        return Ok(runner.BoundCaller(caller: take caller, expires_at_ms: None))
+        return Ok(runner.LiveBinding(binding: runner.BoundCaller(caller: take caller,
+            expires_at_ms: None), guard: None))
     }
     let subject = if std.hmac.equal(credential, key.world) {
         b"fleet.world"
     } else if std.hmac.equal(credential, key.gateway) {
         b"fleet.gateway"
     } else {
-        return captain_credential(key, clock, credential)
+        return captain_credential(key, clock, monitor, credential)
     }
-    Ok(runner.BoundCaller(caller: store.Caller(issuer: 2, subject: take subject),
-        expires_at_ms: None))
+    Ok(runner.LiveBinding(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
+        subject: take subject), expires_at_ms: None), guard: None))
 }
 
-// A Place credential names the stable captain subject, so every browser
-// session of one Boat user binds as the same captain.
-fn captain_credential(key: Keys, clock: Clock, credential: Bytes) -> Result[runner.BoundCaller,
-    runner.BindRefusal] {
-    let token = string.from_utf8(clone(credential)) ?=> |_| Rejected
+// The signed token gives a session ID and claimed subject. The live guard
+// checks the committed session and disconnect fence, including on existing connections.
+fn captain_credential(key: Keys, clock: Clock, monitor: Sender[std.stream_watch.Probe],
+    credential: Bytes) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
     let public = std.jwt.ed25519_key(clone(key.place)) ?=> |_| Rejected
-    let verified = auth.verify_scoped(token, public, EdDsa, place_scope(key.origin), host.wall_ms(
-        clock)) ?=> |_| Rejected
-    let subject: Bytes = clone(auth.scoped_subject(verified))
-    if !list.starts_with(subject, b"boat/") {
+    let verifier = auth.scoped_credential(take public, EdDsa, place_scope(key.origin))
+    let session = (code.callable(verifier.bind))(verifier.verifier, credential, host.wall_ms(clock))?
+    if !list.starts_with(session.subject, b"boat/") {
         return Error(Rejected)
     }
-    runner.check_subject_length(list.len(subject))?
-    Ok(runner.BoundCaller(caller: store.Caller(issuer: 2, subject: take subject),
-        expires_at_ms: Some(auth.scoped_expiry(verified))))
+    runner.check_subject_length(list.len(session.subject))?
+    let format: std.codec.Codec[(String, Bytes)] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.encode(format, (clone(session.id), clone(session.subject)), mut raw) ?=> |_| Unavailable
+    let guard = Some(std.stream_watch.release_guard(monitor, take raw))
+    if std.stream_watch.revoked(guard, clock) {
+        return Error(Rejected)
+    }
+    Ok(runner.LiveBinding(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
+        subject: clone(session.subject)), expires_at_ms: Some(session.expires_at_ms)),
+        guard: take guard))
+}
+
+type SessionProbe: send {
+    ports: bridge.Ports,
+    token: Bytes,
+    calls: Receiver[std.stream_watch.Probe],
+}
+
+fn probe_sessions(take job: SessionProbe) waits {
+    let SessionProbe(ports: take ports, token: take token, calls: take calls) = take job
+    let (take credential, take source) = result.unwrap(runner.credential.source(ports.tasks,
+        runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
+        Some(clone(seed))
+    }))
+    let format: std.codec.Codec[(String, Bytes)] = std.codec.of()
+    let entry = runner.client.transact_entry(code.describe(accounts.change))
+    let mut active: Option[runner.client.Client] = None
+    while let Ok(take probe) = channel.receive(calls) {
+        let Ok((take id, take subject)) = std.codec.decode(format, probe.key) else {
+            let _ = channel.try_send(probe.reply, false)
+            continue
+        }
+        let mut link = match replace(mut active, None) {
+            Some(take client) => take client,
+            None => match runner.client.client_at(ports.tasks,
+                runner.client.worker_cost(SocketWorkers), ports.net, ports.clock, ports.random,
+                ports.keys, std.wsock.defaults(std.http_origin.native_origin()), ports.address,
+                ocean_route.authority(), runner.credential.shared(credential), None, 1000) {
+                Ok(take client) => take client,
+                Error(_) => {
+                    let _ = channel.try_send(probe.reply, false)
+                    continue
+                },
+            },
+        }
+        let allowed = match runner.client.call(mut link, entry, SessionIdentity(take id,
+            take subject), 1000) {
+            Ok(result) => {
+                active = Some(take link)
+                if let Returned(Ok(Viewed(_))) = view result.answer { true } else { false }
+            },
+            Error(_) => {
+                runner.client.close(take link)
+                false
+            },
+        }
+        let _ = channel.try_send(probe.reply, allowed)
+    }
+    if let Some(take link) = take active {
+        runner.client.close(take link)
+    }
+    let _ = std.task.cancel_join(take source)
 }

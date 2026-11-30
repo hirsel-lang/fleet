@@ -31,6 +31,8 @@ fn share_site(site: AccountSite) -> AccountSite {
 
 type SessionReply: codec + send {
     signed_in: bool,
+    principal: String,
+    epoch: u64,
     csrf: String,
     name: Option[String],
     ship: Option[u32],
@@ -45,6 +47,10 @@ type SessionReply: codec + send {
     attach: bool,
     create: bool,
     control: bool,
+}
+
+type PlaceRequest: codec + send {
+    device: Option[String],
 }
 
 type PlaceReply: codec + send {
@@ -62,9 +68,19 @@ type CreateRequest: codec + send {
     environment: Option[String],
 }
 
+type CreateOffer: codec + send {
+    allowed: bool,
+    environmentRequired: bool,
+    ttlSeconds: u32,
+    size: String,
+}
+
 type OptionsReply: codec + send {
     org: String,
+    orgs: List[boat_api.oauth.Place],
     sandboxes: List[Choice],
+    more: bool,
+    create: CreateOffer,
 }
 
 fn mount_auth(mut routes: std.router.Builder[Harbour]) {
@@ -221,7 +237,12 @@ fn project(v: ocean.accounts.View) -> SessionReply {
         _ => false,
     }
     let control = active && has_scope(v.scopes, "desktop") && has_scope(v.scopes, "exec")
-    SessionReply(signed_in, csrf: std.base64.encode_url(v.csrf, false), name: clone(v.name),
+    let principal = if signed_in {
+        std.base64.encode_url(v.subject, false)
+    } else {
+        string.from("guest")
+    }
+    SessionReply(signed_in, principal, epoch: v.epoch, csrf: std.base64.encode_url(v.csrf, false), name: clone(v.name),
         ship: v.ship, generation: v.generation, scopes: clone(v.scopes), standing: match view
         v.standing {
         Some(s) => Some(standing_text(clone(s))),
@@ -400,16 +421,14 @@ fn start_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
 // OAuth redirects carry form-encoded queries (RFC 6749 4.1.2), where `+` is a
 // space; std.http.query_param decodes only percent escapes.
 fn query_text(req: std.http.Request, name: String, max: u64) -> Result[Option[String], u16] {
-    let raw: Bytes = clone(std.http.query(req))
-    match form_field(raw, string.as_bytes(name))? {
-        Some(take v) => {
-            if list.len(v) == 0 || list.len(v) > max {
-                return Error(400)
-            }
-            Ok(Some(string.from_utf8(take v) ?=> |_| 400u16))
-        },
-        None => Ok(None),
+    let value = std.http.query_param(req, name) ?=> |_| 400u16
+    if let Some(text) = view value {
+        let size = string.byte_len(text)
+        if size == 0 || size > max {
+            return Error(400)
+        }
     }
+    Ok(take value)
 }
 
 fn callback_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
@@ -483,13 +502,29 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
     let Some(site) = account_site(state) else {
         return bare(503)
     }
-    let _ = body_of(mut out)
+    let body = match body_of(mut out) {
+        Ok(take b) => take b,
+        Error(s) => return bare(s),
+    }
     let (c, v) = match guard(req, site, None) {
         Ok(take g) => take g,
         Error(s) => return bare(s),
     }
     if v.user == None {
-        return bare(401)
+        let format: std.json.Format[PlaceRequest] = result.unwrap(std.json.typed())
+        let Ok(request) = std.json.decode_typed(format, take body, FORM_MAX) else {
+            return bare(400)
+        }
+        let Some(device) = view request.device else {
+            return bare(401)
+        }
+        let Some(who) = ocean.berths.device(string.as_bytes(device)) else {
+            return bare(401)
+        }
+        if let Error(status) = viewed(ledger(site.ledger, ClaimDevice(take c, clone(who.subject)))) {
+            return bare(status)
+        }
+        return credential_reply(clone(device), v.expires_at)
     }
     let Some(key) = view site.place_key else {
         return bare(503)
@@ -503,9 +538,13 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
         now, ttl) else {
         return bare(503)
     }
+    credential_reply(take token, now + ttl)
+}
+
+fn credential_reply(take credential: String, expires_at: u64) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
     let format: std.json.Format[PlaceReply] = result.unwrap(std.json.typed())
-    let mut reply = std.http.response_typed(200, format, PlaceReply(credential: take token,
-        expires_at: now + ttl)) ?=> |_| HeaderInvalid
+    let mut reply = std.http.response_typed(200, format, PlaceReply(credential: take credential, expires_at)) ?=> |_| HeaderInvalid
     private_headers(mut reply)?
     Ok(Reply(take reply))
 }
@@ -550,20 +589,22 @@ fn options_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Res
         Error(s) => return bare(s),
     }
     let org = match query_text(req, "org", 64) {
-        Ok(Some(take o)) => take o,
-        Ok(None) => string.from("personal"),
+        Ok(take value) => take value,
         Error(s) => return bare(s),
     }
-    if !plain_id(org, 64) {
-        return bare(400)
+    if let Some(id) = view org {
+        if !plain_id(id, 64) {
+            return bare(400)
+        }
     }
-    let (reply, from): (Sender[Result[List[Choice], u16]], Receiver[Result[List[Choice], u16]]) =
-        channel.new(1)
-    match ask(site.worker, Options(take user, clone(org), take reply), from) {
-        Ok(take rows) => {
+    let (reply, from): (Sender[Result[Places, u16]], Receiver[Result[Places, u16]]) = channel.new(1)
+    match ask(site.worker, Options(take user, take org, take reply), from) {
+        Ok(Places(org: take id, orgs: take orgs, sandboxes: take rows, more)) => {
+            let create = CreateOffer(allowed: project(v).create, environmentRequired: id != "personal",
+                ttlSeconds: 3600, size: "standard")
             let format: std.json.Format[OptionsReply] = result.unwrap(std.json.typed())
-            let mut out = std.http.response_typed(200, format, OptionsReply(org: take org,
-                sandboxes: take rows)) ?=> |_| HeaderInvalid
+            let mut out = std.http.response_typed(200, format, OptionsReply(org: take id,
+                orgs: take orgs, sandboxes: take rows, more, create: take create)) ?=> |_| HeaderInvalid
             private_headers(mut out)?
             Ok(Reply(take out))
         },
@@ -646,6 +687,20 @@ fn create_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
         if !plain_id(e, 64) {
             return bare(400)
         }
+    }
+    if request.org != "personal" && request.environment == None {
+        return bare(403)
+    }
+    if !project(v).create {
+        return bare(403)
+    }
+    let Some(user) = view v.user else {
+        return bare(401)
+    }
+    let (reply, from): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1)
+    if let Error(status) = ask(site.worker, AuthorizePlace(clone(user), clone(request.org),
+        take reply), from) {
+        return bare(status)
     }
     // The intent, idempotency key and body are frozen before any provider send.
     let intent = std.hex.encode(random_bytes(site.random, 16))

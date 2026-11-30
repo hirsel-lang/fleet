@@ -2,6 +2,7 @@ type MeasureSetup: codec {
     captain: String,
     run: String,
     key: String,
+    sources: List[u32],
 }
 
 type DeviceResult: codec {
@@ -121,11 +122,21 @@ fn join_limit(dir: Dir, device: media.seats.Device) -> Result[u8, u16] waits {
         },
         Error(_) => return Error(503),
     }
-    match std.dir.narrow(dir, "measure-results") {
+    match std.dir.narrow(dir, "receiver-results") {
         Error(NotFound) => Ok(media.seats.MAX_WATCHES),
         Error(_) => Error(503),
         Ok(records) => Ok(device_cap(records, scope, refs) ?=> |_| 503u16),
     }
+}
+
+fn measure_sources(dir: Dir) -> Result[List[u32], u16] waits {
+    let fmt: std.json.Format[List[u32]] = result.unwrap(std.json.typed())
+    let raw = std.file.read_bounded(dir, "measure-sources.json", 512) ?=> |_| 503u16
+    let sources = std.json.decode_typed(fmt, take raw, 512) ?=> |_| 503u16
+    if list.len(sources) != 8 {
+        return Error(503)
+    }
+    Ok(take sources)
 }
 
 fn measure_get(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
@@ -146,7 +157,12 @@ fn measure_get(req: std.http.Request, _scratch: Region, mut _out: std.http.Respo
             return Ok(Reply(std.http.response(503, b"", false)?))
         }
         let key = std.hex.encode(mac_bytes(root, string.as_bytes(run)))
-        let setup = MeasureSetup(captain: take captain, run: take run, key: take key)
+        let sources = match measure_sources(site.private_dir) {
+            Ok(take ids) => take ids,
+            Error(status) => return bare(status),
+        }
+        let setup = MeasureSetup(captain: take captain, run: take run, key: take key,
+            sources: take sources)
         let format: std.json.Format[MeasureSetup] = result.unwrap(std.json.typed())
         let data = result.unwrap(std.json.to_string(format, setup))
         return measure_body(200, clone(string.as_bytes(data)), b"application/json")
@@ -212,7 +228,7 @@ fn measure_post(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
     string.push_char(mut name, '-')
     string.push(mut name, signature)
     string.push(mut name, ".json")
-    let Ok(dir) = std.dir.narrow(site.private_dir, "measure-results") else {
+    let Ok(dir) = std.dir.narrow(site.private_dir, "receiver-results") else {
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
     if let Error(_) = std.file.replace(dir, name, body) {

@@ -11,8 +11,7 @@ import secrets
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vm"))
-from check import Chrome, start
+from browser import Chrome, start
 from room_browser import OBSERVE_ROOM
 
 
@@ -115,12 +114,12 @@ def main():
             ships.append(identity)
             print(json.dumps({'ship':identity[0], 'roster':seen, 'decoders':streams}), flush=True)
         for b in browsers:
-            b.go(args.origin + '/licenses')
+            b.go(args.origin + '/blank.html')
         print('RESTART', flush=True)
         if input().strip() != 'READY':
             raise RuntimeError('Restart confirmation missing')
         for i,b in enumerate(browsers):
-            b.go(args.origin + '/licenses')
+            b.go(args.origin + '/blank.html')
             b.evaluate("localStorage.removeItem('fleet-captain')")
             b.go(args.origin)
             b.guest(OBSERVE_ROOM)
@@ -132,7 +131,7 @@ def main():
         browsers[2].wait_js('document.querySelector("#status").textContent.includes("Ocean full, 0 ahead")')
         # Release the first seat through the production close operation.
         browsers[0].guest("await session.close()")
-        browsers[0].go(args.origin + '/licenses')
+        browsers[0].go(args.origin + '/blank.html')
         browsers[2].wait_js('window.image && !document.querySelector("#aboard").hidden')
         ship, gen = browsers[2].evaluate('return [image.ship,image.generation]')
         assert ship == ships[2][0] and int(gen) > int(ships[2][1])

@@ -48,7 +48,7 @@ fn listen_port(argv: Args) -> Result[(u16, Option[String]), Exit] {
         return Error(Exit(status: 2))
     }
     let port = match args.get(argv, 0) {
-        None => 8080u16,
+        None => 8082u16,
         Some(port) => {
             let parsed: Result[u16, ParseError] = int.parse(port)
             parsed ?=> |_| Exit(status: 2)
@@ -80,6 +80,10 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     }
     let boat = BoatConfig(vars, client_secret: secret.share(client_secret), wrapping_key: secret.share(wrapping_key),
         mock: take mock)
+    let helper = match std.file.read_bounded(web, "guest/desktop.py", 65536) {
+        Ok(body) => Some(std.hex.encode(digest_of(body))),
+        Error(_) => None,
+    }
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
         128))
@@ -103,7 +107,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         Harbour(web_files: arc.share(web_files), browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
-        take routing, make, private_dir, address.port, take boat)
+        take routing, make, private_dir, address.port, take boat, take helper)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }

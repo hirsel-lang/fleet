@@ -57,6 +57,7 @@ type Seat {
     ice: Option[Ice],
     slots: u8,
     limit: u8,
+    measure: Option[List[u32]],
     client_version: u64,
     proposal: Option[Proposal],
     offer: Option[(u64, String)],
@@ -257,6 +258,11 @@ fn candidates(seat: Seat, sea: Policy, live: List[ocean.world.Sail]) -> List[oce
         return list.new()
     }
     for sail in live {
+        if let Some(allowed) = view seat.measure {
+            if !list.contains(allowed, sail.ship) {
+                continue
+            }
+        }
         let holding = match watching(seat, sail.publication) {
             Some(i) => !seat.watches[i].releasing,
             None => false,
@@ -410,7 +416,7 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
         Some(id) => Some(ocean.world.Sail(ship: seat.ship, generation: seat.generation,
             admission: seat.admission, publication: id)),
         None => None
-    }))
+    }, desktops: list.new()))
 }
 
 fn handle(mut seats: List[Seat], service: Service, request: Request, image: Policy, sea: Policy,
@@ -469,10 +475,14 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
             },
             _ => Status(503),
         }
+        let measure: Option[List[u32]] = match view request.action {
+            Join(false, Measurement) => Some(list.new()),
+            _ => None,
+        }
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
             admission: serial, deadline: now + 5000000000, expiry: until, publish, boat,
-            room: take room, room_full: None, service: None, ice: None, slots: 0, limit,
+            room: take room, room_full: None, service: None, ice: None, slots: 0, limit, measure: take measure,
             client_version: 0, proposal: None, offer: None, result: None, publication: None,
             sfu_layers: 0, watches: list.new(), releases: list.new()))
         found = Some(i)
@@ -486,6 +496,12 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
     if let Some(reason) = seats[i].room_full {
         retire(mut seats, i)
         return Error(RoomFull(reason))
+    }
+    if let Some(wanted) = view request.measure {
+        if let None = view seats[i].measure {
+            return Error(Status(403))
+        }
+        seats[i].measure = Some(clone(wanted))
     }
     let live = publications(seats)
     let mut state = act(mut seats[i], request.action, sea, live) ?=> Status
@@ -526,7 +542,7 @@ pub fn retire_guest(to: Sender[Call], ship: u32, generation: u64, admission: u64
     let (reply, from): (Sender[Result[State, Failure]], Receiver[Result[State, Failure]]) =
         channel.new(1)
     let image = Policy(ship, generation, tick: 0, fleet: list.new(), captains: list.new())
-    let request = Request(generation, admission, action: Retire)
+    let request = Request(generation, admission, action: Retire, measure: None)
     channel.send(to, Call(image: take image, request, limit: 0, boat: true,
         reply: take reply)) ?=> |_| Status(503)
     match channel.receive(from) {

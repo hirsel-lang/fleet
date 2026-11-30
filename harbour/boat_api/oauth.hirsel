@@ -399,7 +399,7 @@ pub type Page: codec + send {
 
 pub type Created: codec + send = Ready(String) | InProgress | Later(u64)
 
-pub type Deletion: codec + send = Deleting(String) | Gone
+pub type Deletion: codec + send = Deleting(String)
 
 pub type Progress: codec + send = Pending | Completed
 
@@ -504,39 +504,132 @@ pub fn sandboxes(p: Provider, token: Bytes, org: String, cursor: Option[String])
     }
 }
 
+pub type DeletionReceipt {
+    id: String,
+    status: String,
+}
+
+pub fn deletion_receipt(text: String, target: String) -> Result[DeletionReceipt, Error] {
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let op = field(value, "operation")?
+        if read_text(op, "kind")? != "sandbox" || read_text(op, "targetId")? != target {
+            return Error(Response)
+        }
+        Ok(DeletionReceipt(id: path_id(read_text(op, "id")?)?, status: read_text(op, "status")?))
+    }
+}
+
 pub fn delete(p: Provider, token: Bytes, org: String, id: String) -> Result[Deletion, Error] waits {
     let target = path_id(id)?
     let mut extra: List[std.http_client.Header] = list.new()
     list.push(mut extra, header("X-Ascii-Confirm-Delete", string.as_bytes(target)))
     let url = org_url(p, join("/sandboxes/", target), org)?
     let (status, take reply) = api(p, token, "DELETE", url, b"", take extra)?
-    if status == 404 {
-        return Ok(Gone)
-    }
-    let ok = if status == 200 {
-        200u16
-    } else {
-        202u16
-    }
-    let text = object(status, take reply, ok)?
-    region r {
-        let value = std.json.parse(r, text) ?=> |_| Response
-        let op = field(value, "operation")?
-        Ok(Deleting(path_id(read_text(op, "id")?)?))
-    }
+    let text = object(status, take reply, 202)?
+    let receipt = deletion_receipt(text, target)?
+    Ok(Deleting(clone(receipt.id)))
 }
 
-pub fn operation(p: Provider, token: Bytes, org: String, id: String) -> Result[Progress,
-    Error] waits {
+pub fn operation(p: Provider, token: Bytes, org: String, id: String, target: String) ->
+    Result[Progress, Error] waits {
     let url = org_url(p, join("/deletion-operations/", path_id(id)?), org)?
     let (status, take reply) = api(p, token, "GET", url, b"", list.new())?
     let text = object(status, take reply, 200)?
+    let receipt = deletion_receipt(text, target)?
+    if receipt.id != id {
+        return Error(Response)
+    }
+    match receipt.status {
+        "completed" => Ok(Completed),
+        "pending" => Ok(Pending),
+        "processing" => Ok(Pending),
+        "retrying" => Ok(Pending),
+        _ => Error(Response),
+    }
+}
+
+pub fn sandbox_receipt(text: String) -> Result[Sandbox, Error] {
     region r {
         let value = std.json.parse(r, text) ?=> |_| Response
-        let op = field(value, "operation")?
-        if read_text(op, "status")? == "completed" {
-            return Ok(Completed)
+        sandbox_of(field(value, "sandbox")?)
+    }
+}
+
+pub fn sandbox(p: Provider, token: Bytes, org: String, id: String) -> Result[Sandbox, Error] waits {
+    let url = org_url(p, join("/sandboxes/", path_id(id)?), org)?
+    let (status, take body) = api(p, token, "GET", url, b"", list.new())?
+    let found = sandbox_receipt(object(status, take body, 200)?)?
+    if found.id != id {
+        return Error(Response)
+    }
+    Ok(found)
+}
+
+pub fn desktop_ready(p: Provider, token: Bytes, org: String, id: String) -> Result[bool, Error] waits {
+    let path = join(join("/sandboxes/", path_id(id)?), "/desktop?vnc=1")
+    let (status, take body) = api(p, token, "POST", org_url(p, path, org)?, b"{}", list.new())?
+    let text = object(status, take body, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        if let Ok(True) = field(value, "provisioning") {
+            return Ok(false)
         }
-        Ok(Pending)
+        let url = read_text(value, "desktopUrl")?
+        Ok(string.starts_with(url, "https://"))
+    }
+}
+
+type Command: codec {
+    command: String,
+    timeoutSeconds: u64,
+}
+
+pub fn capture_digest(p: Provider, token: Bytes, org: String, id: String, command: String,
+    artifact: String) -> Result[String, Error] waits {
+    let fmt: std.json.Format[Command] = result.unwrap(std.json.interop())
+    let text = std.json.to_string(fmt, Command(command: clone(command), timeoutSeconds: 30)) ?=> |_| Response
+    let path = join(join("/sandboxes/", path_id(id)?), "/commands")
+    let (status, take body) = api(p, token, "POST", org_url(p, path, org)?,
+        string.as_bytes(text), list.new())?
+    let reply = object(status, take body, 200)?
+    region r {
+        let value = std.json.parse(r, reply) ?=> |_| Response
+        let exit = field(value, "exitCode")?
+        if std.json.as_u64(exit) != Some(0) {
+            return Error(Response)
+        }
+        let output = read_text(value, "stdout")?
+        let row = std.json.parse(r, std.string.trim_ascii(output)) ?=> |_| Response
+        if read_text(row, "helper")? != artifact {
+            return Error(Response)
+        }
+        Ok(read_text(row, "ticket")?)
+    }
+}
+
+pub type Place: codec + send {
+    id: String,
+    name: String,
+}
+
+pub fn places(p: Provider, token: Bytes) -> Result[List[Place], Error] waits {
+    let (status, take body) = api(p, token, "GET", join(api_base(p), "/orgs"), b"", list.new())?
+    let text = object(status, take body, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let Arr(items) = field(value, "orgs")? else {
+            return Error(Response)
+        }
+        let mut out: List[Place] = list.new()
+        for item in items {
+            let id = match read_text(item, "type")? {
+                "personal" => string.from("personal"),
+                "org" => path_id(read_text(item, "id")?)?,
+                _ => return Error(Response),
+            }
+            list.push(mut out, Place(id: take id, name: read_text(item, "name")?))
+        }
+        Ok(take out)
     }
 }

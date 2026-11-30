@@ -62,7 +62,7 @@ type TrialCommand: codec + send {
 fn trial_bootstrap(mut out: std.http.Responder) -> Result[TrialCommand, u16] waits {
     let body: TrialBootstrap = trial_body(mut out)?
     let Some(command) = boat_bootstrap(body.origin, body.helper_sha256, body.display,
-        body.ca) else {
+        body.ca, None) else {
         return Error(422)
     }
     Ok(TrialCommand(command: take command))
@@ -174,7 +174,7 @@ fn trial_principal(state: TrialState, device: String) -> Result[(ocean.agents.Pr
 }
 
 fn trial_binding(owner: BoatMember, publish_epoch: u64) -> BoatBinding {
-    BoatBinding(owner, org: "fixture", target: "fixture-desktop", intent: 1, grant_epoch: 1,
+    BoatBinding(owner, org: "fixture", target: "fixture-desktop", intent: "fixture", grant_epoch: 1,
         publish_epoch)
 }
 
@@ -306,18 +306,13 @@ fn trial_listener(net: Net, port: u16) -> Result[(Listener, u16), Exit] waits {
 }
 
 pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args,
-    web: Dir, vm: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
+    web: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
     if args.len(argv) != 2 {
         return Error(Exit(status: 2))
     }
     let (harbour_listener, harbour_port) = trial_listener(net, trial_port(argv, 0)?)?
     let (fixture_listener, fixture_port) = trial_listener(net, trial_port(argv, 1)?)?
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let mut mount: List[String] = list.new()
-    list.push(mut mount, "vm")
-    list.push(mut mount, "assets")
-    list.push(mut mount, string.from(VERSION))
-    let release_files = arc.new(result.unwrap(std.assets.from_dir(vm, take mount)))
     let origin = std.file.read_string_bounded(private_dir, "origin", 512) ?=> |_| Exit(status: 1)
     let token = std.file.read_bounded(private_dir, "gateway.token", 32) ?=> |_| Exit(status: 1)
     let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
@@ -361,9 +356,9 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(web_files: arc.share(web_files), release_files: arc.share(release_files),
+        Harbour(web_files: arc.share(web_files),
             browser: Some(BrowserSite(private_dir, random, requests: channel.sender(requests),
-            origin: clone(origin), media: channel.sender(media_to), boats: channel.sender(boats))),
+            origin: clone(origin), media: channel.sender(media_to), boats: channel.sender(boats), accounts: None)),
             agent: None)
     }
     let mut listeners: List[Listener] = list.new()

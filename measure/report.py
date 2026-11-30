@@ -22,12 +22,14 @@ def verify(path, root):
     details = json.loads(record['details'])
     if record['device'] != details['device'] or scope not in ('PROXY', record['device']):
         raise ValueError(f'Device class disagrees with samples for {run}')
+    if details.get('workload') != 'boat-receiver-32':
+        raise ValueError(f'Wrong receiver workload for {run}')
     rows = details['rows']
     counts = [0, 1, 4, 8]
     target = {'desktop': 16.7, 'phone': 33.3}[details['device']]
     if [(r['count'], r['view']) for r in rows] != [(n, v) for n in counts for v in ('stationary', 'sail-by')]:
         raise ValueError(f'Incomplete run {run}')
-    if not all(len(r['tracks']) == r['count'] and r['samples'] >= 2 and
+    if not all(len({t['ship'] for t in r['tracks']}) == len({t['ssrc'] for t in r['tracks']}) == r['count'] and r['samples'] >= 2 and
                all(t['frames'] > 0 for t in r['tracks']) and 0 < r['p50'] <= r['p95'] for r in rows):
         raise ValueError(f'Invalid samples for {run}')
     measured = max([0] + [n for n in counts if all(r['p95'] <= target for r in rows if r['count'] <= n)])
@@ -51,17 +53,17 @@ def generate(records):
         for scope, _, run, details, captain in records:
             values = [max(r['p95'] for r in details['rows'] if r['count'] == n) for n in (0, 1, 4, 8)]
             lines.append('| ' + ' | '.join([run, scope, *(f'{v:.2f}' for v in values)]) + ' |')
-    lines += ['', 'A named captain runs [/measure](https://fleet.hirsel.ai/measure) with a scrolling Linux terminal and 32 rendered hulls. The viewer publishes while decoding distinct VP8 tracks through the SFU. The same device also encodes the test publishers. The eight-track mix is two near, four mid and two far.', '']
+    lines += ['', 'The receiver renders 32 hulls and decodes up to eight distinct VP8 tracks from configured Boat sources. The eight-track mix is two near, four mid and two far.', '']
     return '\n'.join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('private', type=Path, help='private harbour directory containing measure.key and measure-results/')
+    parser.add_argument('private', type=Path, help='private harbour directory containing measure.key and receiver-results/')
     parser.add_argument('--output', type=Path, default=Path('docs/device-caps.md'))
     args = parser.parse_args()
     key = (args.private / 'measure.key').read_bytes()
-    results = args.private / 'measure-results'
+    results = args.private / 'receiver-results'
     if not results.is_dir() or len(key) != 32:
         parser.error('Invalid measurement directory')
     records = [verify(p, key) for p in sorted(results.glob('*.json'))]

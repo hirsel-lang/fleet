@@ -253,10 +253,14 @@ const option = v => v && typeof v === 'object' && 'tag' in v ? (v.tag === 'Some'
 // Public control status a captain row carries: whether its desktop is live, who holds its input,
 // the control epoch and whether a taken-back controller's guest has not yet confirmed release.
 function deskOf(row) {
+  const live = media?.desktops?.find(d => d.ship === row?.ship &&
+    String(d.generation) === String(row?.generation));
+  if (live) return { live: true, controller: live.controller, epoch: String(live.input_epoch),
+    publication: String(live.publish_epoch), releasing: !live.released };
   const d = option(row?.desk);
   if (!d) return { live: false, controller: null, epoch: '0', releasing: false };
   const controller = option(d.controller);
-  return { live: !!d.live, controller: controller == null ? null : Number(controller), epoch: String(d.epoch ?? 0),
+  return { live: !!d.live, controller: controller == null ? null : Number(controller), epoch: String(d.epoch ?? 0), publication: String(d.publish_epoch ?? 1),
     releasing: !!d.releasing };
 }
 
@@ -272,7 +276,7 @@ function authority(frame) {
   const mine = deskOf(rows.get(ship));
   // The ocean publishes a desktop going dark (consent loss, cleanup) before the next account poll.
   if (st.signedIn && mine.live !== ownLive) { ownLive = mine.live; void refreshAccount(); }
-  const ownerLive = st.signedIn && st.binding.phase === 'live';
+  const ownerLive = st.signedIn && mine.live;
   const ownerHolds = ownerLive && (mine.controller == null || mine.controller === ship);
   view.setSailAccess(ship, { canType: ownerHolds, empty: !st.signedIn ?
     'Sign in with boat to bring a desktop onto this sail.' : ownerLive ? 'Waiting for your desktop’s first frame…' :
@@ -283,13 +287,13 @@ function authority(frame) {
     const d = deskOf(row);
     const mineToDrive = d.live && d.controller === ship;
     view.setSailAccess(id, { canType: mineToDrive });
-    if (mineToDrive) driving = { ship: id, generation: row.generation, epoch: d.epoch, name: row.name };
+    if (mineToDrive) driving = { ship: id, generation: row.generation, epoch: d.epoch, publication: d.publication, name: row.name };
   }
 
   // Every desktop this page may type into right now, and the one it is focused on.
   const held = [];
-  if (ownerHolds) held.push({ target: { ship, generation }, epochs: { grant: String(st.grantEpoch ?? 0), control: mine.epoch } });
-  if (driving) held.push({ target: { ship: driving.ship, generation: driving.generation }, epochs: { control: driving.epoch } });
+  if (ownerHolds) held.push({ target: { ship, generation }, epochs: { publication: mine.publication, control: mine.epoch } });
+  if (driving) held.push({ target: { ship: driving.ship, generation: driving.generation }, epochs: { publication: driving.publication, control: driving.epoch } });
   const focused = view.focused;
   const want = held.find(h => h.target.ship === focused) ?? null;
   if (input && (!want || !input.matches(want.target, want.epochs))) {
@@ -488,7 +492,8 @@ function renderAccount() {
   el('kind').textContent = st.signedIn ? 'Signed in with boat' : 'Guest · this device';
   el('desktop').hidden = el('account').hidden = !st.signedIn;
 
-  const phase = phaseView(st);
+  const phase = phaseView(ownLive
+    ? { ...st, binding: { ...st.binding, phase: 'live' } } : st);
   el('phase').hidden = !phase && !lastAction?.failed;
   if (lastAction?.failed) {
     el('phase').className = 'phase bad';
@@ -550,7 +555,7 @@ function renderOptions() {
   if (optionsOrg) select.value = optionsOrg;
   select.disabled = orgs.length < 2;
   const list = el('target-list');
-  const running = (options.sandboxes ?? []).filter(s => s.status === 'running');
+  const running = (options.sandboxes ?? []).filter(s => (s.state ?? s.status) === 'running');
   if (!running.length) {
     const empty = document.createElement('p');
     empty.className = 'empty';

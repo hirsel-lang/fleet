@@ -50,10 +50,10 @@ def edge(harbour_port, port=None):
                              for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
         config.write_text(rules.replace("/run/nginx.pid", str(directory / "nginx.pid"))
                           .replace("listen 8081;", f"listen 127.0.0.1:{port};")
-                          .replace("proxy_pass http://127.0.0.1:8080;",
+                          .replace("proxy_pass http://127.0.0.1:8082;",
                                    f"proxy_pass http://127.0.0.1:{harbour_port};")
                           .replace("http {", f"http {{{temp_paths}"))
-        origin = f"http://127.0.0.1:{port}"
+        origin = f"http://localhost:{port}"
         with subprocess.Popen(["nginx", "-p", scratch, "-c", str(config), "-g", "daemon off;"]) as proc:
             try:
                 # nginx has no readiness API. TCP admission proves its listener is up.

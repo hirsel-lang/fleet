@@ -8,4 +8,6 @@ The provisional limit is eight remote sails. A measured class uses the lowest ca
 | phone | 33.3 ms | UNMEASURED |
 | PROXY | by device class | UNMEASURED |
 
-A named captain runs [/measure](https://fleet.hirsel.ai/measure) with a scrolling Linux terminal and 32 rendered hulls. The viewer publishes while decoding distinct VP8 tracks through the SFU. The same device also encodes the test publishers. The eight-track mix is two near, four mid and two far.
+The receiver renders 32 hulls and decodes up to eight distinct VP8 tracks
+from configured Boat sources. The eight-track mix is two near, four mid and
+two far.

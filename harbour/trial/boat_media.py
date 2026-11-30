@@ -30,6 +30,8 @@ import urllib.request
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from workspace import gateway_fixture
+
 ROOT = Path(__file__).resolve().parents[2]
 HIRSEL = os.environ.get("HIRSEL", "hirsel")
 BROWSER = Path.home() / ".local/share/hirsel-browser/current"
@@ -42,27 +44,9 @@ DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
             "yellow": [255, 208, 0], "white": [255, 255, 255]}
 
 
-# The play page imports the packed unkernel module even when sailing a Boat
-# desktop. The suites never boot the in-browser VM, so the release directory
-# holds a module with the same exports that refuses to start a kernel.
-VM_STUB = """export class MemoryFs { constructor() { throw Error('no VM in the media suite'); } }
-export async function checkSupport() { return {ok: false, reason: 'media suite'}; }
-export async function createKernel() { throw Error('no VM in the media suite'); }
-export function domCodeToLinux() { return undefined; }
-export function domButtonToLinux() { return undefined; }
-"""
-
-
-def vm_release(work):
-    path = work / "vm-release"
-    path.mkdir()
-    (path / "web.mjs").write_text(VM_STUB)
-    return path
-
-
-def harbour_command(vm):
-    return [HIRSEL, "run", "harbour", "--locked", "--entry", "hirsel.ai/fleet/harbour@1/main/trial",
-            "--dir", "web", "--dir", str(vm), "--dir", ".local/captain/ocean-volume/harbour-private",
+def harbour_command(package):
+    return [HIRSEL, "run", str(package), "--locked", "--entry", "hirsel.ai/fleet/harbour@1/main/trial",
+            "--dir", "web", "--dir", ".local/captain/ocean-volume/harbour-private",
             "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
             "--grant", "Stderr", "--grant",
             "Net=Listen 127.0.0.1/32 1024-65535;Connect 127.0.0.1/32 18004-18005",
@@ -312,11 +296,22 @@ const play = HTMLVideoElement.prototype.play;
 HTMLVideoElement.prototype.play = function () { videos.push(this); return play.call(this); };
 const send = window.fetch;
 window.fetch = async (...args) => {
+  const url = new URL(args[0], location.href);
+  if (url.origin === location.origin && url.pathname === '/auth/session') {
+    return Response.json({signed_in: false, principal: 'guest', csrf: 'capture-fixture'});
+  }
+  if (url.origin === location.origin && url.pathname === '/auth/place-credential') {
+    return Response.json({credential: JSON.parse(args[1].body).device});
+  }
+  if (url.origin === location.origin && url.pathname === '/ocean/media') {
+    const headers = new Headers(args[1]?.headers);
+    headers.set('Authorization', 'Bearer ' + localStorage.getItem('fleet-device'));
+    args[1] = {...args[1], headers};
+  }
   const r = await send(...args);
   if (r.url.endsWith('/ocean/media') && r.ok) window.mediaState = await r.clone().json();
   return r;
 };
-try { localStorage.setItem('fleet-backend', 'boat'); } catch (_) {}
 window.inbound = async () => {
   const pc = pcs.at(-1);
   if (!pc) return {frames: 0, keyframes: 0, plis: 0};
@@ -450,6 +445,7 @@ class Chrome:
 
 def join(c, name, tcp):
     c.call("POST", "/url", {"url": ORIGIN + "/"})
+    c.until("window.mediaState?.admission", 90, "visitor media attached")
     c.js("""const { HarbourSession } = await import('/net/session.js');
         const open = HarbourSession.open;
         HarbourSession.open = async function (options) {
@@ -460,10 +456,10 @@ def join(c, name, tcp):
     c.js("""const [name, tcp] = args;
         document.querySelector('#tcp').checked = tcp;
         document.querySelector('#name').value = name;
-        document.querySelector('#join').requestSubmit();""", name, tcp)
-    c.until("window.pcs.length > 0 && window.mediaState", 90, name + " joined media")
+        document.querySelector('#rename').requestSubmit();""", name, tcp)
+    c.until("window.pcs.length > 0 && window.mediaState && window.session?.prediction.current", 90, name + " joined media")
     return c.js("""return {device: localStorage.getItem('fleet-device'),
-                   ship: window.mediaState.own?.ship ?? null}""")
+                   ship: window.session.prediction.current.ship}""")
 
 
 def member(fixture, device, session):
@@ -505,17 +501,17 @@ def capture_suite(args, evidence):
     subprocess.run([sys.executable, "-B", "measure/install.py", str(state), ORIGIN], cwd=ROOT,
                    check=True)
     # A measured desktop decoder cap of four, so a fifth source must stay a pennant.
-    measured = state / "ocean-volume/harbour-private/measure-results"
+    measured = state / "ocean-volume/harbour-private/receiver-results"
     measured.mkdir(exist_ok=True)
     (measured / "desktop-suite.json").write_text(json.dumps({
         "captain": "Sam", "device": "desktop", "scope": "desktop", "cap": SAIL_CAP,
         "details": "{}"}))
     env = dict(os.environ, PATH=str(Path(shutil.which(HIRSEL)).parent) + ":/usr/bin:/bin")
     with ExitStack() as stack:
-        stack.enter_context(service([HIRSEL, "dev", ".", "--fresh"], evidence / "dev.log",
+        stack.enter_context(service([HIRSEL, "dev", ".", "--member", "harbour/ocean", "--member", "harbour/sfu", "--fresh"], evidence / "dev.log",
                                     r"hirsel dev harbour/sfu: (Activated)", env=env,
                                     names=("hirsel",)))
-        ports = stack.enter_context(service(harbour_command(vm_release(work)),
+        ports = stack.enter_context(service(harbour_command(gateway_fixture(work / "fixture", capture=True)),
                                             evidence / "harbour.log", HARBOUR_READY, env=env,
                                             names=("hirsel", "program")))
         edge = Edge(cert, key, int(ports[0]))
@@ -560,7 +556,7 @@ def capture_suite(args, evidence):
                    for name in browsers}
 
         helper = subprocess.run(
-            [sys.executable, str(ROOT / "guest/desktop.py"), ORIGIN, "--display", display,
+            [sys.executable, str(ROOT / "web/guest/desktop.py"), ORIGIN, "--display", display,
              "--chrome", str(args.chrome), "--ca", str(ca)], capture_output=True, text=True,
             timeout=60, env=dict(os.environ, DISPLAY=display))
         if helper.returncode != 0:
@@ -770,7 +766,7 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
     os.write(painter, color.encode() + b"\n")
     helper = subprocess.run(
         ["systemd-run", "--user", "--scope", "--quiet", f"--unit=hirsel-8029-guest-{name}-{os.getpid()}",
-         "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "guest/desktop.py"),
+         "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "web/guest/desktop.py"),
          ORIGIN, "--display", display, "--chrome", str(args.chrome), "--ca", str(ca)],
         capture_output=True, text=True, timeout=90, env=dict(os.environ, DISPLAY=display))
     if helper.returncode != 0:

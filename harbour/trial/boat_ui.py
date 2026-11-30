@@ -317,7 +317,7 @@ class Front(BaseHTTPRequestHandler):
                     return self.reply(403, {"message": "bad token"})
                 s["oauth"] = secrets.token_urlsafe(12)
                 return self.redirect("/__mock/boat/authorize?state=" + s["oauth"], cookie)
-            if self.headers.get("X-CSRF-Token") != s["csrf"]:
+            if self.headers.get("X-Fleet-CSRF") != s["csrf"]:
                 return self.reply(403, {"message": "bad token"})
             try:
                 body = json.loads(raw or b"{}")
@@ -408,7 +408,7 @@ class Front(BaseHTTPRequestHandler):
                 return 403, None
             if b:
                 return 409, None
-            org, target = body.get("org"), body.get("sandboxId")
+            org, target = body.get("org"), body.get("id")
             if org not in ORGS or not any(i == target and st == "running" for i, _, st in ORGS[org][1]):
                 return 422, {"message": "That sandbox is not running."}
             m.counters["attach"] += 1
@@ -440,7 +440,7 @@ class Front(BaseHTTPRequestHandler):
             c["epoch"] += 1
             return 200, {}
         if path == "/boat/control/revoke":
-            if str(body.get("epoch")) != str(c["epoch"]) or c["controller"] is None:
+            if str(body.get("input_epoch")) != str(c["epoch"]) or c["controller"] is None:
                 return 409, None
             c.update(controller=None, releasing=True, since=time.monotonic())
             c["epoch"] += 1
@@ -452,7 +452,7 @@ class Front(BaseHTTPRequestHandler):
         m = MOCK_STATE
         sender = m.principal_of(s)
         target = packet.get("target") or {}
-        epochs = packet.get("epochs") or {}
+        epochs = {"publication": packet.get("publish_epoch"), "control": packet.get("input_epoch")}
         entry = {"sender": sender, "target": target, "epochs": epochs, "events": packet.get("events"),
                  "at": time.monotonic()}
         m.inputs.append(entry)
@@ -463,7 +463,7 @@ class Front(BaseHTTPRequestHandler):
             return 409, None
         c = owner["control"]
         if sender == owner["principal"]:
-            ok = c["controller"] in (None, meta["ship"]) and str(epochs.get("grant")) == str(owner["grant"])
+            ok = c["controller"] in (None, meta["ship"]) and str(epochs.get("publication")) == "1"
         else:
             mine = m.ships.get(sender, {}).get("ship")
             ok = mine is not None and c["controller"] == mine
@@ -971,7 +971,7 @@ def ocean(suite):
         A.wait("document.getElementById('phase').classList.contains('live')", "attached desktop live")
         st = s.state()
         posts = [x for x in st["mutations"] if x["path"] == "/boat/attach"]
-        assert [p["body"] for p in posts] == [{"org": "org-harbour", "sandboxId": "sbx-2c9e04"}], posts
+        assert [p["body"] for p in posts] == [{"org": "org-harbour", "id": "sbx-2c9e04"}], posts
         assert st["counters"]["create"] == st["counters"]["resume"] == st["counters"]["fork"] == 0, st["counters"]
         time.sleep(.8)
         A.js("document.getElementById('deck').scrollTop = 0")  # the card at rest, as a person first sees it
@@ -1140,7 +1140,7 @@ def ocean(suite):
         C.wait("document.getElementById('phase').classList.contains('live')", "attached")
         st = s.state()
         mine = [x for x in st["mutations"] if x["path"] == "/boat/attach" and x["body"].get("org") == "org-studio"]
-        assert [x["body"] for x in mine] == [{"org": "org-studio", "sandboxId": "sbx-91b7c2"}], mine
+        assert [x["body"] for x in mine] == [{"org": "org-studio", "id": "sbx-91b7c2"}], mine
         s.play(C)
         C.wait("document.getElementById('phase').classList.contains('live')", "binding after reload")
         assert s.state()["counters"]["create"] == 0 and s.state()["counters"]["resume"] == 0 and s.state()["counters"]["fork"] == 0

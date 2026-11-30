@@ -58,9 +58,7 @@ fn tool(mut text: String, images: Dir, name: String, image: String, cwd: String,
 const TOOL_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller)]"
 
 const HIRSEL_ENV: String =
-    "[(\"PATH\", Caller), (\"HOME\", Caller), (\"TMPDIR\", Caller), (\"HIRSEL_JOBS\", Fixed(\"2\"))]"
-
-const PYTHON_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller), (\"ZIG\", Caller)]"
+    "[(\"PATH\", Caller), (\"HOME\", Caller), (\"TMPDIR\", Caller), (\"HIRSEL_JOBS\", Fixed(\"2\")), (\"BOAT_CLIENT_SECRET\", Caller)]"
 
 const FLY_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller), (\"FLY_API_TOKEN\", Caller)]"
 
@@ -82,13 +80,11 @@ fn tools(argv: Args, images: Dir, out: Stdout) -> Result[(), Error] waits {
     }
     let mut text = string.from("exec_v1.Policy(profiles: [\n")
     let hirsel = path(prefix, "hirsel")
-    tool(mut text, images, "hirsel", hirsel, cwd, "[[Lit(\"run\"), Lit(\"harbour\"), Rest]]",
-        HIRSEL_ENV)?
     tool(mut text, images, "git", git, cwd,
         "[[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"-C\"), Any, Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"archive\"), Rest]]",
         TOOL_ENV)?
-    tool(mut text, images, "python", python, cwd, "[[Lit(\"-B\"), Rest]]", PYTHON_ENV)?
     if args.len(argv) == 5 {
+        tool(mut text, images, "python", python, cwd, "[[Lit(\"-B\"), Lit(\"measure/install.py\"), Rest]]", TOOL_ENV)?
         tool(mut text, images, "dev", hirsel, cwd, "[[Lit(\"dev\"), Lit(\".\")]]", HIRSEL_ENV)?
         let nginx = option.unwrap(args.get(argv, 4))
         tool(mut text, images, "nginx", nginx, cwd, "[[Lit(\"-p\"), Any, Lit(\"-c\"), Any]]", "[]")?

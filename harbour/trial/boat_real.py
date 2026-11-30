@@ -33,7 +33,7 @@ INGRESS = ("8443/tcp", "17810/udp", "13478/tcp", "13478/udp")
 VM_CA = "/tmp/fleet-ca.pem"
 NET = ("Net=Resolve boat.dev;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;"
        "Tls boat.dev 443-443 System")
-SFU_LOCAL = ('Literal("http://127.0.0.1:8080"), Literal("127.0.0.1"), Literal("127.0.0.1"),\n'
+SFU_LOCAL = ('Literal("http://localhost:8080"), Literal("127.0.0.1"), Literal("127.0.0.1"),\n'
              '                Literal("127.0.0.1")')
 
 
@@ -49,12 +49,13 @@ class Boat:
             shutil.rmtree(self.package)
         self.package.mkdir()
         shutil.copy(m.ROOT / "harbour/trial/boat_real.hirsel", self.package / "real.hirsel")
-        shutil.copy(m.ROOT / "launcher/boat.hirsel", self.package / "boat.hirsel")
+        shutil.copy(m.ROOT / "harbour/trial/boat_scoped.hirsel", self.package / "boat.hirsel")
+        shutil.copy(m.ROOT / "harbour/boat_api/oauth.hirsel", self.package / "oauth.hirsel")
         (self.package / "hirsel.hcfg").write_text("""pkg_v1.Package(
     name: "hirsel.ai/fleet/boat_real",
     version: "1.0.0",
     charge: ChargeV1,
-    sources: [("real.hirsel", "main"), ("boat.hirsel", "boat_api")],
+    sources: [("real.hirsel", "main"), ("boat.hirsel", "boat_api"), ("oauth.hirsel", "oauth")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
     ],
@@ -142,21 +143,21 @@ def run(args, evidence):
     if SFU_LOCAL not in original:
         raise m.Failed("root dev SFU arguments changed; update boat_real.SFU_LOCAL")
     (work / "hirsel.hcfg.orig").write_text(original)
-    helper_sha = hashlib.sha256((m.ROOT / "guest/desktop.py").read_bytes()).hexdigest()
+    helper_sha = hashlib.sha256((m.ROOT / "web/guest/desktop.py").read_bytes()).hexdigest()
     sandbox = None
     with ExitStack() as stack:
         # The SFU must advertise the public address for an off-host publisher.
         manifest.write_text(original.replace(SFU_LOCAL, (
-            'Literal("http://127.0.0.1:8080"), Literal("0.0.0.0"), '
+            'Literal("http://localhost:8080"), Literal("0.0.0.0"), '
             f'Literal("{PUBLIC_IP}"),\n                Literal("0.0.0.0")')))
         stack.callback(manifest.write_text, original)
-        stack.enter_context(m.service([m.HIRSEL, "dev", ".", "--fresh"], evidence / "dev.log",
+        stack.enter_context(m.service([m.HIRSEL, "dev", ".", "--member", "harbour/ocean", "--member", "harbour/sfu", "--fresh"], evidence / "dev.log",
                                       r"hirsel dev harbour/sfu: (Activated)", env=env,
                                       names=("hirsel",)))
-        ports = stack.enter_context(m.service(m.harbour_command(m.vm_release(work)),
+        ports = stack.enter_context(m.service(m.harbour_command(m.gateway_fixture(work / "fixture", capture=True)),
                                               evidence / "harbour.log", m.HARBOUR_READY, env=env,
                                               names=("hirsel", "program")))
-        edge = m.Edge(cert, key, int(ports[0]), bind="0.0.0.0", helper=m.ROOT / "guest/desktop.py")
+        edge = m.Edge(cert, key, int(ports[0]), bind="0.0.0.0", helper=m.ROOT / "web/guest/desktop.py")
         edge.start()
         stack.callback(edge.close)
         fixture = m.Fixture(int(ports[1]))

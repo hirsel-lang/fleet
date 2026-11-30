@@ -47,6 +47,16 @@ pub type Request: codec + send {
     generation: u64,
     admission: u64,
     action: Action,
+    measure: Option[List[u32]],
+}
+
+pub type DesktopStatus: codec + send {
+    ship: u32,
+    generation: u64,
+    publish_epoch: u64,
+    input_epoch: u64,
+    controller: Option[u32],
+    released: bool,
 }
 
 pub type State: codec + send {
@@ -61,6 +71,7 @@ pub type State: codec + send {
     offer: Option[(u64, String)],
     releases: List[Release],
     own: Option[ocean.world.Sail],
+    desktops: List[DesktopStatus],
 }
 
 fn distance2(image: Policy, a: u32, b: u32) -> Option[i64] {

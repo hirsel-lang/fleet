@@ -7,8 +7,7 @@ import statistics
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vm"))
-from check import Chrome, start
+from browser import Chrome, start
 
 
 def main():
@@ -31,7 +30,7 @@ def main():
             while len(browsers) < count:
                 b = Chrome(driver, args, path, path / str(len(browsers)), netlog=False)
                 stack.callback(b.quit)
-                b.go(args.origin + "/licenses")
+                b.go(args.origin + "/blank.html")
                 b.guest("""const {HarbourSession} = await import('/net/session.js');
                     const name = 'Sounding ' + crypto.randomUUID().slice(0, 8);
                     window.session = await HarbourSession.open({name});

@@ -1,7 +1,7 @@
-"""Drive the captain measurement page through one complete software-GL run on an isolated harbour."""
+"""Check signed receiver measurements on a disposable harbour with eight configured sources."""
+import argparse
 import json
 import os
-import pwd
 from contextlib import ExitStack
 from pathlib import Path
 import subprocess
@@ -9,83 +9,43 @@ import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-from install import provision as prepare_measurement, write_private
 from report import verify
 sys.path.insert(0, str(ROOT / "harbour/trial"))
-from room_browser import edge
-sys.path.insert(0, str(ROOT / 'vm'))
-# The browser runner shares this file's basename. Import it by its path.
-import importlib.util
-spec = importlib.util.spec_from_file_location('vm_browser', ROOT / 'vm/check.py')
-browser = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(browser)
-
-
-def instrument_receiver_failure(private):
-    script = private / 'measure.js'
-    source = script.read_text()
-    failure = "throw Error('Missing live VP8 tier for ship ' + w.sail.ship);"
-    assert source.count(failure) == 1
-    diagnostic = """{
-      const expectedWidth = widths[requested.get(w.sail.ship)];
-      const codec = reports.get(row?.codecId)?.mimeType?.toLowerCase();
-      const conditions = {
-        inboundRtp: Boolean(row), painted: Boolean(w.last), fresh: !w.stale,
-        video: Boolean(w.video), width: w.canvas?.width === expectedWidth,
-        vp8: codec === 'video/vp8',
-      };
-      const detail = {
-        failed: Object.keys(conditions).filter(name => !conditions[name]),
-        expectedSsrc: w.binding?.source.primary, mid: w.binding?.mid,
-        inboundSsrcs: [...reports.values()].filter(row => row.type === 'inbound-rtp').map(row => row.ssrc),
-        expectedWidth, width: w.canvas?.width, tier: w.tier, codec,
-        framesDecoded: row?.framesDecoded, readyState: w.video?.readyState,
-        muted: w.video?.srcObject?.getVideoTracks()[0]?.muted,
-      };
-      throw Error('Missing live VP8 tier for ship ' + w.sail.ship + ' ' + JSON.stringify(detail));
-    }"""
-    write_private(script, source.replace(failure, diagnostic).encode(), None)
+import browser
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--origin", default="http://localhost:8080")
+    parser.add_argument("--private", type=Path, required=True,
+                        help="private directory of the disposable fixture harbour")
+    parser.add_argument("--evidence", type=Path, required=True)
+    args = parser.parse_args()
     os.umask(0o077)
-    config = ROOT / 'ocean-config'
-    config.mkdir(exist_ok=True)
-    volume = ROOT / 'ocean-volume'
-    volume.mkdir(exist_ok=True)
-    if any(config.iterdir()) or any(volume.iterdir()):
-        raise RuntimeError('The ending check requires an empty isolated harbour')
-    evidence = ROOT / 'evidence'
-    evidence.mkdir(exist_ok=True)
-    chrome = Path.home() / '.local/share/hirsel-browser/current'
+    if urlsplit(args.origin).hostname != "localhost":
+        parser.error("use an isolated localhost harbour")
+    origin = args.origin
+    private = args.private.resolve()
+    if not (private / 'measure-sources.json').is_file():
+        parser.error("the isolated harbour must have configured receiver sources")
+    evidence = args.evidence.resolve()
+    evidence.mkdir(parents=True, exist_ok=True)
+    chrome = Path.home() / ".local/share/hirsel-browser/current"
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as services:
         tmp = Path(tmp)
-        prepare_measurement(config, pwd.getpwuid(os.getuid()), origin='http://127.0.0.1:8080')
-        private = volume / 'harbour-private'
-        instrument_receiver_failure(private)
-        port = services.enter_context(browser.start([str(ROOT / '.local/harbour'), '0'], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
-        origin = services.enter_context(edge(port, 8080))
-        ocean = subprocess.Popen([ROOT / '.local/ocean'], cwd=ROOT, stdout=subprocess.DEVNULL)
-        def stop():
-            if ocean.poll() is None:
-                comm = subprocess.check_output(['ps', '-o', 'comm=', '-p', str(ocean.pid)], text=True).strip()
-                if comm != 'ocean':
-                    raise RuntimeError('Unexpected ocean process')
-                ocean.terminate()
-            ocean.wait()
-        services.callback(stop)
-        browser.wait_listener(ocean, 18004)
-        services.enter_context(browser.start([str(ROOT / '.local/sfu'), '--origin', origin,
-            '127.0.0.1', '127.0.0.1', '127.0.0.1'], tmp / 'sfu.log', r'^turn listening (\d+)$'))
-        driver = services.enter_context(browser.start([str(chrome / 'chromedriver'), '--port=0'], tmp / 'driver.log', r'started successfully on port (\d+)'))
-        options = SimpleNamespace(chrome=str(chrome / 'chrome'), chrome_arg=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'])
+        driver = services.enter_context(browser.start([str(chrome / 'chromedriver'), '--port=0'],
+            evidence / 'driver.log', r'started successfully on port (\d+)'))
+        options = SimpleNamespace(chrome=str(chrome / 'chrome'), chrome_arg=[
+            '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
+            '--autoplay-policy=no-user-gesture-required'])
         c = browser.Chrome(driver, options, tmp, tmp / 'profile', netlog=False)
         services.callback(c.quit)
         c.call('POST', '/timeouts', {'script': 360000})
-        c.go(origin + '/net/session.js')
+        c.go(origin + '/blank.html')
         refusals = c.guest("""return await Promise.all(['/measure','/measure/run.js','/measure/setup'].map(async u => (await fetch(u)).status))""")
         assert refusals == [403] * 3, refusals
         c.guest("""const {HarbourSession} = await import('/net/session.js');
@@ -100,14 +60,14 @@ def main():
         assert tampered == 403
         # Exercise a capped class on this disposable server. This fixture is never
         # included in the signed measurements or hardware report.
-        fixture = private / 'measure-results' / 'phone-1-admission-fixture.json'
+        fixture = private / 'receiver-results' / 'phone-1-admission-fixture.json'
         fixture.write_text(json.dumps({'scope':'phone', 'device':'phone', 'captain':'Sam', 'cap':1, 'details':'{}'}))
-        other = private / 'measure-results' / 'phone-0-nonreference-fixture.json'
+        other = private / 'receiver-results' / 'phone-0-nonreference-fixture.json'
         other.write_text(json.dumps({'scope':'phone', 'device':'phone', 'captain':'Visitor', 'cap':0, 'details':'{}'}))
         try:
             admission = c.guest("""
               const {HarbourSession} = await import('/net/session.js');
-              const s = await HarbourSession.open({cookies:'omit'});
+              const s = await HarbourSession.open();
               let seat;
               const pc = new RTCPeerConnection();
               const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter(
@@ -148,7 +108,7 @@ def main():
             observer.observe(status, {childList:true, subtree:true}); finish();""", asynchronous=True)
         print('Page:', state, flush=True)
         assert state == 'Result saved', state
-        files = list((private / 'measure-results').glob('*.json'))
+        files = list((private / 'receiver-results').glob('*.json'))
         assert len(files) == 1
         record = verify(files[0], (private / 'measure.key').read_bytes())
         scope, cap, run, details, name = record

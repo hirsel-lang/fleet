@@ -1,6 +1,7 @@
 import { openPlace } from './sdk/ocean/place.js';
 import { BrowserStorage } from './sdk/client/durable-browser.js';
 import { loadPrediction } from './prediction.js';
+import { Account } from '../play/account.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -19,7 +20,7 @@ class Refused extends Error {
 async function post(url, link, packet) {
   const reply = await fetch(url, {
     method: 'POST', credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': link.csrf() },
+    headers: { 'Content-Type': 'application/json', 'X-Fleet-CSRF': link.csrf() },
     body: JSON.stringify(packet), signal: link.controller.signal,
   });
   if (!reply.ok) throw new Refused(reply.status, reply.headers.get('Fleet-Refusal'));
@@ -60,6 +61,13 @@ function actionValue(action) {
 
 export class HarbourSession {
   static async open(options = {}) {
+    if (!options.credential) {
+      const account = new Account();
+      await account.refresh();
+      options = { principal: account.state.principal,
+        credential: async () => account.placeCredential(await deviceProof()),
+        csrf: () => account.state.csrf, ...options };
+    }
     const session = new HarbourSession(options, await loadPrediction());
     await session.reconnect();
     return session;
@@ -261,9 +269,9 @@ export class HarbourSession {
     return this.prediction.frame(at, sample);
   }
 
-  async media(admission, action) {
+  async media(admission, action, measure) {
     return this.request('/ocean/media', { generation: String(this.link?.ticket?.generation),
-      admission, action });
+      admission, action, measure });
   }
 
   async request(path, packet) {

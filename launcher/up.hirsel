@@ -1,4 +1,4 @@
-const ORIGIN: String = "http://127.0.0.1:8080"
+const ORIGIN: String = "http://localhost:8080"
 
 const LOCAL_STATE: String = ".local/captain"
 
@@ -26,9 +26,9 @@ fn config(env: Env, root: String) -> Config {
     let mut tools: List[(String, Bytes)] = list.new()
     set_env(mut tools, "PATH", env_or(env, "PATH", "/usr/bin:/bin"))
     set_env(mut tools, "HOME", env_or(env, "HOME", ""))
-    let mut python: List[(String, Bytes)] = clone(tools)
-    set_env(mut python, "ZIG", env_or(env, "ZIG", "zig"))
+    let python: List[(String, Bytes)] = clone(tools)
     let mut hirsel: List[(String, Bytes)] = clone(tools)
+    set_env(mut hirsel, "BOAT_CLIENT_SECRET", "local-oauth-disabled")
     set_env(mut hirsel, "TMPDIR", env_or(env, "TMPDIR", "/tmp"))
     Config(root: string.from(root), tools: take tools, python: take python, hirsel: take hirsel)
 }
@@ -79,15 +79,6 @@ fn git_revision(ctx: processes.Context, cfg: Config, source: Option[String]) -> 
     Ok(processes.query(ctx, git) ?=> Process)
 }
 
-fn pack(ctx: processes.Context, cfg: Config, env: Env, source: String) -> Result[(), Error] waits {
-    let mut job = processes.command("python", "work", "-B", cfg.python)
-    processes.arg(mut job, policy.path(source, "vm/pack.py"))
-    processes.arg(mut job, "--cache")
-    processes.arg(mut job, env_or(env, "FLEET_VM_DOWNLOADS", policy.path(cfg.root,
-        ".local/vm-downloads")))
-    run(ctx, take job)
-}
-
 fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir,
     staging: String) -> Result[(), Error] waits {
     let token = env_or(env, "FLY_API_TOKEN", "")
@@ -119,7 +110,6 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
     if std.string.trim_ascii(pin) != std.string.trim_ascii(committed_pin) {
         return Error(Invalid("Commit HIRSEL-PIN before deploying"))
     }
-    pack(ctx, cfg, env, source)?
     let mut cp = processes.command("cp", "work", "-a", list.new())
     processes.arg(mut cp, policy.path(prefix, "."))
     processes.arg(mut cp, policy.path(staging, "toolchain"))
@@ -143,34 +133,24 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
     run(ctx, take fly)
 }
 
-fn local(ctx: processes.Context, cfg: Config, env: Env, work: Dir) -> Result[(), Error] waits {
+fn local(ctx: processes.Context, cfg: Config, work: Dir) -> Result[(), Error] waits {
     let absolute = policy.path(cfg.root, LOCAL_STATE)
-    let private = policy.path(LOCAL_STATE, "ocean-volume/harbour-private")
     make(work, "ocean-config")?
     make(work, "ocean-volume")?
-    pack(ctx, cfg, env, cfg.root)?
     let mut setup = processes.command("python", "work", "-B\nmeasure/install.py", cfg.python)
     for word in[string.from(absolute), ORIGIN] {
         processes.arg(mut setup, word)
     }
     run(ctx, take setup)?
     let dev = processes.command("dev", "work", "dev\n.", cfg.hirsel)
-    let mut gateway = processes.command("hirsel", "work", "run\nharbour\n--locked", cfg.hirsel)
-    for word in["--dir", "web", "--dir", "vm/dist", "--dir", private, "--grant", "Clock", "--grant",
-        "Tasks", "--grant", "Random", "--grant", "Stdout", "--grant", "Stderr", "--grant",
-        "Net=Listen 127.0.0.1/32 8081-8081;Connect 127.0.0.1/32 18004-18005", "--set",
-        "build.root_limit=536870912", "--", "8081"] {
-        processes.arg(mut gateway, word)
-    }
     let mut nginx = processes.command("nginx", "work", "-p", list.new())
     for word in[absolute, "-c", policy.path(cfg.root, "launcher/nginx.conf")] {
         processes.arg(mut nginx, word)
     }
     let mut jobs: List[Launch] = list.new()
     list.push(mut jobs, take dev)
-    list.push(mut jobs, take gateway)
     list.push(mut jobs, take nginx)
-    let _ = stdout.write(ctx.out, "Open http://127.0.0.1:8080/\n")
+    let _ = stdout.write(ctx.out, "Open http://localhost:8080/\n")
     processes.run_group(ctx, jobs) ?=> Process
     Ok(())
 }
@@ -210,7 +190,7 @@ fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env) -> Result[(), 
     if !host.try_lock(mut lock) ?=> |_| Io("session.lock") {
         return Error(Invalid("Captain is already running locally from this checkout"))
     }
-    let outcome = local(ctx, cfg, env, state)
+    let outcome = local(ctx, cfg, state)
     host.close(take lock) ?=> |_| Io("session.lock")
     outcome
 }

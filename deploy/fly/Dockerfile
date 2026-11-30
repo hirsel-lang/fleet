@@ -1,32 +1,28 @@
-FROM ubuntu:24.04 AS build
+FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates clang gcc git libc6-dev lld && rm -rf /var/lib/apt/lists/*
+    ca-certificates clang gcc git libc6-dev lld nginx openssl python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /var/lib/fleet fleet
+
 COPY toolchain/ /opt/hirsel/
-ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2
+ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2 HOME=/var/lib/fleet
 WORKDIR /srv/fleet
 COPY source/hirsel.hcfg source/hirsel.lock ./
 COPY source/harbour/ harbour/
 COPY source/launcher/ launcher/
 COPY source/sim/ sim/
-RUN mkdir -p ocean-config ocean-volume/harbour-private web vm/dist
-RUN mkdir -p bin && hirsel build harbour/ocean --locked -o bin/ocean
-RUN hirsel build harbour/sfu --locked -o bin/sfu
-RUN hirsel sdk ts bin/ocean --output /srv/fleet/sdk/ocean
-RUN hirsel build harbour --locked -o bin/harbour --dir web --dir vm/dist --dir ocean-volume/harbour-private \
-      --grant Clock --grant Tasks --grant Random --grant Stdout --grant Stderr \
-      --grant 'Net=Listen 127.0.0.1/32 8080-8080;Connect 127.0.0.1/32 18004-18005' \
-      --set build.root_limit=536870912
-
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates nginx python3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home fleet
-WORKDIR /srv/fleet
-COPY --from=build /srv/fleet/bin/ bin/
-COPY --from=build /srv/fleet/sdk/ web/net/sdk/
 COPY source/web/ web/
-COPY source/vm/dist/ vm/dist/
 COPY source/deploy/fly/nginx.conf /etc/nginx/fleet.conf
-COPY source/deploy/fly/start.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
-RUN mkdir -p ocean-config ocean-volume && chmod -R a+rX web vm/dist
+COPY source/deploy/fly/start.py source/measure/install.py source/measure/measure.html source/measure/measure.js bin/
+RUN mkdir -p bin ocean-config ocean-volume/harbour-private \
+    && mkdir -p .local/captain \
+    && ln -s /srv/fleet/ocean-volume .local/captain/ocean-volume \
+    && chmod -R a+rX web \
+    && chown -R fleet:fleet /srv/fleet
+USER fleet
+RUN hirsel build harbour/ocean --locked -o bin/ocean \
+    && hirsel build harbour/sfu --locked -o bin/sfu \
+    && hirsel sdk ts bin/ocean --output /srv/fleet/web/net/sdk/ocean \
+    && python3 -E bin/start.py --build-gateway
+USER root
 ENTRYPOINT ["python3", "-E", "/srv/fleet/bin/start.py"]

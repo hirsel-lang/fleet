@@ -271,14 +271,11 @@ fn sandbox_state(api: Api, id: String) -> Result[String, Error] waits {
         return Error(Response)
     }
     let reply = request(api, "GET", join("/api/v1/sandboxes/", id), "", None, 200)?
-    region r {
-        let doc = std.json.parse(r, reply) ?=> |_| Response
-        let sandbox = field(doc, "sandbox")?
-        if read_text(sandbox, "id")? != id {
-            return Error(Response)
-        }
-        read_text(sandbox, "state")
+    let sandbox = oauth.sandbox_receipt(reply) ?=> |_| Response
+    if sandbox.id != id {
+        return Error(Response)
     }
+    Ok(clone(sandbox.state))
 }
 
 fn running(state: String) -> bool {
@@ -308,22 +305,12 @@ pkg fn await_ready(api: Api, id: String) -> Result[(), Error] waits {
     Error(ReadyDeadline)
 }
 
-type Deletion {
-    id: String,
-    status: String,
-}
-
-fn deletion(reply: String, sandbox: String) -> Result[Deletion, Error] {
-    region r {
-        let doc = std.json.parse(r, reply) ?=> |_| Response
-        let op = field(doc, "operation")?
-        let id = read_text(op, "id")?
-        if !operation_id(id) || read_text(op, "kind")? != "sandbox" || read_text(op, "targetId")? !=
-            sandbox {
-            return Error(Response)
-        }
-        Ok(Deletion(id: take id, status: read_text(op, "status")?))
+fn deletion(reply: String, sandbox: String) -> Result[oauth.DeletionReceipt, Error] {
+    let receipt = oauth.deletion_receipt(reply, sandbox) ?=> |_| Response
+    if !operation_id(receipt.id) {
+        return Error(Response)
     }
+    Ok(receipt)
 }
 
 pkg fn delete(api: Api, id: String) -> Result[String, Error] waits {

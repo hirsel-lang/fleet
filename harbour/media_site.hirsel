@@ -15,9 +15,17 @@ fn mount_media(mut routes: std.router.Builder[Harbour]) {
         steps: None)))
 }
 
-fn request_captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Principal, u16] {
+fn request_captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Principal, u16] waits {
     let Some(site) = view state.browser else {
         return Error(503)
+    }
+    if let Some(accounts) = view site.accounts {
+        let (_, who) = guard(req, accounts, None)?
+        if list.len(who.subject) == 0 {
+            return Error(401)
+        }
+        return Ok(ocean.agents.Principal(token: list.new(), captain: clone(who.subject),
+            requests: channel.sender(site.requests)))
     }
     let token = browser_token(req, site)?
     let Some(who) = ocean.berths.device(string.as_bytes(token)) else {
@@ -54,10 +62,34 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let Ok(take request) = std.json.decode_typed(format, take data, 40960) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
-    let joining = if let Join(_, _) = view request.action {
-        true
-    } else {
-        false
+    let joining = match view request.action {
+        Join(true, _) => return bare(403),
+        GuestJoin(_) => return bare(403),
+        Retire => return bare(403),
+        Join(false, _) => true,
+        _ => false,
+    }
+    if let Join(false, Measurement) = view request.action {
+        if measured_captain(req, site) == None {
+            return bare(403)
+        }
+    }
+    if let Some(wanted) = view request.measure {
+        if measured_captain(req, site) == None {
+            return bare(403)
+        }
+        let permitted = match measure_sources(site.private_dir) {
+            Ok(take ids) => take ids,
+            Error(status) => return bare(status),
+        }
+        if list.len(wanted) > 8 {
+            return bare(422)
+        }
+        for ship in wanted {
+            if !list.contains(permitted, ship) {
+                return bare(403)
+            }
+        }
     }
     let limit = match view request.action {
         Join(_, device) => match join_limit(site.private_dir, device) {
@@ -76,10 +108,11 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
             _ => 503,
         }, b"", false)?)),
     }
-    let answer = match exchange_media(site.media, image, take request, limit, false) {
+    let mut answer = match exchange_media(site.media, image, take request, limit, false) {
         Ok(take s) => take s,
         Error(problem) => return media_refusal(problem),
     }
+    answer.desktops = desktop_status(site.boats)
     let wire: std.json.Format[media.seats.State] = result.unwrap(std.json.typed())
     let mut response = result.unwrap(std.http.response_typed(200, wire, answer))
     if joining {

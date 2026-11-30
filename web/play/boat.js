@@ -8,7 +8,7 @@ export class BoatInput {
   constructor(account, target, epochs, onError) {
     this.account = account;
     this.target = { ship: target.ship, generation: String(target.generation) };
-    this.epochs = { grant: String(epochs.grant ?? '0'), control: String(epochs.control ?? '0') };
+    this.epochs = { publication: String(epochs.publication ?? '0'), control: String(epochs.control ?? '0') };
     this.onError = onError;
     this.queue = [];
     this.sequence = 0;
@@ -18,7 +18,7 @@ export class BoatInput {
 
   matches(target, epochs) {
     return this.target.ship === target.ship && this.target.generation === String(target.generation) &&
-      this.epochs.grant === String(epochs.grant ?? '0') && this.epochs.control === String(epochs.control ?? '0');
+      this.epochs.publication === String(epochs.publication ?? '0') && this.epochs.control === String(epochs.control ?? '0');
   }
 
   focus(active) {
@@ -82,7 +82,8 @@ export class BoatInput {
       do {
         if (this.closed) return;
         const events = this.queue.splice(0, 16);
-        await this.account.input({ target: this.target, epochs: this.epochs, sequence: String(++this.sequence),
+        await this.account.input({ target: this.target, publish_epoch: this.epochs.publication,
+          input_epoch: this.epochs.control, sequence: String(++this.sequence),
           events });
       } while (this.queue.length && !this.closed);
       if (this.ending && !this.queue.length) this.closed = true;

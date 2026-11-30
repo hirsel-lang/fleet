@@ -1,10 +1,12 @@
 pkg_v1.Workspace(
     dev: Some([
+        ("harbour", DevPlace(workdir: Some("."), listen: Some("127.0.0.1:8081"),
+            backend_listen: Some("127.0.0.1:8082"), arguments: Some([Literal("8082")]))),
         ("harbour/ocean", DevPlace(workdir: Some(".local/captain"), listen: Some("127.0.0.1:18006"),
             backend_listen: Some("127.0.0.1:18004"), sdk: Some([Ts("web/net/sdk/ocean")]))),
         ("harbour/sfu", DevPlace(workdir: Some(".local/captain"), listen: Some("127.0.0.1:18007"),
             backend_listen: Some("127.0.0.1:18005"), arguments: Some([Literal("--origin"),
-                Literal("http://127.0.0.1:8080"), Literal("127.0.0.1"), Literal("127.0.0.1"),
+                Literal("http://localhost:8080"), Literal("127.0.0.1"), Literal("127.0.0.1"),
                 Literal("127.0.0.1")]))),
     ]),
     members: ["harbour/trial/boat_ui", "harbour/boat_api", "harbour/boat_api/probe", "harbour", "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/media",

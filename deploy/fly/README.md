@@ -31,28 +31,25 @@ app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
 ports. TURN/TCP uses the same public and internal port as TURN/UDP.
 
-For a Store format cutover, create an empty volume with a new name in the same
-region and commit that mount source in `fly.toml`. Fly rejects a mount name
-change while the existing Machine has a volume attached. When ready for the
-cutover, stop and remove the old Machine to detach its Store volume, then run
-`./captain up --fly`. Keep the detached volume with its original image revision
-for rollback.
+Before a cutover, record the current Machine, image, volume and activation.
+Take a snapshot before installing on the active volume. If rollback is needed
+after activation, restore that snapshot on a separate volume and run the
+matching image. Retain the original volume and reconcile any outstanding
+external effects before enabling new creates.
 
-The Machine creates three private loopback credentials at startup. Runner uses
-the same credentials when its sockets reconnect. Browsers authenticate with
-their device credential and receive authoritative snapshots over the Room
-WebSocket.
+The Machine provisions three private loopback credentials and keeps the
+32-byte Boat wrapping key and Ed25519 signing key on the private volume.
+Only the gateway receives the staged Boat client ID and client secret. The
+Hirsel launcher grants the client secret for TLS to boat.dev. The gateway
+and SFU use https://fleet.hirsel.ai as the browser origin.
 
-Hirsel embeds grants at image build time. At startup the SFU narrows its
-Net grant to the configured Room, TURN and media endpoints, including the
-IPv4 of `fly-global-services` for UDP binds.
+The public Ocean admits device-backed guests. A consenting Boat user may
+attach a running desktop or explicitly request a new sandbox. The gateway
+pairs the desktop to that captain's ship.
 
-The public page asks first-time captains for a name. Nearby screens stream
-automatically. The `/licenses` page links to the matching VM sources.
-
-Captains can open `/measure` after claiming a name. Signed records in
-`ocean-volume/harbour-private/measure-results` include the captain and
-device class. Set `FLEET_REFERENCE_CAPTAINS` in fly.toml to a JSON array
-of display names. The harbour and `python3 measure/report.py PRIVATE_DIR`
-use records whose captain matches a listed name. The default list is
-`["Sam"]`. Software-rendered measurements are recorded under `PROXY`.
+The receiver qualification at `/measure` renders 32 hulls and subscribes to
+configured, distinct Boat sources. Supply eight ship IDs in
+`FLEET_MEASURE_SOURCES` for a measurement. Signed runs live in
+`ocean-volume/harbour-private/receiver-results`. The default decoder ceiling
+is eight until a named reference captain records a measurement for the
+device class.

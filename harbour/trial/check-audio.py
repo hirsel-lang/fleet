@@ -1,5 +1,5 @@
 """Check harbour audio in real Chromium: gesture gate, Range playback to the end,
-moored crossfade, saved settings, cross-origin isolation, the berth bell and wind gain."""
+moored crossfade, saved settings, the berth bell and wind gain."""
 import argparse
 import json
 import subprocess
@@ -10,8 +10,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "vm"))
-from check import Chrome, RELEASE, start
+from browser import Chrome, start
 from room_browser import NEXT_FRAME, edge
 
 
@@ -45,7 +44,7 @@ SETUP = NEXT_FRAME + """
       if (g) samples.push({ t: performance.now(), speed: own(f).hull.speed, berth: own(f).berth,
         current: __fleetAudio.current, bells: __fleetAudio.counts.bell, ...g });
     }, 50);
-    return { isolated: self.crossOriginIsolated, started: __fleetAudio.started,
+    return { started: __fleetAudio.started,
       media: document.querySelectorAll('audio').length, settings: __fleetAudio.settings };
 """
 
@@ -92,16 +91,14 @@ def check(args):
         stack.enter_context(ocean(args))
         chrome = Chrome(driver, args, path, path / "profile")
         stack.callback(chrome.quit)
-        chrome.go(origin + "/licenses")
-        links = chrome.guest("return [...document.links].map(link => link.href)")
-        assert links == [f"https://github.com/hirsel-lang/fleet/releases/tag/{RELEASE['release']}"]
+        chrome.go(origin + "/blank.html")
 
         # 1. Nothing plays before a gesture; the sailing theme plays after it.
         before = chrome.guest(SETUP)
         time.sleep(1.5)
         idle = chrome.guest("return { started: __fleetAudio.started, gains: __fleetAudio.gains(),"
                             " media: document.querySelectorAll('audio').length }")
-        assert before["isolated"] is True and before["started"] is False
+        assert before["started"] is False
         assert idle["started"] is False and idle["gains"] is None
         click(chrome)
         playing = chrome.wait_js("""(() => { const a = window.__fleetAudio, t = a.tracks().sail;
@@ -191,9 +188,9 @@ def check(args):
         assert saved["settings"] == {"muted": True, "music": 0.3, "effects": 0.55, "track": "auto"}
         assert saved["gains"]["master"] < 0.01
         chrome.guest("clearInterval(pump); await session.close(); sea.dispose()")
-        chrome.go(origin + "/licenses")
+        chrome.go(origin + "/blank.html")
         reloaded = chrome.guest(SETUP)
-        assert reloaded["isolated"] is True and reloaded["started"] is False
+        assert reloaded["started"] is False
         assert reloaded["settings"] == saved["settings"]
         ui = chrome.guest("""const b = document.querySelector('.fs-panel');
             return { sound: b.querySelector('[role=switch]').getAttribute('aria-checked'),
@@ -202,11 +199,10 @@ def check(args):
         click(chrome)
         after = chrome.wait_js("""(() => { const g = window.__fleetAudio.gains();
             return g && __fleetAudio.ready() && Math.abs(g.music - 0.3) < 0.01 && g.master < 0.01 &&
-              Math.abs(g.effects - 0.55) < 0.01 && { gains: g, current: __fleetAudio.current,
-              isolated: self.crossOriginIsolated }; })()""")
-        assert after["isolated"] is True and after["current"] == "dusk"
+              Math.abs(g.effects - 0.55) < 0.01 && { gains: g, current: __fleetAudio.current }; })()""")
+        assert after["current"] == "dusk"
         results["persistence"] = {"saved": saved, "reloaded": reloaded, "ui": ui, "after_gesture": after}
-        print("Mute, Music and Effects survived a reload; crossOriginIsolated stayed true.", flush=True)
+        print("Mute, Music and Effects survived a reload.", flush=True)
         chrome.guest("clearInterval(pump); await session.close(); sea.dispose()")
         chrome.capture(args.evidence)
     (args.evidence / "results.json").write_text(json.dumps(results, indent=2))

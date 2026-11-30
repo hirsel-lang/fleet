@@ -1,10 +1,10 @@
 # Fleet
 
-Fleet serves a browser Linux sail from a Hirsel harbour.
+Fleet is a shared sailing game. Sign in with Boat to put a remote desktop on your sail.
 
 ## Run locally
 
-On Linux x86-64, install nginx, Python 3.11 or later, Zig 0.15.2 and a C linker. Use the Hirsel toolchain built from the checkout
+On Linux x86-64, install nginx, Python 3.11 or later, OpenSSL and a C linker. Use the Hirsel toolchain built from the checkout
 named by `HIRSEL-PIN`.
 
 From the checkout root, generate an Exec policy for the installed tools:
@@ -21,28 +21,12 @@ mkdir -p .local
 ./captain up --local
 ```
 
-Regenerate the policy if the checkout moves or a pinned tool changes. Set
-`ZIG` if Zig is outside PATH. To use another nginx executable, pass its
-absolute path when generating the policy.
+Regenerate the policy if the checkout moves or a pinned tool changes.
 
-Open `http://127.0.0.1:8080/` and choose a captain name. `hirsel dev`
-supervises the Ocean and SFU, owns their local Stores, and generates the
-Ocean browser SDK. Captain runs the HTTP gateway and nginx alongside dev.
-Press Ctrl-C to stop the session.
-
-`web/vm/sail.js` exports `SailVm`. Call `SailVm.boot({ canvas, diskKey,
-report, onDisplay })` with a stable owner/ship key. The returned instance
-provides the origin-clean `canvas`, `focus()`, `blur()`, `releaseAll()`
-and asynchronous `close()`. Pass `target` and `projectPointer` to `focus()`
-to send input from rendered sailcloth. The projection returns normalized
-coordinates inside the display or null outside it.
-
-The packer downloads and verifies the release, corresponding source and
-notices against `vm/unkernel.lock.json`, `vm/alpine-sources.lock.json` and
-`vm/manifest.json`. It publishes the immutable release and its gzip sidecars
-under `vm/dist/`. The `/licenses` page links to the GitHub release with
-the corresponding-source tar and its SHA-256 checksum. Run
-`python3 vm/pack.py --source-output DIRECTORY` to stage both release assets.
+Open http://localhost:8080 and choose a captain name. Hirsel dev supervises
+Ocean, the SFU and the HTTP gateway, and generates the Ocean browser SDK.
+Captain runs nginx and shuts down both jobs on Ctrl-C. Use the TLS fixture for
+local Boat OAuth qualification.
 
 ## Audio credits
 
@@ -61,20 +45,10 @@ Fleet project owner. No license is stated for them here.
 - `sfx-ship-horn.mp3`: sound effect supplied by the Fleet project owner
 - `sfx-ui-click.mp3`: sound effect supplied by the Fleet project owner
 
-## Browser check
+## Cutover checks
 
-Install Chrome and its matching ChromeDriver, then run:
-
-```sh
-python3 vm/check.py
-```
-
-Use `--hirsel`, `--chrome` and `--chromedriver` to select specific
-executables. The check starts a loopback harbour and a fresh browser
-profile. It checks the length and SHA-256 of a throttled suffix Range
-on the Alpine image. It also downloads the GitHub release's matching
-source archive, verifies its checksum and rebuilds the terminal.
-Browser captures and server logs are written under `.local/`.
+See [Boat desktop qualification](docs/boat-qualification.md) for the Store,
+browser, OAuth and guest capture checks.
 
 ## Placement drill
 
