@@ -2,7 +2,6 @@
 import json
 import os
 import pwd
-import secrets
 from contextlib import ExitStack
 from pathlib import Path
 import subprocess
@@ -38,10 +37,7 @@ def main():
     chrome = Path.home() / '.local/share/hirsel-browser/current'
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as services:
         tmp = Path(tmp)
-        for name in ('world', 'gateway', 'sfu'):
-            (config / (name + '.token')).write_bytes(secrets.token_bytes(32))
-        (config / 'origin').write_text('http://127.0.0.1:8080')
-        prepare_measurement(config, pwd.getpwuid(os.getuid()))
+        prepare_measurement(config, pwd.getpwuid(os.getuid()), origin='http://127.0.0.1:8080')
         private = volume / 'harbour-private'
         port = services.enter_context(browser.start([str(ROOT / '.local/harbour'), '0'], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
         origin = services.enter_context(edge(port, 8080))
