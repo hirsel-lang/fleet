@@ -1,15 +1,16 @@
-import { SailVm } from "./sail.js";
+import { populateWorkloadSelect, SailVm } from "./sail.js";
 
 const canvas = document.querySelector("#sail");
 const stop = document.querySelector("#stop");
 const run = document.querySelector("#run");
 const choice = document.querySelector("#workload");
+populateWorkloadSelect(choice);
 const report = (topic, text) => { document.getElementById(topic).textContent = text; };
 
 try {
-  const workload = new URLSearchParams(location.search).get("workload") ?? choice.value;
-  const sail = await SailVm.boot({ canvas, report, workload });
-  choice.value = workload;
+  const workload = new URLSearchParams(location.search).get("workload");
+  const sail = await SailVm.boot({ canvas, report, workload: workload ?? undefined });
+  if (workload !== null) choice.value = workload;
   canvas.addEventListener("click", () => sail.focus());
   canvas.addEventListener("focus", () => sail.focus());
   run.disabled = false;

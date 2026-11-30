@@ -1,10 +1,16 @@
 import { domButtonToLinux, domCodeToLinux, openGuest } from "./guest.js";
 
-export const workloadLabels = Object.freeze({
+const DEFAULT_WORKLOAD = "terminal";
+const workloadLabels = Object.freeze({
+  [DEFAULT_WORKLOAD]: "Framebuffer terminal",
   glimmer: "Glimmer Meadow",
-  terminal: "Framebuffer terminal",
   scroll: "Scrolling text",
 });
+
+export function populateWorkloadSelect(select) {
+  select.replaceChildren(...Object.entries(workloadLabels).map(([value, label]) => new Option(label, value)));
+  select.value = DEFAULT_WORKLOAD;
+}
 
 function canvasPoint(event, canvas) {
   const box = canvas.getBoundingClientRect();
@@ -32,7 +38,7 @@ export class SailVm {
   #starting = false;
 
   static async boot({ canvas = document.createElement("canvas"), diskKey = "local/sail",
-    disposable = false, report = () => {}, onDisplay = () => {}, workload = "glimmer" } = {}) {
+    disposable = false, report = () => {}, onDisplay = () => {}, workload = DEFAULT_WORKLOAD } = {}) {
     const sail = new SailVm(canvas, report, onDisplay);
     sail.#guest = await openGuest({ diskKey, disposable, report });
     sail.disposable = disposable;

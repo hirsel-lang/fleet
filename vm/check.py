@@ -181,14 +181,18 @@ def color_in_frame(hex_color, rows):
 
 def page_boot(chrome, origin):
     chrome.go(origin)
-    chrome.wait_js('document.querySelector("#boot").textContent.includes("Glimmer Meadow")')
+    workload = chrome.wait_js('document.querySelector("#boot").textContent.startsWith("Alpine · ") '
+                              '&& document.querySelector("#boot").textContent')
+    assert workload == "Alpine · Framebuffer terminal", workload
+    assert chrome.evaluate('return document.querySelector("#workload").value') == "terminal"
+    assert chrome.evaluate('return document.querySelector("#workload").options[0].value') == "terminal"
     assert chrome.evaluate("return crossOriginIsolated")
     for label, expected in {
         "jspi": "JSPI available.", "isolation": "Cross-origin isolated.",
         "transport": "Worker transport: shared.", "disk": "Persistent data disk.",
     }.items():
         assert chrome.evaluate("return document.getElementById(arguments[0]).textContent", label) == expected
-    return chrome.wait_js(color_in_frame("ffe27a", 480))
+    chrome.wait_js(color_in_frame("e6edf3", 16))
 
 
 def glimmer(chrome):
@@ -215,12 +219,7 @@ def select_workload(chrome, name, label):
     chrome.wait_js(f'document.querySelector("#boot").textContent === {json.dumps("Alpine · " + label)}')
 
 
-def check_terminal(chrome, origin, capture):
-    chrome.go(origin + BOOT)
-    chrome.wait_js('document.querySelector("#boot").textContent === "Alpine · Glimmer Meadow"')
-    select_workload(chrome, "terminal", "Framebuffer terminal")
-    white = color_in_frame("e6edf3", 16)
-    chrome.wait_js(white)
+def check_terminal(chrome, capture):
     # With the shell idle, the prompt above the cursor has a stable raster.
     assert chrome.evaluate("""
         const done = arguments[0];
@@ -259,10 +258,9 @@ def check_terminal(chrome, origin, capture):
     chrome.screenshot(capture / "terminal-scroll.png")
     select_workload(chrome, "glimmer", "Glimmer Meadow")
     chrome.wait_js(color_in_frame("ffe27a", 480))
-    chrome.evaluate('document.querySelector("#stop").click()')
-    chrome.wait_js('document.querySelector("#boot").textContent === "Sail closed."')
-    print("PASS: framebuffer prompt stays still, WebDriver keys reach the shell, scroll moves rows, "
-          "and Glimmer can reclaim fb0.", flush=True)
+    glimmer(chrome)
+    print("PASS: default framebuffer prompt stays still, WebDriver keys reach the shell, scroll moves rows, "
+          "and Glimmer accepts keyboard and pointer input after selection.", flush=True)
 
 
 OPEN_GUEST = """
@@ -307,7 +305,7 @@ def check_disk(chrome, origin):
     # isolation. The source inventory below comes from that booted image.
     page_boot(chrome, origin)
     other = chrome.new_tab(origin + BOOT)
-    chrome.wait_js('document.querySelector("#boot").textContent.includes("Glimmer Meadow")')
+    chrome.wait_js('document.querySelector("#boot").textContent === "Alpine · Framebuffer terminal"')
     assert chrome.evaluate('return document.querySelector("#disk").textContent').startswith(
         "Snapshot-only disk. Another tab owns this disk.")
     chrome.go(origin + "/licenses")
@@ -522,9 +520,8 @@ def check_harbour(args, capture, server):
         ) as driver:
             chrome = Chrome(driver, args, capture, profile)
             try:
-                assert page_boot(chrome, origin)
-                glimmer(chrome)
-                check_terminal(chrome, origin, capture)
+                page_boot(chrome, origin)
+                check_terminal(chrome, capture)
                 check_disk(chrome, origin)
                 verify_distribution(origin)
             except BaseException:
@@ -550,7 +547,7 @@ def main():
     capture = Path(tempfile.mkdtemp(prefix="boot-check-", dir=parent))
     print(f"Check evidence: {capture}", flush=True)
     run(args, capture)
-    print("PASS: browser boot, isolation, Wasm, first Range, glimmer input, disk ownership "
+    print("PASS: default terminal, isolation, Wasm, first Range, Glimmer input, disk ownership, "
           "slow Range and checksum-exact GitHub source rebuild.")
 
 

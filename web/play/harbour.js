@@ -2,9 +2,10 @@ import { HarbourSession } from '../net/session.js';
 import { SailMedia } from '../net/media.js';
 import { createHarbourView } from '../game/harbour.js';
 import { BoatControl } from './boat.js';
-import { SailVm } from '../vm/sail.js';
+import { populateWorkloadSelect, SailVm } from '../vm/sail.js';
 
 const el = id => document.getElementById(id);
+populateWorkloadSelect(el('sail-workload'));
 const view = createHarbourView(el('water'), { hudRoot: el('harbour') });
 const canvas = document.createElement('canvas');
 let boat, session, media, vm, ship, display = false;
