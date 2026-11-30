@@ -1,0 +1,377 @@
+const BOAT_ORIGIN: String = "https://boat.dev"
+
+const DISCOVERY: String = "/.well-known/oauth-authorization-server"
+
+const BODY_LIMIT: u64 = 65536
+
+const SECRET_LIMIT: u64 = 4096
+
+pub const CALLBACK: String = "/auth/boat/callback"
+
+pub const SCOPES: String =
+    "account.read sandbox.read desktop exec sandbox.create sandbox.delete-own"
+
+pub type Error = Config | Transport(std.http_client.FetchError) | Response | Refused(u16, Option[
+    String])
+
+pub type Endpoints: codec + send {
+    issuer: String,
+    authorize: String,
+    token: String,
+    revoke: String,
+}
+
+pub type Tokens: codec + send {
+    access: Bytes,
+    refresh: Bytes,
+    scopes: List[String],
+    lifetime_ms: u64,
+}
+
+pub type Identity: codec + send {
+    id: String,
+    preferred_name: Option[String],
+}
+
+pub opaque type Provider {
+    pool: std.http_client.Pool,
+    origin: String,
+    tls_use: String,
+    clock: Clock,
+    client_id: String,
+    client_secret: Secret,
+    wrapping_key: Secret,
+}
+
+fn join(left: String, right: String) -> String {
+    let mut text = string.from(left)
+    string.push(mut text, right)
+    take text
+}
+
+pub fn connect(net: Net, clock: Clock, tasks: Tasks, vars: Env, take client_secret: Secret,
+    take wrapping_key: Secret, take mock: Option[(String, Bytes)]) -> Result[Provider, Error] {
+    let Ok(Some(id)) = env.get(vars, "BOAT_CLIENT_ID") else {
+        return Error(Config)
+    }
+    if string.byte_len(id) == 0 || string.byte_len(id) > 256 {
+        return Error(Config)
+    }
+    let (take origin, tls_use, take trust) = match take mock {
+        None => (string.from(BOAT_ORIGIN), "tls_send(boat.dev)", System),
+        Some((take origin, take cert)) => {
+            let Some((host, port_text)) = std.string.split_once(origin, "https://localhost:") else {
+                return Error(Config)
+            }
+            let parsed: Result[u16, ParseError] = int.parse(port_text)
+            let Ok(port) = parsed else {
+                return Error(Config)
+            }
+            if host != "" || port == 0 {
+                return Error(Config)
+            }
+            let mut expected = string.from("https://localhost:")
+            string.push_u64(mut expected, int.widen(port))
+            if expected != origin {
+                return Error(Config)
+            }
+            (take expected, "tls_send(localhost)", Roots(take cert))
+        },
+    }
+    let mut limits = std.http_client.limits(BODY_LIMIT)
+    limits.redirects = Return
+    limits.conns_max = 1
+    limits.waiters_max = 1
+    let pool = std.http_client.pool(net, clock, tasks, take trust, limits) ?=> |_| Config
+    Ok(Provider(pool: take pool, origin: take origin, tls_use: string.from(tls_use), clock,
+        client_id: string.from(id), client_secret: take client_secret,
+        wrapping_key: take wrapping_key))
+}
+
+pkg fn header(name: String, value: Bytes) -> std.http_client.Header {
+    std.http_client.Header(name: string.from(name), value: Public(clone(value)))
+}
+
+pkg fn request(p: Provider, method: String, url: String, take headers: List[std.http_client.Header],
+    take body: List[std.http_client.Segment], deadline_ms: u64) -> Result[(u16, Bytes),
+    Error] waits {
+    let mut response: Bytes = list.new()
+    let req = std.http_client.Fetch(method: string.from(method), url: string.from(url),
+        headers: take headers, body: take body)
+    let head = std.http_client.fetch_all(std.http_client.handle(p.pool), take req, mut response,
+        std.clock.deadline_after_ms(host.mono_ns(p.clock), deadline_ms)) ?=> Transport
+    let status = std.http_client.status(head)
+    if status >= 300 && status < 400 {
+        return Error(Refused(status, None))
+    }
+    Ok((status, take response))
+}
+
+pkg fn field(value: std.json.Json, name: String) -> Result[View[std.json.Json], Error] in value {
+    let Obj(members) = value else {
+        return Error(Response)
+    }
+    let keys = std.json.index(members)
+    if std.json.has_duplicates(keys) {
+        return Error(Response)
+    }
+    let Some(found) = std.json.find(members, name) else {
+        return Error(Response)
+    }
+    Ok(found)
+}
+
+pkg fn read_text(value: std.json.Json, name: String) -> Result[String, Error] {
+    let Str(raw_text) = field(value, name)? else {
+        return Error(Response)
+    }
+    Ok(string.from(text.as_string(raw_text)))
+}
+
+pkg fn object(status: u16, take body: Bytes, expected: u16) -> Result[String, Error] {
+    if status != expected {
+        let mut reason: Option[String] = None
+        if let Ok(text) = string.from_utf8(take body) {
+            region r {
+                if let Ok(doc) = std.json.parse(r, text) {
+                    if let Ok(code) = read_text(doc, "error") {
+                        for known in["invalid_client", "invalid_grant", "idempotency_in_progress",
+                            "idempotency_key_reused", "org_required", "scope_forbidden"] {
+                            if code == known {
+                                reason = Some(string.from(known))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Error(Refused(status, take reason))
+    }
+    Ok(string.from_utf8(take body) ?=> |_| Response)
+}
+
+fn allowed(p: Provider, endpoints: Endpoints) -> bool {
+    if endpoints.issuer != BOAT_ORIGIN {
+        return false
+    }
+    for path in["/api/boat/oauth2/", "/api/box/oauth2/"] {
+        let base = join(p.origin, path)
+        if endpoints.authorize == join(base, "authorize") && endpoints.token == join(base,
+            "token") && endpoints.revoke == join(base, "revoke") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn discover(p: Provider) -> Result[Endpoints, Error] waits {
+    let (status, take body) = request(p, "GET", join(p.origin, DISCOVERY), list.new(), list.new(),
+        8000)?
+    let text = object(status, take body, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let endpoints = Endpoints(issuer: read_text(value, "issuer")?, authorize: read_text(value,
+            "authorization_endpoint")?, token: read_text(value, "token_endpoint")?,
+            revoke: read_text(value, "revocation_endpoint")?)
+        if !allowed(p, endpoints) {
+            return Error(Response)
+        }
+        Ok(take endpoints)
+    }
+}
+
+pub fn authorize(p: Provider, endpoints: Endpoints, redirect: String, state: String,
+    challenge: String) -> Result[String, Error] {
+    if !allowed(p, endpoints) {
+        return Error(Config)
+    }
+    let mut url = std.uri.builder(clone(endpoints.authorize)) ?=> |_| Config
+    std.uri.push_query(mut url, b"response_type", b"code") ?=> |_| Config
+    std.uri.push_query(mut url, b"client_id", string.as_bytes(p.client_id)) ?=> |_| Config
+    std.uri.push_query(mut url, b"redirect_uri", string.as_bytes(redirect)) ?=> |_| Config
+    std.uri.push_query(mut url, b"scope", string.as_bytes(SCOPES)) ?=> |_| Config
+    std.uri.push_query(mut url, b"state", string.as_bytes(state)) ?=> |_| Config
+    std.uri.push_query(mut url, b"code_challenge", string.as_bytes(challenge)) ?=> |_| Config
+    std.uri.push_query(mut url, b"code_challenge_method", b"S256") ?=> |_| Config
+    Ok(std.uri.finish_builder(take url))
+}
+
+fn seal(p: Provider, take raw: Bytes) -> Result[Secret, Error] {
+    if list.len(raw) == 0 || list.len(raw) > SECRET_LIMIT {
+        return Error(Response)
+    }
+    Ok(secret.seal(take raw, p.tls_use) ?=> |_| Response)
+}
+
+pub fn wrap(p: Provider, take raw: Bytes) -> Result[Bytes, Error] {
+    let token = seal(p, take raw)?
+    let mut wrapped: Bytes = list.with_capacity(SECRET_LIMIT + 128)
+    secret.wrap(p.wrapping_key, token, mut wrapped) ?=> |_| Config
+    Ok(take wrapped)
+}
+
+pkg fn unwrap(p: Provider, wrapped: Bytes) -> Result[Secret, Error] {
+    Ok(secret.unwrap(p.wrapping_key, wrapped, p.tls_use) ?=> |_| Config)
+}
+
+fn post_form(p: Provider, url: String, take form: List[std.http_client.Segment]) -> Result[(u16,
+    Bytes), Error] waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    list.push(mut headers, header("Content-Type", b"application/x-www-form-urlencoded"))
+    request(p, "POST", url, take headers, take form, 8000)
+}
+
+fn token_reply(p: Provider, status: u16, take body: Bytes) -> Result[Tokens, Error] {
+    let text = object(status, take body, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        if read_text(value, "token_type")? != "Bearer" {
+            return Error(Response)
+        }
+        let expires = field(value, "expires_in")?
+        let Some(seconds) = std.json.as_u64(expires) else {
+            return Error(Response)
+        }
+        if seconds == 0 || seconds > 3600 {
+            return Error(Response)
+        }
+        let scope = read_text(value, "scope")?
+        let mut scopes: List[String] = list.new()
+        for requested in["account.read", "sandbox.read", "desktop", "exec", "sandbox.create",
+            "sandbox.delete-own"] {
+            let mut at = 0u64
+            while let Some((granted, next)) = std.string.next_split(scope, at, " ") {
+                at = next
+                if granted == requested {
+                    list.push(mut scopes, string.from(granted))
+                    break
+                }
+            }
+        }
+        let access = string.into_bytes(read_text(value, "access_token")?)
+        if !bearer_bytes(access) {
+            return Error(Response)
+        }
+        let refresh_raw = string.into_bytes(read_text(value, "refresh_token")?)
+        Ok(Tokens(access: wrap(p, take access)?, refresh: wrap(p, take refresh_raw)?,
+            scopes: take scopes, lifetime_ms: seconds * 1000))
+    }
+}
+
+fn bearer_bytes(raw: Bytes) -> bool {
+    if list.len(raw) == 0 || raw[0] == b'=' {
+        return false
+    }
+    let mut padding = false
+    for byte in raw {
+        if byte == b'=' {
+            padding = true
+        } else if padding || !(int.is_ascii_alpha(byte) || int.is_ascii_digit(byte) ||
+            list.contains(b"-._~+/", byte)) {
+            return false
+        }
+    }
+    true
+}
+
+fn client_form(p: Provider, grant_type: Bytes) -> (std.uri.FormWriter, Bytes) {
+    let mut writer = std.uri.form_writer()
+    let mut form: Bytes = list.new()
+    std.uri.write_form_pair(mut writer, mut form, b"grant_type", grant_type)
+    std.uri.write_form_pair(mut writer, mut form, b"client_id", string.as_bytes(p.client_id))
+    (take writer, take form)
+}
+
+fn credentials(p: Provider, mut form: List[std.http_client.Segment]) {
+    list.push(mut form, Plain(b"&client_secret="))
+    list.push(mut form, Sealed(secret.share(p.client_secret), Form))
+}
+
+pub fn exchange(p: Provider, endpoints: Endpoints, redirect: String, take code: String,
+    verifier: Bytes) -> Result[Tokens, Error] waits {
+    if !allowed(p, endpoints) {
+        return Error(Config)
+    }
+    let (writer0, plain0) = client_form(p, b"authorization_code")
+    let mut writer = take writer0
+    let mut plain = take plain0
+    std.uri.write_form_pair(mut writer, mut plain, b"redirect_uri", string.as_bytes(redirect))
+    std.uri.write_form_pair(mut writer, mut plain, b"code", b"")
+    let mut form: List[std.http_client.Segment] = list.new()
+    list.push(mut form, Plain(take plain))
+    list.push(mut form, Sealed(seal(p, string.into_bytes(take code))?, Form))
+    list.push(mut form, Plain(b"&code_verifier="))
+    list.push(mut form, Sealed(unwrap(p, verifier)?, Form))
+    credentials(p, mut form)
+    let (status, take body) = post_form(p, endpoints.token, take form)?
+    token_reply(p, status, take body)
+}
+
+pub fn refresh(p: Provider, endpoints: Endpoints, token: Bytes) -> Result[Tokens, Error] waits {
+    if !allowed(p, endpoints) {
+        return Error(Config)
+    }
+    let (writer0, plain0) = client_form(p, b"refresh_token")
+    let mut writer = take writer0
+    let mut plain = take plain0
+    std.uri.write_form_pair(mut writer, mut plain, b"refresh_token", b"")
+    let mut form: List[std.http_client.Segment] = list.new()
+    list.push(mut form, Plain(take plain))
+    list.push(mut form, Sealed(unwrap(p, token)?, Form))
+    credentials(p, mut form)
+    let (status, take body) = post_form(p, endpoints.token, take form)?
+    token_reply(p, status, take body)
+}
+
+pub fn revoke(p: Provider, endpoints: Endpoints, token: Bytes) -> Result[(), Error] waits {
+    if !allowed(p, endpoints) {
+        return Error(Config)
+    }
+    let mut form: List[std.http_client.Segment] = list.new()
+    list.push(mut form, Plain(b"token="))
+    list.push(mut form, Sealed(unwrap(p, token)?, Form))
+    let (status, _) = post_form(p, endpoints.revoke, take form)?
+    if status < 200 || status >= 300 {
+        return Error(Refused(status, None))
+    }
+    Ok(())
+}
+
+pkg fn api_base(p: Provider) -> String {
+    join(p.origin, "/api/v1")
+}
+
+pkg fn api(p: Provider, token: Bytes, method: String, url: String, body: Bytes, take extra: List[
+    std.http_client.Header]) -> Result[(u16, Bytes), Error] waits {
+    let mut headers = take extra
+    list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
+        b"Bearer ", unwrap(p, token)?)))
+    let mut segments: List[std.http_client.Segment] = list.new()
+    if list.len(body) != 0 {
+        list.push(mut headers, header("Content-Type", b"application/json"))
+        list.push(mut segments, Plain(clone(body)))
+    }
+    request(p, method, url, take headers, take segments, 8000)
+}
+
+pub fn identity(p: Provider, token: Bytes) -> Result[Identity, Error] waits {
+    let (status, take body) = api(p, token, "GET", join(api_base(p), "/me"), b"", list.new())?
+    let text = object(status, take body, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let user = field(value, "user")?
+        let id = read_text(user, "id")?
+        if id == "" || string.byte_len(id) > 512 {
+            return Error(Response)
+        }
+        let preferred_name = match read_text(user, "displayName") {
+            Ok(take name) if name != "" => Some(take name),
+            _ => match read_text(user, "login") {
+                Ok(take name) if name != "" => Some(take name),
+                _ => None,
+            },
+        }
+        Ok(Identity(id: take id, preferred_name: take preferred_name))
+    }
+}
