@@ -288,14 +288,16 @@ def qualify(boat, sandbox, fixture, browsers, captains, sessions, members, spki,
                              sessions["stranger"])
     m.law(results, "stranger input refused", status == 403, {"status": status})
     status, _ = fixture.post("control/input", {"target": target, "publish_epoch": "1",
-                                               "input_epoch": "0", "sequence": "1",
+                                               "input_epoch": "1", "sequence": "1",
                                                "events": [{"Key": [m.KEY_A, True]},
                                                           {"Key": [m.KEY_A, False]}]},
                              sessions["owner"])
     m.law(results, "owner key input accepted", status == 200, {"status": status})
     time.sleep(20)
+    # A paired ticket starts at input epoch 1; the key batch's input window lapsed during
+    # the pause above, which resets the ticket to epoch 2 and sequence 0.
     status, _ = fixture.post("control/input", {"target": target, "publish_epoch": "1",
-                                               "input_epoch": "0", "sequence": "2",
+                                               "input_epoch": "2", "sequence": "1",
                                                "events": [{"Pointer": [32768, 32768, 0]},
                                                           {"Pointer": [32768, 32768, 1]},
                                                           {"Pointer": [32768, 32768, 0]}]},
