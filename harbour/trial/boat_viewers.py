@@ -68,7 +68,8 @@ class Browser:
             os.dup2(from_chrome, 4)
 
         self.proc = subprocess.Popen(args, pass_fds=(to_chrome, from_chrome), preexec_fn=wire,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=open(os.path.join(self.profile, "chrome.err"), "wb"))
         os.close(to_chrome)
         os.close(from_chrome)
         self.next = 0
@@ -88,7 +89,9 @@ class Browser:
             while b"\0" not in self.buffer:
                 block = os.read(self.read, 1 << 20)
                 if not block:
-                    raise RuntimeError("browser closed")
+                    with open(os.path.join(self.profile, "chrome.err"), "rb") as err:
+                        tail = err.read()[-400:].decode(errors="replace").strip()
+                    raise RuntimeError(f"browser closed (exit {self.proc.poll()}): {tail}")
                 self.buffer += block
             raw, self.buffer = self.buffer.split(b"\0", 1)
             reply = json.loads(raw)

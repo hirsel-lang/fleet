@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -33,8 +34,9 @@ INGRESS = ("8443/tcp", "17810/udp", "13478/tcp", "13478/udp")
 VM_CA = "/tmp/fleet-ca.pem"
 NET = ("Net=Resolve boat.dev;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;"
        "Tls boat.dev 443-443 System")
-SFU_LOCAL = ('Literal("http://localhost:8080"), Literal("127.0.0.1"), Literal("127.0.0.1"),\n'
-             '                Literal("127.0.0.1")')
+# The root dev SFU's loopback addresses, matched across the formatter's line breaks.
+SFU_LOCAL = re.compile(r'Literal\(\s*"http://localhost:8080"\),\s*Literal\(\s*"127\.0\.0\.1"\),'
+                       r'\s*Literal\(\s*"127\.0\.0\.1"\),\s*Literal\(\s*"127\.0\.0\.1"\)')
 
 
 class Boat:
@@ -140,7 +142,7 @@ def run(args, evidence):
     env = dict(os.environ, PATH=str(Path(shutil.which(m.HIRSEL)).parent) + ":/usr/bin:/bin")
     manifest = m.ROOT / "hirsel.hcfg"
     original = manifest.read_text()
-    if SFU_LOCAL not in original:
+    if not SFU_LOCAL.search(original):
         raise m.Failed("root dev SFU arguments changed; update boat_real.SFU_LOCAL")
     (work / "hirsel.hcfg.orig").write_text(original)
     helper_sha = hashlib.sha256((m.ROOT / "web/guest/desktop.py").read_bytes()).hexdigest()
@@ -148,9 +150,9 @@ def run(args, evidence):
     with ExitStack() as stack:
         stack.enter_context(m.capture_slice())
         # The SFU must advertise the public address for an off-host publisher.
-        manifest.write_text(original.replace(SFU_LOCAL, (
-            'Literal("http://localhost:8080"), Literal("0.0.0.0"), '
-            f'Literal("{PUBLIC_IP}"),\n                Literal("0.0.0.0")')))
+        manifest.write_text(SFU_LOCAL.sub(
+            f'Literal("http://localhost:8080"), Literal("0.0.0.0"), Literal("{PUBLIC_IP}"), '
+            'Literal("0.0.0.0")', original, count=1))
         stack.callback(manifest.write_text, original)
         stack.enter_context(m.service([m.HIRSEL, "dev", ".", "--member", "harbour/ocean", "--member", "harbour/sfu", "--fresh"], evidence / "dev.log",
                                       r"hirsel dev harbour/sfu: (Activated)", env=env,
