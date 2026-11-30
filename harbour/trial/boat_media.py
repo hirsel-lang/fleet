@@ -808,10 +808,18 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     devices = [secrets.token_hex(32) for _ in range(len(colors) + 1)]
     host.js("window.owners = []; return true")
     for i, device in enumerate(devices):  # One script per session keeps each under the timeout.
-        host.js("""const {HarbourSession} = await import('/net/session.js');
-            owners.push(await HarbourSession.open({name: 'sail' + args[0] + args[1],
-                                                   credential: async () => args[2]}));
+        opened = host.js("""const {HarbourSession} = await import('/net/session.js');
+            let queued = null;
+            const session = HarbourSession.open({name: 'sail' + args[0] + args[1],
+                                                 credential: async () => args[2],
+                                                 onQueue: place => { queued = place; }});
+            const late = new Promise(resolve => setTimeout(resolve, 60000, 'late'));
+            const got = await Promise.race([session, late]).catch(e => String(e?.message ?? e));
+            if (got === 'late' || typeof got === 'string') return {got, queued};
+            owners.push(got);
             return true;""", i, os.getpid() % 1000, device)
+        if opened is not True:
+            raise Failed(f"sail owner {i} did not open: {opened}")
     ships = host.js("return owners.map(s => s.prediction.current.ship)")
     expected = {str(ship): DESK_RGB[c] for ship, c in zip(ships, colors)}
     viewer.js("watchColours(args[0]); return true", expected)
