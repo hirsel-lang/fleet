@@ -23,7 +23,6 @@ window.RTCPeerConnection = class extends RTCPeerConnection {
 };
 const play = HTMLVideoElement.prototype.play;
 HTMLVideoElement.prototype.play = function () { videos.push(this); return play.call(this); };
-try { localStorage.setItem('fleet-backend', 'boat'); } catch (_) {}
 window.sample = async () => {
   const pc = pcs.at(-1);
   let route = {frames: 0};
@@ -124,13 +123,13 @@ def viewer(name, origin, chrome, spki, tcp, seconds, lock, summary):
         b.call("Page.addScriptToEvaluateOnNewDocument", {"source": OBSERVE})
         b.call("Page.navigate", {"url": origin + "/"})
         deadline = time.monotonic() + 30
-        while not b.js("Boolean(document.querySelector('#join'))"):
+        while not b.js("Boolean(document.querySelector('#rename'))"):
             if time.monotonic() > deadline:
                 raise RuntimeError("page did not load")
             time.sleep(.5)
         b.js(f"""document.querySelector('#tcp').checked = {json.dumps(tcp)};
             document.querySelector('#name').value = {json.dumps(name)};
-            document.querySelector('#join').requestSubmit(); true""")
+            document.querySelector('#rename').requestSubmit(); true""")
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             s = b.js("sample()")

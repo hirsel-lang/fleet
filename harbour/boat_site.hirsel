@@ -151,8 +151,8 @@ pub fn boat_bootstrap(origin: String, helper_sha256: String, display: String, ca
     let mut trust = string.from("")
     let mut verify = string.from("")
     if let Some(path) = view ca {
-        if !string.starts_with(path, "/tmp/") || !boat_bootstrap_text(string.slice(path, 5,
-            string.byte_len(path)), b".-_") {
+        if !(string.starts_with(path, "/tmp/") || string.starts_with(path, "/dev/shm/hirsel-")) ||
+            !boat_bootstrap_text(path, b".-_/") {
             return None
         }
         string.push(mut trust, " --cacert ")
@@ -713,7 +713,7 @@ fn guest_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let Some(site) = view state.browser else {
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
-    let token = match browser_token(req, site) {
+    let token = match browser_token(req, site.guest_origin) {
         Ok(take value) => take value,
         Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
     }

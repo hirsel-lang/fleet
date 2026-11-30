@@ -2,6 +2,7 @@
 """Qualify the Fleet cutover without following a real Boat authorization URL."""
 import argparse
 from contextlib import ExitStack
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -17,7 +18,9 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
-from boat_oauth import FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Processes, lifecycle, mock_tls, provision
+from boat_oauth import (FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Processes,
+                        lifecycle, mock_tls, private_file, provision, wait_for)
+from boat_media import Edge, ORIGIN as GUEST_ORIGIN, dominant, service, tls
 from browser import Chrome, start, wait_listener
 from room_browser import edge
 
@@ -143,7 +146,6 @@ def main():
 
 
 def install(args):
-    import hashlib
     # Do the real build before entering the private loopback namespace. Its
     # interpreter may not fetch packages.
     with tempfile.TemporaryDirectory(prefix="fleet-cutover-") as directory:
@@ -154,10 +156,85 @@ def install(args):
                           HARBOUR_PORT, hashlib.sha256(pem).hexdigest())
         build_baseline(str(Path(shutil.which(args.baseline_hirsel)).resolve()), root / "baseline",
                        root, root / "ocean-volume/harbour-private")
-        procs.build()
+        procs.build(media=True)
         context = dict(os.environ, BOAT_OAUTH_ROOT=str(root), BOAT_OAUTH_HIRSEL=procs.hirsel)
         subprocess.run(["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent",
             sys.executable, __file__, "_install", str(root)], check=True, env=context)
+
+
+PIXEL_PROBE = """
+window.decoded = [];
+const play = HTMLVideoElement.prototype.play;
+HTMLVideoElement.prototype.play = function () { decoded.push(this); return play.call(this); };
+window.desktopPixel = () => {
+  const video = decoded.findLast(v => v.srcObject && v.videoWidth);
+  if (!video) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(video, 0, 0);
+  return Array.from(ctx.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data).slice(0, 3);
+};
+"""
+
+
+class Capture:
+    def __init__(self, root, stack, chrome):
+        self.root = root
+        self.chrome = chrome
+        self.scope = f"hirsel-8031-integrated-capture-{os.getpid()}.scope"
+        self.display = f":{191 + os.getpid() % 50}"
+        work = root / "guest-tls"
+        work.mkdir()
+        self.ca, cert, key, _ = tls(work)
+        edge = Edge(cert, key, HARBOUR_PORT)
+        edge.start()
+        stack.callback(edge.close)
+        private = root / "ocean-volume/harbour-private"
+        private_file(private / "mock-capture-origin", GUEST_ORIGIN.encode())
+        private_file(private / "mock-capture-ca", str(self.ca).encode())
+        stack.enter_context(service(["/usr/bin/Xvfb", self.display, "-screen", "0",
+            "1280x720x24", "-nolisten", "tcp"], root / "logs/xvfb.log", names=("Xvfb",)))
+        socket = Path("/tmp/.X11-unix") / ("X" + self.display[1:])
+        wait_for(socket.exists, "capture display socket not available", timeout=20)
+        fifo = work / "paint"
+        os.mkfifo(fifo)
+        self.events = root / "logs/desktop-events.log"
+        stack.enter_context(service([sys.executable, "-I", str(FLEET / "harbour/trial/boat_desk.py"),
+            self.display, str(self.events), str(fifo)], root / "logs/desktop.log",
+            names=("python3", "python")))
+        wait_for(lambda: self.events.is_file() and "ready" in self.events.read_text(),
+                 "capture test window did not map", timeout=20)
+        stack.callback(subprocess.run, ["systemctl", "--user", "stop", self.scope],
+                       check=False, capture_output=True)
+
+    def command(self, payload):
+        helper = self.root / "web/guest/desktop.py"
+        digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+        command = payload["command"]
+        # Check the gateway's command. The fixture starts only its own fixed X
+        # source and never interprets network input as a shell program.
+        assert GUEST_ORIGIN + "/guest/desktop.py" in command and digest in command
+        assert str(self.ca) in command and "sha256sum -c --quiet" in command
+        result = subprocess.run(["systemd-run", "--user", "--scope", "--quiet",
+            f"--unit={self.scope}", sys.executable, str(helper), GUEST_ORIGIN,
+            "--display", self.display, "--chrome", str(self.chrome), "--ca", str(self.ca)],
+            capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            (self.root / "logs/capture-start.log").write_text(result.stderr)
+        return {"exitCode": result.returncode, "stdout": result.stdout}
+
+
+def watch_pixels(browser, color):
+    rgb = browser.wait_js(f"""(() => {{ const p = desktopPixel();
+        if (!p) return false;
+        const [r, g, b] = p;
+        return ({'g > 120 && g > r + 60 && g > b + 60' if color == 'green' else
+                 'b > 120 && b > r + 60 && b > g + 40'}) && p;
+        }})()""")
+    assert dominant(rgb, color), rgb
+    return rgb
 
 
 def install_inner(root):
@@ -217,25 +294,79 @@ def install_inner(root):
             print("PASS original captain and berth recovered " + json.dumps(found), flush=True)
             browser.guest("await session.close(); sea.dispose()")
 
+        capture = Capture(root, stack, browser_dir / "chrome")
+        owner = None
+
         def signed_in(account, view):
+            nonlocal owner
             owner = Chrome(driver, SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[]),
                            evidence, root / "owner-profile", netlog=False)
-            try:
-                owner.go(origin + "/blank.html")
-                for name, value in account.cookies.items():
-                    owner.call("POST", "/cookie", {"cookie": {"name": name, "value": value,
-                               "path": "/", "httpOnly": True, "sameSite": "Lax"}})
-                opened = open_captain(owner, origin, None)
-                row = next(row for row in opened["captains"] if row["ship"] == opened["ship"])
-                assert opened["ship"] == view["ship"] and row["name"] == view["name"]
-                assert opened["ship"] != berthed["ship"], "Boat account reused the device's ship"
-                owner.guest("await session.close(); sea.dispose()")
-                print("PASS mock OAuth account opened a distinct captain through the watched Place",
-                      flush=True)
-            finally:
-                owner.quit()
+            stack.callback(owner.quit)
+            owner.call("POST", "/timeouts", {"script": 120000})
+            for client in (owner, browser):
+                client.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
+                                                          "params": {"source": PIXEL_PROBE}})
+            owner.go(origin + "/blank.html")
+            for name, value in account.cookies.items():
+                owner.call("POST", "/cookie", {"cookie": {"name": name, "value": value,
+                           "path": "/", "httpOnly": True, "sameSite": "Lax"}})
+            opened = open_captain(owner, origin, None)
+            row = next(row for row in opened["captains"] if row["ship"] == opened["ship"])
+            assert opened["ship"] == view["ship"] and row["name"] == view["name"]
+            assert opened["ship"] != berthed["ship"], "Boat account reused the device's ship"
+            owner.guest("await session.close(); sea.dispose()")
+            owner.go(origin + "/")
+            browser.go(origin + "/")
+            owner.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(view['name'])}")
+            browser.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(berthed['name'])}")
+            print("PASS mock OAuth account opened a distinct captain through the watched Place",
+                  flush=True)
 
-        lifecycle(root, started=recovered, signed_in=signed_in)
+        def pixels():
+            initial = {"owner": watch_pixels(owner, "green"), "guest": watch_pixels(browser, "green")}
+            guest = browser.guest("""
+                const { Account } = await import('/play/account.js');
+                const account = new Account();
+                return account.refresh();
+            """)
+            targets = owner.guest("""
+                const { Account } = await import('/play/account.js');
+                const account = new Account();
+                const own = await account.refresh();
+                const {data} = await account.grant(args[0]);
+                return {target: {ship: own.ship, generation: own.generation}, ...data};
+            """, {"ship": guest["ship"], "generation": guest["generation"]})
+            packet = {"target": targets["target"], "publish_epoch": targets["publish_epoch"],
+                      "input_epoch": targets["input_epoch"], "sequence": "1",
+                      "events": [{"Key": [38, True]}]}
+            browser.guest("""
+                const { Account } = await import('/play/account.js');
+                const account = new Account();
+                await account.refresh();
+                await account.input(args[0]);
+            """, packet)
+            changed = {"owner": watch_pixels(owner, "blue"), "guest": watch_pixels(browser, "blue")}
+            owner.guest("""
+                const { Account } = await import('/play/account.js');
+                const account = new Account();
+                await account.refresh();
+                await account.revoke(args[0]);
+            """, targets["input_epoch"])
+            refused = browser.guest("""
+                const { Account } = await import('/play/account.js');
+                const account = new Account();
+                await account.refresh();
+                try { await account.input({...args[0], sequence:'2'}); } catch (e) { return e.status; }
+                return 200;
+            """, packet)
+            assert refused in (403, 409), f"retired controller sent input, status {refused}"
+            wait_for(lambda: "key 38 up" in capture.events.read_text(), "guest did not release the key")
+            print("PASS owner and second viewer decoded changed X pixels " +
+                  json.dumps({"before": initial, "after": changed, "retiredInput": refused}),
+                  flush=True)
+
+        lifecycle(root, started=recovered, signed_in=signed_in,
+                  capture=capture.command, pixels=pixels)
         baseline = (evidence / "ocean-before.log").read_text()
         candidate = (evidence / "ocean.log").read_text()
         before = re.findall(r"Ocean serving activation (\d+)", baseline)

@@ -149,6 +149,7 @@ type Worker: send {
     calls: Receiver[WorkerCall],
     errors: Stderr,
     origin: String,
+    capture_ca: Option[String],
     helper: Option[String],
     requests: Sender[ocean.agents.Call],
     boats: Sender[BoatCall],
@@ -490,7 +491,7 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
         Ok(false) => return Ok(()),
         Error(_) => return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS)),
     }
-    let Some(command) = boat_bootstrap(w.origin, artifact, "", None, None) else {
+    let Some(command) = boat_bootstrap(w.origin, artifact, "", w.capture_ca, None) else {
         return Error(503)
     }
     let Ok(take ready) = boat_api.oauth.capture_digest(p, token, binding.org, target, command,

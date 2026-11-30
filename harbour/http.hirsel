@@ -78,8 +78,23 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         },
         None => None,
     }
+    let mock_capture: Option[(String, String)] = if let Some(_) = view mock {
+        match std.file.read_string_bounded(private_dir, "mock-capture-origin", 80) {
+            Ok(take alias) => {
+                if !string.starts_with(alias, "https://localhost:") {
+                    return Error(Exit(status: 2))
+                }
+                let ca = std.file.read_string_bounded(private_dir, "mock-capture-ca",
+                    512) ?=> |_| Exit(status: 2)
+                Some((take alias, take ca))
+            },
+            Error(_) => None,
+        }
+    } else {
+        None
+    }
     let boat = BoatConfig(vars, client_secret: secret.share(client_secret),
-        wrapping_key: secret.share(wrapping_key), mock: take mock)
+        wrapping_key: secret.share(wrapping_key), mock: take mock, mock_capture: take mock_capture)
     let helper = match std.file.read_bounded(web, "guest/desktop.py", 65536) {
         Ok(body) => Some(std.hex.encode(digest_of(body))),
         Error(_) => None,

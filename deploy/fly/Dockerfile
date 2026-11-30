@@ -1,5 +1,8 @@
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
+ARG UBUNTU_MIRROR=http://mirror.hetzner.com/ubuntu/packages
+RUN sed -i -e "s|http://archive.ubuntu.com/ubuntu|$UBUNTU_MIRROR|g" \
+      -e "s|http://security.ubuntu.com/ubuntu|$UBUNTU_MIRROR|g" /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates clang gcc git libc6-dev lld nginx openssl python3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /var/lib/fleet fleet

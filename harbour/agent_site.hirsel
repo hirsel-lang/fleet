@@ -3,6 +3,7 @@ type BoatConfig: send {
     client_secret: Secret,
     wrapping_key: Secret,
     mock: Option[(String, Bytes)],
+    mock_capture: Option[(String, String)],
 }
 
 fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Responder,
@@ -22,6 +23,11 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let origin = match std.file.read_string_bounded(private_dir, "origin", 512) {
         Ok(take external) => take external,
         Error(_) => take loopback,
+    }
+    let (take guest_origin, take capture_ca): (String, Option[String]) =
+        match view boat.mock_capture {
+        Some((guest, ca)) => (clone(guest), Some(clone(ca))),
+        None => (clone(origin), None),
     }
     let mut origins: List[String] = list.new()
     list.push(mut origins, clone(origin))
@@ -67,12 +73,13 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             let (worker_to, worker_calls): (Sender[WorkerCall], Receiver[WorkerCall]) = channel.new(
                 32)
             let BoatConfig(vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
-                mock: take mock) = take boat
+                mock: take mock, mock_capture: _) = take boat
             let worker_task = task.spawn(tasks, bytes 33554432, Worker(net, clock, tasks, random,
                 vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
                 mock: take mock, ledger: channel.sender(ledger_to), calls: take worker_calls,
-                errors, origin: clone(origin), helper: take helper, requests: channel.sender(
-                requests), boats: channel.sender(boats), verify: take verify), serve_worker)
+                errors, origin: clone(guest_origin), capture_ca: take capture_ca,
+                helper: take helper, requests: channel.sender(requests), boats: channel.sender(
+                boats), verify: take verify), serve_worker)
             let place_key = match std.file.read_bounded(private_dir, "place.key", 128) {
                 Ok(take der) => match secret.seal(take der, "sign(ed25519)") {
                     Ok(take k) => Some(take k),
@@ -93,8 +100,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         let mut state = make()
         if let Some((_, _, _, _, _, _, site)) = view gateway {
             state.browser = Some(BrowserSite(private_dir, random, requests: channel.sender(
-                requests), origin: clone(origin), media: channel.sender(media_to),
-                boats: channel.sender(boats), accounts: Some(share_site(site))))
+                requests), origin: clone(origin), guest_origin: clone(guest_origin),
+                media: channel.sender(media_to), boats: channel.sender(boats), accounts: Some(
+                share_site(site))))
             let params = ocean.agents.Params(requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
                 mcp.server.connection(server, registry, take params, ocean.agents.verify)

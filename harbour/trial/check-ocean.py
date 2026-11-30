@@ -32,7 +32,7 @@ window.decoded = async () => {
 def submit(browser, name):
     browser.evaluate("""
         document.querySelector('#name').value = arguments[0];
-        document.querySelector('#join').requestSubmit();
+        document.querySelector('#rename').requestSubmit();
     """, name)
 
 
@@ -58,7 +58,7 @@ def main():
                                                   'params': {'source': OBSERVE}})
             b.go(args.origin)
             b.guest(OBSERVE_ROOM)
-            b.wait_js("document.querySelector('#join') && document.querySelector('#name')")
+            b.wait_js("document.querySelector('#rename') && document.querySelector('#name')")
             for width in (360, 719, 720, 721, 1000, 1440):
                 b.call('POST', '/goog/cdp/execute', {'cmd':'Emulation.setDeviceMetricsOverride',
                        'params':{'width':width, 'height':760,'deviceScaleFactor':1,'mobile':False}})
@@ -76,13 +76,13 @@ def main():
             if i == 1:
                 for duplicate in (names[0], names[0].swapcase(), names[0].replace('F','Ｆ')):
                     submit(b, duplicate)
-                    b.wait_js("document.querySelector('#status').textContent.includes('name is taken') && !document.querySelector('#join button').disabled")
+                    b.wait_js("document.querySelector('#rename-error').textContent.includes('name is taken') && !document.querySelector('#rename button').disabled")
                     b.evaluate("document.querySelector('#status').textContent = ''")
             if args.tcp:
                 b.evaluate("document.querySelector('#tcp').checked = true")
             submit(b, name)
             try:
-                b.wait_js("window.image && !document.querySelector('#aboard').hidden")
+                b.wait_js("window.image && document.querySelector('#captain').textContent !== 'Joining the ocean…'")
             except Exception:
                 print('join status', b.evaluate("return document.querySelector('#status').textContent"), flush=True)
                 raise
@@ -96,20 +96,8 @@ def main():
             b.wait_js("window.image?.captains.filter(c => c.attached).length === 3")
             seen = b.evaluate('return image.captains.filter(c => c.attached).map(c => c.name)')
             assert sorted(seen) == sorted(names), seen
-            try:
-                streams = b.guest("""
-                    const first = new Map();
-                    while (true) {
-                      const tracks = await decoded();
-                      if (tracks.length === 2 && tracks.every(([ssrc,n]) => first.has(ssrc) && n > first.get(ssrc))) return tracks;
-                      for (const [ssrc,n] of tracks) if (!first.has(ssrc)) first.set(ssrc,n);
-                      await new Promise(r => setTimeout(r,250));
-                    }
-                """)
-            except Exception:
-                for peer in browsers:
-                    print(peer.evaluate("return [document.querySelector('#status').textContent,document.querySelector('#media-state').textContent,document.querySelector('#guest').textContent,peers.map(p=>[p.connectionState,p.signalingState])]"), flush=True)
-                raise
+            streams = b.guest("return decoded()")
+            assert streams == [], "unsigned guest profiles received an unpaired desktop"
             identity = b.evaluate('return [image.ship,image.generation]')
             ships.append(identity)
             print(json.dumps({'ship':identity[0], 'roster':seen, 'decoders':streams}), flush=True)
@@ -120,19 +108,18 @@ def main():
             raise RuntimeError('Restart confirmation missing')
         for i,b in enumerate(browsers):
             b.go(args.origin + '/blank.html')
-            b.evaluate("localStorage.removeItem('fleet-captain')")
             b.go(args.origin)
             b.guest(OBSERVE_ROOM)
             b.evaluate("document.querySelector('#reconnect').click()")
             if i < 2:
-                b.wait_js('window.image && !document.querySelector("#aboard").hidden')
+                b.wait_js('window.image && document.querySelector("#captain").textContent !== "Joining the ocean…"')
                 ship, gen = b.evaluate('return [image.ship,image.generation]')
                 assert ship == ships[i][0] and int(gen) > int(ships[i][1])
-        browsers[2].wait_js('document.querySelector("#status").textContent.includes("Ocean full, 0 ahead")')
+        browsers[2].wait_js('document.querySelector("#status").textContent.includes("Ocean full · 0 ahead")')
         # Release the first seat through the production close operation.
         browsers[0].guest("await session.close()")
         browsers[0].go(args.origin + '/blank.html')
-        browsers[2].wait_js('window.image && !document.querySelector("#aboard").hidden')
+        browsers[2].wait_js('window.image && document.querySelector("#captain").textContent !== "Joining the ocean…"')
         ship, gen = browsers[2].evaluate('return [image.ship,image.generation]')
         assert ship == ships[2][0] and int(gen) > int(ships[2][1])
         print('Three durable ships recovered. The queued captain entered after a seat opened.',flush=True)

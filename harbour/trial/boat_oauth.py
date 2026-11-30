@@ -70,6 +70,7 @@ class Boat:
         self.sandboxes = {}
         self.idempotency = {}
         self.operations = {}
+        self.capture = None
         self.modes = {}
         self.next_user = None
         self.authorizations = []
@@ -301,6 +302,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
         user = self.bearer()
         if user is None:
             return self.fail(401, "unauthorized")
+        desktop = re.fullmatch(r"/api/v1/sandboxes/([^/]+)/(desktop|commands)", url.path)
+        if desktop:
+            target, operation = desktop.groups()
+            sandbox = self.boat.sandboxes.get(target)
+            org = urllib.parse.parse_qs(url.query).get("org", [""])[0]
+            if (not self.boat.capture or not sandbox or user != "u-alice"
+                    or user not in sandbox["visible"] or sandbox["org"] != org):
+                return self.fail(403, "forbidden")
+            if operation == "desktop":
+                return self.reply(200, {"desktopUrl": "https://desktop.invalid"})
+            self.boat.count(user, "capture")
+            return self.reply(200, self.boat.capture(json.loads(raw)))
         if url.path == "/api/v1/sandboxes":
             org = urllib.parse.parse_qs(url.query).get("org", [""])[0]
             key = self.headers.get("Idempotency-Key", "")
@@ -463,6 +476,7 @@ class Processes:
         self.digest = digest
         self.ocean = None
         self.harbour = None
+        self.sfu = None
         self.fixture = root / "fixture/harbour"
         self.logs = root / "logs"
         self.logs.mkdir(exist_ok=True)
@@ -472,7 +486,7 @@ class Processes:
         if "XDG_CACHE_HOME" in os.environ:
             self.env["XDG_CACHE_HOME"] = os.environ["XDG_CACHE_HOME"]
 
-    def build(self):
+    def build(self, *, media=False):
         gateway_fixture(self.root / "fixture")
         shutil.copytree(FLEET / "web", self.root / "web", dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("sdk"))
@@ -484,6 +498,17 @@ class Processes:
         subprocess.run([self.hirsel, "sdk", "ts", str(self.root / "bin/ocean"),
                         "--output", str(self.root / "web/net/sdk/ocean")], check=True,
                        env=self.env, cwd=FLEET, stdout=subprocess.DEVNULL)
+
+        if media:
+            subprocess.run([self.hirsel, "build", str(FLEET / "harbour/sfu"), "--locked",
+                            "-o", str(self.root / "bin/sfu")], check=True, env=self.env, cwd=FLEET,
+                           stdout=subprocess.DEVNULL)
+
+    def start_sfu(self):
+        log = open(self.logs / "sfu.log", "ab")
+        self.sfu = subprocess.Popen([self.root / "bin/sfu", "--origin", PUBLIC_ORIGIN,
+            "127.0.0.1", "127.0.0.1", "127.0.0.1"], env=self.env, cwd=self.root,
+            stdout=log, stderr=log)
 
     def start_ocean(self):
         for attempt in range(2):
@@ -572,6 +597,12 @@ class Processes:
     def close(self):
         self.kill_harbour()
         self.kill_ocean()
+        if self.sfu is not None:
+            if self.sfu.poll() is None:
+                assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(self.sfu.pid)],
+                                               text=True).strip() == "sfu"
+                self.sfu.terminate()
+            self.sfu.wait()
 
 
 def provision(root, origin, pem):
@@ -649,8 +680,9 @@ def prepare(hirsel):
     return root
 
 
-def lifecycle(root, started=None, signed_in=None):
+def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
     boat = Boat()
+    boat.capture = capture
     boat.users = {
         "u-alice": {"login": "alice", "display": "Émeline", "scopes": SCOPES, "lifetime": 3600},
         "u-bob": {"login": "bob", "display": "ÉMELINE", "scopes": SCOPES, "lifetime": 3600},
@@ -684,6 +716,8 @@ def lifecycle(root, started=None, signed_in=None):
 
     try:
         procs.start_ocean()
+        if capture:
+            procs.start_sfu()
         procs.start_harbour()
         if started is not None:
             started()
@@ -812,6 +846,8 @@ def lifecycle(root, started=None, signed_in=None):
         check(bound["org"] in ("personal", "team"), "bound to an unknown org")
         alice_target = bound["target"]
         law("two tabs, two orgs, lost 202 and 409 in progress charge one sandbox")
+        if pixels is not None:
+            pixels()
 
         # Gateway crash while a create is outstanding, then an Ocean restart.
         erin = sign_in("u-erin")

@@ -357,8 +357,9 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
         Harbour(web_files: arc.share(web_files), browser: Some(BrowserSite(private_dir, random,
-            requests: channel.sender(requests), origin: clone(origin), media: channel.sender(
-            media_to), boats: channel.sender(boats), accounts: None)), agent: None)
+            requests: channel.sender(requests), origin: clone(origin), guest_origin: clone(origin),
+            media: channel.sender(media_to), boats: channel.sender(boats), accounts: None)),
+            agent: None)
     }
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take harbour_listener)
