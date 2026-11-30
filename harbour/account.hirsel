@@ -513,7 +513,9 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     }
     let mut digest = take ready
     if let Some(publication) = view previous {
-        if publication.expires_at <= now + 60000 {
+        if publication.expires_at <= now + 60000 || publication.ship_generation !=
+            image.generation || publication.grant_epoch != grant.epoch || publication.target !=
+            target {
             if let Some(prior) = view publication.digest {
                 if std.hex.encode(prior) == digest {
                     let Some(rotation_command) = boat_bootstrap(w.origin, artifact, "",

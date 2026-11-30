@@ -734,8 +734,6 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         check(boat.n("u-alice", "exchange") == 1 and boat.n("u-alice", "me") == 1,
               "alice's ceremony made unexpected provider calls")
         law("ceremony with PKCE and reserved form characters signs in once")
-        if signed_in is not None:
-            signed_in(alice, view)
 
         # Duplicate and raced callbacks never mint a second session.
         b = Browser(origin, port)
@@ -850,6 +848,8 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         check(bound["org"] in ("personal", "team"), "bound to an unknown org")
         alice_target = bound["target"]
         law("two tabs, two orgs, lost 202 and 409 in progress charge one sandbox")
+        if signed_in is not None:
+            signed_in(alice, view)
         if pixels is not None:
             pixels(alice)
 

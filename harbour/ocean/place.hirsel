@@ -33,7 +33,7 @@ pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[()
     // Native Room clients use the ocean's established slot order.
     runner.transact_recovered(mut entries, code.describe(accounts.change), 65536,
         runner.DEFAULT_STEPS)?
-    runner.query_as(mut entries, code.describe(accounts.session_current), runner.slots(), 65536,
+    runner.transact_unrecovered(mut entries, code.describe(accounts.session_current), 65536,
         runner.DEFAULT_STEPS)
 }
 
@@ -282,8 +282,7 @@ fn probe_sessions(take job: SessionProbe) waits {
         Some(clone(seed))
     }))
     let format: std.codec.Codec[(String, Bytes)] = std.codec.of()
-    let entry = runner.client.query_as_entry(code.describe(accounts.session_current),
-        runner.slots())
+    let entry = runner.client.unrecovered_entry(code.describe(accounts.session_current))
     let mut active: Option[runner.client.Client] = None
     while let Ok(take probe) = channel.receive(calls) {
         let Ok((take id, take subject)) = std.codec.decode(format, probe.key) else {
@@ -303,11 +302,10 @@ fn probe_sessions(take job: SessionProbe) waits {
                 },
             },
         }
-        let allowed = match runner.client.call(mut link, entry, (take id, take subject,
-            host.wall_ms(ports.clock)), 100) {
+        let allowed = match runner.client.call(mut link, entry, (take id, take subject), 100) {
             Ok(result) => {
                 active = Some(take link)
-                if let Returned(true) = view result.answer {
+                if let Returned(Ok(true)) = view result.answer {
                     true
                 } else {
                     false

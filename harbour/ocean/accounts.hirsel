@@ -147,27 +147,25 @@ fn now(mut tx: store.Tx) -> u64 {
     store.info(mut tx).at
 }
 
-// The watched Place needs only the committed lifetime and disconnect fence.
-// A probe uses a query so it cannot queue a recovered write for each frame.
-pub fn session_current(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take proof: (
-    String, Bytes, u64)) -> Result[runner.Answer[bool], Capacity] {
-    let (take id, take subject, at) = take proof
-    let valid = berths.gateway(caller) && session_current_at(tx, tables.account, id, subject, at)
-    Ok(runner.Answer(value: valid, covers: runner.covers()))
-}
-
-fn session_current_at(tx: store.Tx, t: berths.Private, id: String, subject: Bytes, at: u64) ->
-    bool {
+// Read the committed lifetime and fence on each release without journaling the probe.
+pub fn session_current(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take proof: (
+    String, Bytes)) -> Result[bool, Fault] {
+    if !berths.gateway(caller) {
+        return Error(Forbidden)
+    }
+    let (take id, take subject) = take proof
+    let at = now(mut tx)
+    let t = view tables.account
     let Ok(Some(row)) = store.fetch(tx, t.sessions, id) else {
-        return false
+        return Ok(false)
     }
     let Some(user) = view row.user else {
-        return false
+        return Ok(false)
     }
     let Ok(Some(grant)) = store.fetch(tx, t.grants, user) else {
-        return false
+        return Ok(false)
     }
-    row.subject == subject && at < row.expires_at && grant.fence == row.epoch
+    Ok(row.subject == subject && at < row.expires_at && grant.fence == row.epoch)
 }
 
 pub fn captain_subject(user: String) -> Bytes {
