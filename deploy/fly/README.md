@@ -16,6 +16,13 @@ app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
 ports. TURN/TCP uses the same public and internal port as TURN/UDP.
 
+For a Store format cutover, create an empty volume with a new name in the same
+region and commit that mount source in `fly.toml`. Fly rejects a mount name
+change while the existing Machine has a volume attached. When ready for the
+cutover, stop and remove the old Machine to detach its Store volume, then run
+`./captain up --fly`. Keep the detached volume with its original image revision
+for rollback.
+
 The Machine creates three private loopback credentials at startup. Runner uses
 the same credentials when its sockets reconnect. Browsers authenticate with
 their device credential and receive authoritative snapshots over the Room
