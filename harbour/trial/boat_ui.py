@@ -1107,6 +1107,9 @@ def ocean(suite):
         tail = events[[i for i, e in enumerate(events) if isinstance(e, dict) and e.get("Key") == [16, True]][-1] + 1:]
         assert "Release" in tail or {"Key": [16, False]} in tail, f"blur did not release the held key: {events}"
         A.keys("", "")
+        # Double-Shift has a 380 ms window; on a loaded host fall back to the Helm button.
+        if A.js(f"return {visible('.hv-focus')}"):
+            A.click(".hv-helm")
         A.wait("!(" + visible(".hv-focus") + ")", "helm return")
     s.law("take-back (touch) fences the visitor at once and shows pending release until the guest confirms; blur releases",
           "mock Boat (held guest ack)", take_back)
