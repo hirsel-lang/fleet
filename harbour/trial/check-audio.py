@@ -49,13 +49,15 @@ SETUP = """
 """
 
 SAIL_TO_RING = """
-    const ring = {x: -23393, z: 7283};
+    // The direct trip from spawn to the ring can stay at the paddling floor.
+    // Sail an open-water leg first so the wind gain exercises a powered reach.
+    const route = [{x: -45000, z: 17000}, {x: -23393, z: 7283}];
     let frame = await session.signal('resync');
     const start = BigInt(frame.tick);
-    while (true) {
+    while (route.length) {
       const ship = own(frame), h = ship.hull;
-      const dx = ring.x - h.x, dz = ring.z - h.z;
-      if (Math.hypot(dx, dz) <= 3650) break;
+      const dx = route[0].x - h.x, dz = route[0].z - h.z;
+      if (Math.hypot(dx, dz) <= 3650) { route.shift(); continue; }
       if (BigInt(frame.tick) - start > 900n) throw Error('never reached ring 3');
       const course = Math.atan2(dz, dx) * 180 / Math.PI;
       const delta = (course - h.heading + 540) % 360 - 180;
@@ -156,7 +158,7 @@ def check(args):
         still = [s["wind"] for s in sailing if s["speed"] == 0]
         fast = max(sailing, key=lambda s: s["speed"])
         assert still and min(still) < 0.02
-        assert fast["speed"] > 1500 and fast["wind"] > 0.15
+        assert fast["speed"] > 1500 and fast["wind"] > 0.15, fast
         rising = [s for s in sailing if s["speed"] > 0]
         pairs = [(a["speed"], a["wind"]) for a in rising[::10]]
         results["wind"] = {"at_anchor": min(still), "top": {"speed": fast["speed"], "wind": fast["wind"]},
