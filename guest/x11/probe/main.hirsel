@@ -1,0 +1,319 @@
+// The Hirsel side of the x11 laws, driven by `guest/x11/check`.
+//
+//   script RX RY RW RH KEY BUTTON MX MY
+//       Opens `DISPLAY` with the cookie from `XAUTHORITY` (a name under the granted Dir),
+//       takes the damage the server reports for the whole root, prints `ready`, waits for
+//       the next damage, then reads RX RY RW RH, the cursor, injects motion to MX MY, the
+//       evdev KEY and the X BUTTON, asks where the pointer is, and prints one JSON object.
+//   measure MS
+//       Opens the display, prints `ready`, and for MS milliseconds treats each wake as one
+//       frame: reads every damaged rectangle and compresses it with `std.flate` level 1.
+//       Then reads and compresses the whole screen once, and prints one JSON object of
+//       per-frame [rectangles, pixels, read ns, flate input, flate output, flate ns] and the
+//       whole-screen figures.
+//   decode FILE
+//       Reads records `[u8 tag length][tag][u32 length][bytes]` of server packets that the
+//       C libraries received and prints one JSON value per record, decoded by `wire`.
+pub fn main(argv: Args, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Clock, out: Stdout) ->
+    Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        fail("give a mode: script or decode")
+    }
+    let mut text = string.new()
+    if mode == "decode" {
+        let Some(path) = args.get(argv, 1) else {
+            fail("decode needs a file")
+        }
+        let records = result.unwrap(std.file.read(files, path))
+        decode_all(records, mut text)
+    } else if mode == "measure" {
+        measure(number(argv, 1), vars, files, n, tasks, clock, out, mut text)
+    } else {
+        script(argv, vars, files, n, tasks, clock, out, mut text)
+    }
+    result.unwrap(stdout.write(out, text))
+    Ok(())
+}
+
+fn number(argv: Args, i: u64) -> u64 {
+    let Some(v) = args.get(argv, i) else {
+        fail("missing argument \(i)")
+    }
+    result.unwrap(int.parse(string.from(v)))
+}
+
+fn variable(vars: Env, name: String) -> String {
+    match env.get(vars, name) {
+        Ok(Some(v)) => string.from(v),
+        _ => fail("set \(name)"),
+    }
+}
+
+fn narrow16(v: u64) -> u16 {
+    option.unwrap(int.try_narrow(v))
+}
+
+fn script(argv: Args, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Clock, out: Stdout,
+    mut text: String) waits {
+    let display = variable(vars, "DISPLAY")
+    let auth_name = variable(vars, "XAUTHORITY")
+    let auth = check(x11.cookie(files, auth_name, display))
+    let (wake, notes): (Sender[u64], Receiver[u64]) = channel.new(4u64)
+    let mut d = check(x11.open(n, tasks, clock, "x11", display, auth, wake, 7))
+    let initial = damage(mut d, notes, clock)
+    result.unwrap(stdout.write(out, "ready\n"))
+    let drawn = damage(mut d, notes, clock)
+    let r = x11.wire.Rect(x: int.narrow(number(argv, 1)), y: int.narrow(number(argv, 2)),
+        width: narrow16(number(argv, 3)), height: narrow16(number(argv, 4)))
+    let mut pixels: Bytes = list.new()
+    check(x11.read(mut d, r, mut pixels))
+    let cursor = check(x11.cursor(mut d))
+    let (w, h) = x11.size(d)
+    let mx = narrow16(number(argv, 7))
+    let my = narrow16(number(argv, 8))
+    // The smallest 1/65536 position that scales to the pixel.
+    check(x11.pointer(mut d, unscale(mx, w), unscale(my, h), 0))
+    let key = narrow16(number(argv, 5))
+    check(x11.key(mut d, key, true))
+    check(x11.key(mut d, key, false))
+    let button: u8 = match number(argv, 6) {
+        1 => 1,
+        3 => 2,
+        2 => 4,
+        _ => fail("button 1, 2 or 3"),
+    }
+    check(x11.pointer(mut d, unscale(mx, w), unscale(my, h), button))
+    check(x11.pointer(mut d, unscale(mx, w), unscale(my, h), 0))
+    let (px, py) = check(x11.pointer_at(mut d))
+    {
+        let s = x11.setup(d)
+        string.push(mut text,
+            "{\"root\": \(s.root), \"size\": [\(w), \(h)], \"depth\": \(s.root_depth)")
+        string.push(mut text, ", \"keycodes\": [\(s.min_keycode), \(s.max_keycode)]")
+    }
+    string.push(mut text, ", \"initial\": ")
+    rects(initial, mut text)
+    string.push(mut text, ", \"drawn\": ")
+    rects(drawn, mut text)
+    string.push(mut text, ", \"image\": \"")
+    string.push(mut text, std.hex.encode(pixels))
+    string.push(mut text, "\", \"cursor\": ")
+    cursor_json(cursor, mut text)
+    string.push(mut text, ", \"pointer\": [\(px), \(py)]}\n")
+    check(x11.close(take d))
+}
+
+fn measure(ms: u64, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Clock, out: Stdout,
+    mut text: String) waits {
+    let display = variable(vars, "DISPLAY")
+    let auth = check(x11.cookie(files, variable(vars, "XAUTHORITY"), display))
+    let (wake, notes): (Sender[u64], Receiver[u64]) = channel.new(4u64)
+    let mut d = check(x11.open(n, tasks, clock, "x11", display, auth, wake, 1))
+    // The whole root is reported as damaged when the client starts; that is not a frame.
+    let _ = damage(mut d, notes, clock)
+    result.unwrap(stdout.write(out, "ready\n"))
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ms))
+    string.push(mut text, "{\"frames\": [")
+    let mut frames: u64 = 0
+    let mut pixels: Bytes = list.new()
+    while true {
+        match channel.receive_until(notes, until) {
+            Ok(_) => {},
+            Error(_) => break,
+        }
+        let changes = check(x11.next(mut d))
+        if list.len(changes.damage) == 0 {
+            continue
+        }
+        let mut area: u64 = 0
+        let mut read_ns: u64 = 0
+        let mut flate_in: u64 = 0
+        let mut flate_out: u64 = 0
+        let mut flate_ns: u64 = 0
+        for r in changes.damage {
+            list.clear(mut pixels)
+            let t0 = host.mono_ns(clock)
+            check(x11.read(mut d, r, mut pixels))
+            let t1 = host.mono_ns(clock)
+            let packed = std.flate.encode(Raw, pixels, 1)
+            let t2 = host.mono_ns(clock)
+            let rw: u64 = int.widen(r.width)
+            let rh: u64 = int.widen(r.height)
+            area += rw * rh
+            read_ns += t1 - t0
+            flate_in += list.len(pixels)
+            flate_out += list.len(packed)
+            flate_ns += t2 - t1
+        }
+        if frames > 0 {
+            string.push(mut text, ", ")
+        }
+        string.push(mut text,
+            "[\(list.len(changes.damage)), \(area), \(read_ns), \(flate_in), \(flate_out), \(flate_ns)]")
+        frames += 1
+    }
+    let (w, h) = x11.size(d)
+    list.clear(mut pixels)
+    let t0 = host.mono_ns(clock)
+    check(x11.read(mut d, x11.wire.Rect(x: 0, y: 0, width: w, height: h), mut pixels))
+    let t1 = host.mono_ns(clock)
+    let packed = std.flate.encode(Raw, pixels, 1)
+    let t2 = host.mono_ns(clock)
+    string.push(mut text,
+        "], \"screen\": [\(list.len(pixels)), \(t1 - t0), \(list.len(packed)), \(t2 - t1)]}\n")
+    check(x11.close(take d))
+}
+
+fn unscale(p: u16, extent: u16) -> u16 {
+    let wide: u64 = int.widen(p)
+    let v = (wide * 65536 + int.widen(extent) - 1) / int.widen(extent)
+    narrow16(v)
+}
+
+fn check[T](take r: Result[T, x11.Error]) -> T {
+    match take r {
+        Ok(take v) => take v,
+        Error(e) => fail("x11: \(describe(e))"),
+    }
+}
+
+fn describe(e: x11.Error) -> String {
+    match e {
+        Display(why) => "display \(why)",
+        Net(_) => "network",
+        Refused(why) => "refused \(why)",
+        NoCookie(n) => "no cookie for :\(n)",
+        AuthFile(why) => "auth file \(why)",
+        Missing(name) => "missing \(name)",
+        Malformed(why) => "malformed \(why)",
+        Protocol(x) => "X error \(x.code) on major \(x.major)",
+        TimedOut => "timed out",
+        Closed => "closed",
+        Outside(_) => "outside the screen",
+        Capacity => "capacity",
+    }
+}
+
+/// Waits on the note channel until a `next` reports damage.
+fn damage(mut d: x11.Display, notes: Receiver[u64], clock: Clock) -> List[x11.wire.Rect] waits {
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000))
+    while true {
+        match channel.receive_until(notes, until) {
+            Ok(_) => {},
+            Error(_) => fail("no damage within 10 s"),
+        }
+        let mut changes = check(x11.next(mut d))
+        if list.len(changes.damage) > 0 {
+            return replace(mut changes.damage, list.new())
+        }
+    }
+    fail("unreachable")
+}
+
+fn rects(rs: List[x11.wire.Rect], mut text: String) {
+    string.push(mut text, "[")
+    for i in 0u64 .. list.len(rs) {
+        let r = rs[i]
+        if i > 0 {
+            string.push(mut text, ", ")
+        }
+        string.push(mut text, "[\(r.x), \(r.y), \(r.width), \(r.height)]")
+    }
+    string.push(mut text, "]")
+}
+
+fn cursor_json(c: x11.wire.Cursor, mut text: String) {
+    string.push(mut text, "{\"x\": \(c.x), \"y\": \(c.y), \"size\": [\(c.width), \(c.height)]")
+    string.push(mut text, ", \"hot\": [\(c.xhot), \(c.yhot)], \"serial\": \(c.serial), \"argb\": [")
+    for i in 0u64 .. list.len(c.argb) {
+        if i > 0 {
+            string.push(mut text, ", ")
+        }
+        string.push(mut text, "\(c.argb[i])")
+    }
+    string.push(mut text, "]}")
+}
+
+// ---- decode ----
+fn decode_all(records: Bytes, mut text: String) {
+    let mut at: u64 = 0
+    let mut setup: Option[x11.wire.Setup] = None
+    while at < list.len(records) {
+        let tag_len: u64 = int.widen(records[at])
+        let tag = option.unwrap(string.view_utf8(list.slice(records, at + 1, at + 1 + tag_len)))
+        let size: u32 = list.word_le(records, at + 1 + tag_len)
+        let start = at + 5 + tag_len
+        let end = start + int.widen(size)
+        let p = list.slice(records, start, end)
+        string.push(mut text, "{\"tag\": \"\(tag)\", \"value\": ")
+        decode_one(tag, p, mut setup, mut text)
+        string.push(mut text, "}\n")
+        at = end
+    }
+}
+
+fn decoded[T](take r: Result[T, x11.wire.Malformed]) -> T {
+    match take r {
+        Ok(take v) => take v,
+        Error(Malformed(why)) => fail("malformed: \(why)"),
+    }
+}
+
+fn decode_one(tag: String, p: Bytes, mut setup: Option[x11.wire.Setup], mut text: String) {
+    if tag == "setup" {
+        let s = match decoded(x11.wire.setup_reply(p)) {
+            Accepted(take s) => take s,
+            _ => fail("setup refused"),
+        }
+        string.push(mut text,
+            "{\"root\": \(s.root), \"size\": [\(s.width), \(s.height)], \"depth\": \(s.root_depth), \"keycodes\": [\(s.min_keycode), \(s.max_keycode)]}")
+        setup = Some(take s)
+    } else if tag == "QueryExtension" {
+        match decoded(x11.wire.query_extension_reply(p)) {
+            Some(e) => string.push(mut text, "[\(e.major), \(e.first_event), \(e.first_error)]"),
+            None => string.push(mut text, "null"),
+        }
+    } else if tag == "DamageQueryVersion" || tag == "FixesQueryVersion" {
+        let (a, b) = decoded(x11.wire.version_reply(p))
+        string.push(mut text, "[\(a), \(b)]")
+    } else if tag == "TestGetVersion" {
+        let (a, b) = decoded(x11.wire.test_version_reply(p))
+        string.push(mut text, "[\(a), \(b)]")
+    } else if tag == "GetGeometry" {
+        let g = decoded(x11.wire.geometry_reply(p))
+        string.push(mut text, "[\(g.width), \(g.height), \(g.depth)]")
+    } else if tag == "FixesFetchRegion" {
+        let mut rs: List[x11.wire.Rect] = list.new()
+        decoded(x11.wire.region_reply(p, mut rs))
+        rects(rs, mut text)
+    } else if tag == "FixesGetCursorImageAndName" {
+        cursor_json(decoded(x11.wire.cursor_reply(p)), mut text)
+    } else if tag == "QueryPointer" {
+        let q = decoded(x11.wire.pointer_reply(p))
+        string.push(mut text, "[\(q.x), \(q.y)]")
+    } else if tag == "event" {
+        // The DAMAGE first event is the record's first byte; the law gives only damage events.
+        match decoded(x11.wire.event(p, p[0] & 0x7f, 0)) {
+            Damage(area: r) => string.push(mut text,
+                "{\"level\": \(p[1] & 0x7f), \"area\": [\(r.x), \(r.y), \(r.width), \(r.height)]}"),
+            _ => fail("not a damage event"),
+        }
+    } else if string.byte_len(tag) > 9 && string.slice(tag, 0, 9) == "GetImage " {
+        let Some((w, h)) = std.string.split_once(string.slice(tag, 9, string.byte_len(tag)),
+            " ") else {
+            fail("GetImage tag needs a size")
+        }
+        let width = narrow16(result.unwrap(int.parse(w)))
+        let height = narrow16(result.unwrap(int.parse(h)))
+        let mut pixels: Bytes = list.new()
+        match setup {
+            Some(s) => decoded(x11.wire.image_rgba(s, p, width, height, mut pixels)),
+            None => fail("GetImage before setup"),
+        }
+        string.push(mut text, "\"")
+        string.push(mut text, std.hex.encode(pixels))
+        string.push(mut text, "\"")
+    } else {
+        fail("unknown record \(tag)")
+    }
+}

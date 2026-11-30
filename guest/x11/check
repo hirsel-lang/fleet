@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""The x11 package laws, run against an Xvfb this script starts and stops.
+
+    guest/x11/check
+
+Needs Xvfb, Python 3 and libX11, libXdamage, libXfixes and libXtst (the oracle), and
+`hirsel` on PATH (or $HIRSEL).
+
+Transcript law: the C libraries run the fixed script in law/script.py through a recording
+proxy, then the Hirsel probe runs the same script through it. The probe's requests must
+decode to the C libraries' requests, the probe's decoder must read the replies and events
+the C libraries received to the values the C libraries reported, and the probe must report
+the same values from its own session.
+
+Live law: the drawn rectangle comes back as damage and its pixels as the drawn colour, and
+the key and button the probe injects reach a focused client exactly as the C libraries'
+injections do.
+"""
+import json
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "law"))
+import script  # noqa: E402
+import wire  # noqa: E402
+
+SOCKETS = "/tmp/.X11-unix"
+# The receiving client's window covers the injected pointer position and stays clear of the
+# drawn and read rectangles, so it changes no pixel the law compares.
+RECEIVER = (180, 130, 100, 60)
+# Requests libX11 sends for its own housekeeping, which the Hirsel client has no use for.
+HOUSEKEEPING = {"GetInputFocus"}
+OWN_EXTENSIONS = {"DAMAGE", "XFIXES", "XTEST"}
+
+
+def auth_entry(number, cookie):
+    def counted(b):
+        return struct.pack(">H", len(b)) + b
+    return (struct.pack(">H", 256) + counted(socket.gethostname().encode())
+            + counted(str(number).encode()) + counted(b"MIT-MAGIC-COOKIE-1") + counted(cookie))
+
+
+def free_proxy(server_number):
+    """Bind a recording proxy on the first free display socket after the server's."""
+    for number in range(server_number + 1, server_number + 64):
+        path = f"{SOCKETS}/X{number}"
+        if os.path.exists(path) or os.path.exists(f"/tmp/.X{number}-lock"):
+            continue
+        try:
+            return number, wire.Proxy(path, f"{SOCKETS}/X{server_number}")
+        except OSError:
+            continue
+    raise SystemExit("no free display socket for the proxy")
+
+
+class Run:
+    def __init__(self, scratch, depth):
+        self.scratch = scratch
+        self.auth = os.path.join(scratch, "auth")
+        self.cookie = secrets.token_bytes(16)
+        self.children = []
+        # Xvfb reads every cookie in the file once at start, whatever display it names.
+        self.write_auth([0])
+        read, write = os.pipe()
+        self.xvfb = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(write), "-auth", self.auth, "-screen", "0",
+             f"960x540x{depth}", "-nolisten", "tcp"], pass_fds=[write], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        os.close(write)
+        with os.fdopen(read) as f:
+            line = f.readline()
+        if not line.strip():
+            raise SystemExit("Xvfb did not start")
+        self.number = int(line)
+        self.proxy_number, self.proxy = free_proxy(self.number)
+        self.write_auth([self.number, self.proxy_number])
+        self.env = dict(os.environ, XAUTHORITY=self.auth)
+
+    def write_auth(self, numbers):
+        fd = os.open(self.auth, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"".join(auth_entry(n, self.cookie) for n in numbers))
+
+    def python(self, *arguments):
+        child = subprocess.Popen([sys.executable, *arguments], stdout=subprocess.PIPE, text=True,
+                                 env=self.env, cwd=os.path.join(HERE, "law"))
+        self.children.append(child)
+        return child
+
+    def probe(self, *arguments, display=None):
+        hirsel = os.environ.get("HIRSEL", "hirsel")
+        number = self.proxy_number if display is None else display
+        env = dict(self.env, DISPLAY=f":{number}", XAUTHORITY="auth")
+        child = subprocess.Popen(
+            [hirsel, "run", os.path.join(HERE, "probe"), "--dir", self.scratch,
+             "--grant", "Stdout", "--grant", "Env=DISPLAY,XAUTHORITY", "--grant", "Tasks",
+             "--grant", "Clock", "--grant",
+             f"Net=UnixRoot x11 {SOCKETS};UnixConnect x11 X{number}", "--", *arguments],
+            stdout=subprocess.PIPE, text=True, env=env)
+        self.children.append(child)
+        return child
+
+    def draw(self):
+        subprocess.run([sys.executable, "clients.py", "draw", f":{self.number}",
+                        json.dumps(script.DRAW), str(script.COLOUR)], check=True, env=self.env,
+                       cwd=os.path.join(HERE, "law"))
+
+    def scripted(self, child):
+        """Draw once `child` says ready; return its one JSON line."""
+        if child.stdout.readline().strip() != "ready":
+            raise SystemExit("a client failed before ready")
+        self.draw()
+        line = child.stdout.readline()
+        if child.wait() != 0 or not line:
+            raise SystemExit("a client failed after ready")
+        return json.loads(line)
+
+    def close(self):
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        self.proxy.close()
+        self.xvfb.terminate()
+        self.xvfb.wait()
+
+
+FAILURES = []
+
+
+def same(law, got, want):
+    if got != want:
+        FAILURES.append(law)
+        print(f"FAIL {law}\n  got  {str(got)[:400]}\n  want {str(want)[:400]}")
+
+
+def known_names():
+    names = {n for table in wire.EXTENSION.values() for n in table.values()}
+    return names | set(wire.CORE.values())
+
+
+def kept(transcript):
+    return [r for r in transcript.decoded(known_names() - HOUSEKEEPING)
+            if r[0] != "QueryExtension" or r[1] in OWN_EXTENSIONS]
+
+
+def records(transcript, damage_event, read):
+    """The replies and events the C libraries received, labelled for the probe's decoder."""
+    out = [("setup", transcript.setup_reply)]
+    for sequence, name, raw in transcript.requests:
+        reply = transcript.replies.get(sequence & 0xFFFF)
+        if reply is None:
+            continue
+        if name == "QueryExtension":
+            n = struct.unpack_from("<H", raw, 4)[0]
+            if raw[8:8 + n].decode() not in OWN_EXTENSIONS:
+                continue
+        elif name == "GetImage":
+            name = f"GetImage {read[2]} {read[3]}"
+        elif name in HOUSEKEEPING or name not in known_names():
+            continue
+        out.append((name, reply))
+    for event in transcript.events:
+        if event[0] & 0x7F == damage_event:
+            out.append(("event", event))
+    return b"".join(bytes([len(t)]) + t.encode() + struct.pack("<I", len(b)) + b for t, b in out)
+
+
+def decode_law(run, transcript, oracle):
+    path = os.path.join(run.scratch, "replies")
+    with open(path, "wb") as f:
+        f.write(records(transcript, oracle["damage"]["event"], script.READ))
+    child = run.probe("decode", "replies")
+    lines = [json.loads(line) for line in child.stdout]
+    if child.wait() != 0:
+        raise SystemExit("the probe's decoder failed")
+    by = {}
+    for line in lines:
+        by.setdefault(line["tag"], []).append(line["value"])
+    setup = by["setup"][0]
+    same("decode setup", setup, {k: oracle[k] for k in ("root", "size", "depth", "keycodes")})
+    extensions = by["QueryExtension"]
+    same("decode QueryExtension", [e[1:] for e in extensions[:2]],
+         [[oracle[k]["event"], oracle[k]["error"]] for k in ("damage", "fixes")])
+    same("decode versions",
+         [by["DamageQueryVersion"], by["FixesQueryVersion"], by["TestGetVersion"]],
+         [[oracle[k]["version"]] for k in ("damage", "fixes", "xtest")])
+    same("decode GetGeometry", by["GetGeometry"], [oracle["geometry"]])
+    same("decode FixesFetchRegion", by["FixesFetchRegion"], [oracle["initial"], oracle["drawn"]])
+    same("decode damage events", by["event"], [oracle["initial_event"], oracle["drawn_event"]])
+    same("decode GetImage", by[f"GetImage {script.READ[2]} {script.READ[3]}"], [oracle["image"]])
+    same("decode cursor", by["FixesGetCursorImageAndName"], [oracle["cursor"]])
+    same("decode QueryPointer", by["QueryPointer"], [oracle["pointer"]])
+    return len(lines)
+
+
+def live_law(probe, depth):
+    """The drawn rectangle is reported and, at depth 24 where the drawn pixel value is the
+    colour itself, reads back as the drawn colour."""
+    dx, dy, dw, dh = script.DRAW
+    covered = any(x <= dx and y <= dy and x + w >= dx + dw and y + h >= dy + dh
+                  for x, y, w, h in probe["drawn"])
+    same("live damage covers the drawing", covered, True)
+    if depth != 24:
+        return
+    rx, ry, rw, rh = script.READ
+    pixels = bytes.fromhex(probe["image"])
+    colour = bytes([script.COLOUR >> 16 & 255, script.COLOUR >> 8 & 255, script.COLOUR & 255, 255])
+    inside = [pixels[4 * (row * rw + col):][:4] for row in range(rh) for col in range(rw)
+              if dx <= rx + col < dx + dw and dy <= ry + row < dy + dh]
+    same("live pixels are the drawn colour", set(inside), {colour})
+
+
+def main():
+    # Depth 24 takes the client's fast path for 8-bit BGRX pixels; depth 30, with 10-bit
+    # channels, takes the general one.
+    for depth in (24, 30):
+        laws(depth)
+    if FAILURES:
+        raise SystemExit(f"{len(FAILURES)} law(s) failed")
+
+
+def laws(depth):
+    base = os.environ.get("TMPDIR") or None
+    with tempfile.TemporaryDirectory(prefix="x11-law-", dir=base) as scratch:
+        run = Run(scratch, depth)
+        try:
+            receiver = run.python("clients.py", "receive", f":{run.number}", json.dumps(RECEIVER),
+                                  "8")
+            if receiver.stdout.readline().strip() != "ready":
+                raise SystemExit("the receiving client failed")
+            oracle = run.scripted(run.python("oracle.py", f":{run.proxy_number}"))
+            probe = run.scripted(run.probe(
+                "script", *map(str, script.READ), str(script.KEY), str(script.BUTTON),
+                *map(str, script.MOTION)))
+            received = [json.loads(receiver.stdout.readline()) for _ in range(8)]
+            receiver.wait()
+            sessions = run.proxy.sessions
+            for s in sessions:
+                s["done"].wait(10)
+            c_side = wire.Transcript(sessions[0]["client"], sessions[0]["server"])
+            hirsel_side = wire.Transcript(sessions[1]["client"], sessions[1]["server"])
+
+            requests = kept(c_side)
+            same("transcript requests", kept(hirsel_side), requests)
+            records_read = decode_law(run, c_side, oracle)
+            shared = ("root", "size", "depth", "keycodes", "initial", "drawn", "image", "cursor",
+                      "pointer")
+            # The C libraries' session moved the pointer after reading the cursor, so the probe's
+            # session finds the cursor at the injected position; the decode law reads x and y.
+            probe["cursor"] = dict(probe["cursor"], x=None, y=None)
+            oracle_cursor = dict(oracle["cursor"], x=None, y=None)
+            for k in shared:
+                same(f"probe {k}", probe[k], oracle_cursor if k == "cursor" else oracle[k])
+            live_law(probe, depth)
+            mx, my = script.MOTION
+            want = [["KeyPress", script.KEY + 8, mx, my], ["KeyRelease", script.KEY + 8, mx, my],
+                    ["ButtonPress", script.BUTTON, mx, my],
+                    ["ButtonRelease", script.BUTTON, mx, my]]
+            same("live input from the C libraries", received[:4], want)
+            same("live input from the probe", received[4:], want)
+        finally:
+            run.close()
+    print(f"depth {depth}: {len(requests)} requests, {records_read} replies and events, "
+          f"pixels, damage and input checked")
+
+
+if __name__ == "__main__":
+    main()

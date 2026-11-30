@@ -1,0 +1,751 @@
+// The X11 byte protocol: request encoders, reply and event decoders, the connection setup
+// and the Xauthority file. Nothing here reaches a capability. The client always speaks
+// little-endian, so every word the server sends on this connection is little-endian too;
+// only image data follows the server's own image byte order.
+//
+// Every decoder checks lengths before it reads. A short or malformed packet gives
+// `Error(Malformed(..))` naming what was wrong, never a fault.
+pub type Malformed: send = Malformed(String)
+
+pub type Rect: send {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16
+}
+
+pub type Format: send {
+    depth: u8,
+    bits_per_pixel: u8,
+    scanline_pad: u8
+}
+
+pub type Visual: send {
+    depth: u8,
+    id: u32,
+    class: u8,
+    red: u32,
+    green: u32,
+    blue: u32
+}
+
+/// What the server says about itself and the first screen.
+pub type Setup: send {
+    xid_base: u32,
+    xid_mask: u32,
+    image_msb_first: bool,
+    min_keycode: u8,
+    max_keycode: u8,
+    formats: List[Format],
+    visuals: List[Visual],
+    root: u32,
+    width: u16,
+    height: u16,
+    root_depth: u8,
+    root_visual: u32
+}
+
+pub type SetupReply: send = Accepted(Setup) | Failed(String) | Authenticate(String)
+
+pub type Extension: send {
+    major: u8,
+    first_event: u8,
+    first_error: u8
+}
+
+pub type Geometry: send {
+    root: u32,
+    depth: u8,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16
+}
+
+pub type Pointer: send {
+    same_screen: bool,
+    child: u32,
+    x: i16,
+    y: i16,
+    mask: u16
+}
+
+/// A cursor as XFIXES gives it: `argb` holds `width * height` premultiplied ARGB words,
+/// row by row.
+pub type Cursor: send {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    xhot: u16,
+    yhot: u16,
+    serial: u32,
+    argb: List[u32]
+}
+
+/// A protocol error packet.
+pub type XError: send {
+    code: u8,
+    sequence: u16,
+    value: u32,
+    minor: u16,
+    major: u8
+}
+
+pub type Event: send = Damage(area: Rect) | CursorShape(serial: u32) | Configure(window: u32,
+    width: u16, height: u16) | Other(code: u8)
+
+/// The kinds of packet a server sends, from the first byte.
+pub type Kind: send = ErrorPacket | ReplyPacket | EventPacket
+
+// Fake input kinds, as XTEST FakeInput numbers them (the core event codes).
+pub const KEY_PRESS: u8 = 2
+
+pub const KEY_RELEASE: u8 = 3
+
+pub const BUTTON_PRESS: u8 = 4
+
+pub const BUTTON_RELEASE: u8 = 5
+
+pub const MOTION: u8 = 6
+
+/// The largest reply this client accepts: a 32-bit GetImage of 4 MiB pixels, such as
+/// 2048 by 2048. A longer reply is refused as malformed instead of being allocated; read a
+/// larger screen in several rectangles.
+pub const REPLY_MAX: u64 = 16777248
+
+// ---- reading ----
+fn short(what: String) -> Malformed {
+    Malformed("short \(what)")
+}
+
+fn byte(b: Bytes, at: u64, what: String) -> Result[u8, Malformed] {
+    if at < list.len(b) {
+        Ok(b[at])
+    } else {
+        Error(short(what))
+    }
+}
+
+fn card16(b: Bytes, at: u64, what: String) -> Result[u16, Malformed] {
+    if at + 2 <= list.len(b) {
+        Ok(list.word_le(b, at))
+    } else {
+        Error(short(what))
+    }
+}
+
+/// The signed 16-bit word at `at`; the caller has checked the length.
+fn i16_at(b: Bytes, at: u64) -> i16 {
+    let w: u16 = list.word_le(b, at)
+    int.truncate(w)
+}
+
+fn put_i16(mut out: Bytes, v: i16) {
+    let w: u16 = int.truncate(v)
+    list.put_word_le(mut out, w)
+}
+
+fn card32(b: Bytes, at: u64, what: String) -> Result[u32, Malformed] {
+    if at + 4 <= list.len(b) {
+        Ok(list.word_le(b, at))
+    } else {
+        Error(short(what))
+    }
+}
+
+fn pad4(n: u64) -> u64 {
+    (n + 3) / 4 * 4
+}
+
+/// The kind of the packet starting at `at`.
+pub fn kind(b: Bytes, at: u64) -> Kind {
+    match b[at] {
+        0 => ErrorPacket,
+        1 => ReplyPacket,
+        _ => EventPacket,
+    }
+}
+
+/// The byte length of the packet starting at `at`, or `Ok(None)` while its header is not
+/// all there. Replies and generic events carry a length; everything else is 32 bytes.
+pub fn packet_len(b: Bytes, at: u64) -> Result[Option[u64], Malformed] {
+    if list.len(b) < at + 8 {
+        return Ok(None)
+    }
+    let code = b[at] & 0x7f
+    if b[at] != 1 && code != 35 {
+        return Ok(Some(32))
+    }
+    let words: u32 = list.word_le(b, at + 4)
+    let n = 32u64 + 4u64 * int.widen(words)
+    if n > REPLY_MAX {
+        return Error(Malformed("reply of \(n) bytes"))
+    }
+    Ok(Some(n))
+}
+
+/// The sequence number of a reply, error or (non-KeymapNotify) event.
+pub fn sequence(p: Bytes) -> Result[u16, Malformed] {
+    card16(p, 2, "packet")
+}
+
+pub fn error(p: Bytes) -> Result[XError, Malformed] {
+    if list.len(p) < 32 {
+        return Error(short("error"))
+    }
+    Ok(XError(code: p[1], sequence: list.word_le(p, 2), value: list.word_le(p, 4),
+        minor: list.word_le(p, 8), major: p[10]))
+}
+
+/// Names an event, given where DAMAGE and XFIXES put their first event.
+pub fn event(p: Bytes, damage_event: u8, fixes_event: u8) -> Result[Event, Malformed] {
+    if list.len(p) < 32 {
+        return Error(short("event"))
+    }
+    let code = p[0] & 0x7f
+    if code == damage_event {
+        Ok(Damage(area: Rect(x: i16_at(p, 16), y: i16_at(p, 18), width: list.word_le(p, 20),
+            height: list.word_le(p, 22))))
+    } else if code == fixes_event + 1 {
+        Ok(CursorShape(serial: list.word_le(p, 8)))
+    } else if code == 22 {
+        Ok(Configure(window: list.word_le(p, 8), width: list.word_le(p, 20), height: list.word_le(p,
+            22)))
+    } else {
+        Ok(Other(code: code))
+    }
+}
+
+// ---- connection setup ----
+/// The setup request: little-endian, protocol 11.0, with one authorization.
+pub fn setup_request(name: String, data: Bytes, mut out: Bytes) {
+    list.push(mut out, 0x6c)
+    list.push(mut out, 0)
+    list.put_word_le(mut out, (11 : u16))
+    list.put_word_le(mut out, (0 : u16))
+    let name_len: u16 = int.narrow(string.byte_len(name))
+    let data_len: u16 = int.narrow(list.len(data))
+    list.put_word_le(mut out, name_len)
+    list.put_word_le(mut out, data_len)
+    list.put_word_le(mut out, (0 : u16))
+    list.append(mut out, string.as_bytes(name))
+    pad_out(mut out)
+    list.append(mut out, data)
+    pad_out(mut out)
+}
+
+fn pad_out(mut out: Bytes) {
+    while list.len(out) % 4 != 0 {
+        list.push(mut out, 0)
+    }
+}
+
+/// The setup reply's total length, once its 8-byte head has arrived.
+pub fn setup_len(b: Bytes) -> Option[u64] {
+    if list.len(b) < 8 {
+        return None
+    }
+    let words: u16 = list.word_le(b, 6)
+    Some(8u64 + 4u64 * int.widen(words))
+}
+
+fn text_at(b: Bytes, at: u64, n: u64, what: String) -> Result[String, Malformed] {
+    if at + n > list.len(b) {
+        return Error(short(what))
+    }
+    let mut s = string.new()
+    for i in at .. at + n {
+        let c = b[i]
+        if c >= 0x20 && c < 0x7f {
+            string.push_char(mut s, option.unwrap(char.from_u32(int.widen(c))))
+        } else if c != 0 && c != 0x0a {
+            string.push_char(mut s, '?')
+        }
+    }
+    Ok(s)
+}
+
+pub fn setup_reply(b: Bytes) -> Result[SetupReply, Malformed] {
+    let status = byte(b, 0, "setup")?
+    if status == 0 {
+        let n = byte(b, 1, "setup")?
+        return Ok(Failed(text_at(b, 8, int.widen(n), "setup reason")?))
+    }
+    if status == 2 {
+        let words = card16(b, 6, "setup")?
+        return Ok(Authenticate(text_at(b, 8, 4u64 * int.widen(words), "setup reason")?))
+    }
+    if status != 1 {
+        return Error(Malformed("setup status \(status)"))
+    }
+    let xid_base = card32(b, 12, "setup")?
+    let xid_mask = card32(b, 16, "setup")?
+    let vendor_len = card16(b, 24, "setup")?
+    let screens = byte(b, 28, "setup")?
+    let format_count = byte(b, 29, "setup")?
+    let image_order = byte(b, 30, "setup")?
+    let min_keycode = byte(b, 34, "setup")?
+    let max_keycode = byte(b, 35, "setup")?
+    if screens == 0 {
+        return Error(Malformed("setup with no screen"))
+    }
+    let mut at = 40 + pad4(int.widen(vendor_len))
+    let mut formats: List[Format] = list.new()
+    for _ in 0u8 .. format_count {
+        let f = Format(depth: byte(b, at, "format")?, bits_per_pixel: byte(b, at + 1, "format")?,
+            scanline_pad: byte(b, at + 2, "format")?)
+        list.push(mut formats, f)
+        at += 8
+    }
+    let root = card32(b, at, "screen")?
+    let width = card16(b, at + 20, "screen")?
+    let height = card16(b, at + 22, "screen")?
+    let root_visual = card32(b, at + 32, "screen")?
+    let root_depth = byte(b, at + 38, "screen")?
+    let depth_count = byte(b, at + 39, "screen")?
+    at += 40
+    let mut visuals: List[Visual] = list.new()
+    for _ in 0u8 .. depth_count {
+        let depth = byte(b, at, "depth")?
+        let count = card16(b, at + 2, "depth")?
+        at += 8
+        for _ in 0u16 .. count {
+            let v = Visual(depth, id: card32(b, at, "visual")?, class: byte(b, at + 4, "visual")?,
+                red: card32(b, at + 8, "visual")?, green: card32(b, at + 12, "visual")?,
+                blue: card32(b, at + 16, "visual")?)
+            list.push(mut visuals, v)
+            at += 24
+        }
+    }
+    Ok(Accepted(Setup(xid_base, xid_mask, image_msb_first: image_order == 1, min_keycode,
+        max_keycode, formats, visuals, root, width, height, root_depth, root_visual)))
+}
+
+// ---- Xauthority ----
+const FAMILY_LOCAL: u16 = 256
+
+const FAMILY_WILD: u16 = 65535
+
+fn counted(file: Bytes, at: u64) -> Option[(u64, u64)] {
+    if at + 2 > list.len(file) {
+        return None
+    }
+    let n: u16 = list.word_be(file, at)
+    let start = at + 2
+    let end = start + int.widen(n)
+    if end > list.len(file) {
+        return None
+    }
+    Some((start, end))
+}
+
+fn same(file: Bytes, start: u64, end: u64, want: Bytes) -> bool {
+    if end - start != list.len(want) {
+        return false
+    }
+    for i in start .. end {
+        if file[i] != want[i - start] {
+            return false
+        }
+    }
+    true
+}
+
+/// The MIT-MAGIC-COOKIE-1 data for local display `number`, from the bytes of an Xauthority
+/// file. Like libXau, the first entry for a local or wild address with this display number
+/// wins. A truncated entry ends the search.
+pub fn cookie(file: Bytes, number: u32) -> Option[Bytes] {
+    let display = string.into_bytes("\(number)")
+    let name = b"MIT-MAGIC-COOKIE-1"
+    let mut at: u64 = 0
+    while at + 2 <= list.len(file) {
+        let family: u16 = list.word_be(file, at)
+        let Some((_, address_end)) = counted(file, at + 2) else {
+            return None
+        }
+        let Some((number_start, number_end)) = counted(file, address_end) else {
+            return None
+        }
+        let Some((name_start, name_end)) = counted(file, number_end) else {
+            return None
+        }
+        let Some((data_start, data_end)) = counted(file, name_end) else {
+            return None
+        }
+        if (family == FAMILY_LOCAL || family == FAMILY_WILD) && same(file, number_start, number_end,
+            display) && same(file, name_start, name_end, name) {
+            let mut out: Bytes = list.with_capacity(data_end - data_start)
+            list.append(mut out, list.slice(file, data_start, data_end))
+            return Some(take out)
+        }
+        at = data_end
+    }
+    None
+}
+
+/// The display number of a local `DISPLAY` value: `:N`, `:N.S` or `unix:N[.S]`. Any other
+/// host names a TCP display, which this client does not speak.
+pub fn display_number(text: String) -> Option[u32] {
+    let b = string.as_bytes(text)
+    let mut at: u64 = 0
+    if list.len(b) >= 5 && same(b, 0, 5, b"unix:") {
+        at = 5
+    } else if list.len(b) >= 1 && b[0] == 0x3a {
+        at = 1
+    } else {
+        return None
+    }
+    let mut n: u64 = 0
+    let start = at
+    while at < list.len(b) && b[at] >= 0x30 && b[at] <= 0x39 {
+        n = n * 10 + int.widen(b[at] - 0x30)
+        if n > 65535 {
+            return None
+        }
+        at += 1
+    }
+    if at == start {
+        return None
+    }
+    if at < list.len(b) && b[at] != 0x2e {
+        return None
+    }
+    Some(int.narrow(n))
+}
+
+// ---- requests ----
+fn head(mut out: Bytes, opcode: u8, data: u8, words: u16) {
+    list.push(mut out, opcode)
+    list.push(mut out, data)
+    list.put_word_le(mut out, words)
+}
+
+pub fn query_extension(name: String, mut out: Bytes) {
+    let n = string.byte_len(name)
+    head(mut out, 98, 0, int.narrow(2 + pad4(n) / 4))
+    list.put_word_le(mut out, (int.narrow(n) : u16))
+    list.put_word_le(mut out, (0 : u16))
+    list.append(mut out, string.as_bytes(name))
+    pad_out(mut out)
+}
+
+pub fn get_geometry(drawable: u32, mut out: Bytes) {
+    head(mut out, 14, 0, 2)
+    list.put_word_le(mut out, drawable)
+}
+
+pub fn query_pointer(window: u32, mut out: Bytes) {
+    head(mut out, 38, 0, 2)
+    list.put_word_le(mut out, window)
+}
+
+pub fn get_input_focus(mut out: Bytes) {
+    head(mut out, 43, 0, 1)
+}
+
+/// ChangeWindowAttributes setting only the event mask.
+pub fn select_input(window: u32, mask: u32, mut out: Bytes) {
+    head(mut out, 2, 0, 4)
+    list.put_word_le(mut out, window)
+    list.put_word_le(mut out, (0x800 : u32))
+    list.put_word_le(mut out, mask)
+}
+
+/// GetImage in ZPixmap format with every plane.
+pub fn get_image(drawable: u32, r: Rect, mut out: Bytes) {
+    head(mut out, 73, 2, 5)
+    list.put_word_le(mut out, drawable)
+    put_i16(mut out, r.x)
+    put_i16(mut out, r.y)
+    list.put_word_le(mut out, r.width)
+    list.put_word_le(mut out, r.height)
+    list.put_word_le(mut out, (0xffffffff : u32))
+}
+
+pub fn damage_query_version(major: u8, mut out: Bytes) {
+    head(mut out, major, 0, 3)
+    list.put_word_le(mut out, (1 : u32))
+    list.put_word_le(mut out, (1 : u32))
+}
+
+/// DamageCreate; level 3 reports only the change from empty to non-empty.
+pub fn damage_create(major: u8, damage: u32, drawable: u32, level: u8, mut out: Bytes) {
+    head(mut out, major, 1, 4)
+    list.put_word_le(mut out, damage)
+    list.put_word_le(mut out, drawable)
+    list.push(mut out, level)
+    pad_out(mut out)
+}
+
+pub fn damage_destroy(major: u8, damage: u32, mut out: Bytes) {
+    head(mut out, major, 2, 2)
+    list.put_word_le(mut out, damage)
+}
+
+/// DamageSubtract with no repair region: empties the damage into `parts`.
+pub fn damage_subtract(major: u8, damage: u32, parts: u32, mut out: Bytes) {
+    head(mut out, major, 3, 4)
+    list.put_word_le(mut out, damage)
+    list.put_word_le(mut out, (0 : u32))
+    list.put_word_le(mut out, parts)
+}
+
+pub fn fixes_query_version(major: u8, mut out: Bytes) {
+    head(mut out, major, 0, 3)
+    list.put_word_le(mut out, (6 : u32))
+    list.put_word_le(mut out, (0 : u32))
+}
+
+pub fn fixes_select_cursor_input(major: u8, window: u32, mask: u32, mut out: Bytes) {
+    head(mut out, major, 3, 3)
+    list.put_word_le(mut out, window)
+    list.put_word_le(mut out, mask)
+}
+
+/// CreateRegion with no rectangles.
+pub fn fixes_create_region(major: u8, parts: u32, mut out: Bytes) {
+    head(mut out, major, 5, 2)
+    list.put_word_le(mut out, parts)
+}
+
+pub fn fixes_destroy_region(major: u8, parts: u32, mut out: Bytes) {
+    head(mut out, major, 10, 2)
+    list.put_word_le(mut out, parts)
+}
+
+pub fn fixes_fetch_region(major: u8, parts: u32, mut out: Bytes) {
+    head(mut out, major, 19, 2)
+    list.put_word_le(mut out, parts)
+}
+
+pub fn fixes_get_cursor_image_and_name(major: u8, mut out: Bytes) {
+    head(mut out, major, 25, 1)
+}
+
+pub fn test_get_version(major: u8, mut out: Bytes) {
+    head(mut out, major, 0, 2)
+    list.push(mut out, 2)
+    list.push(mut out, 0)
+    list.put_word_le(mut out, (2 : u16))
+}
+
+/// XTEST FakeInput at the current server time on the core device. Only motion reads
+/// `root`, `x` and `y`.
+pub fn test_fake_input(major: u8, input: u8, detail: u8, root: u32, x: i16, y: i16,
+    mut out: Bytes) {
+    head(mut out, major, 2, 9)
+    list.push(mut out, input)
+    list.push(mut out, detail)
+    list.put_word_le(mut out, (0 : u16))
+    list.put_word_le(mut out, (0 : u32))
+    list.put_word_le(mut out, root)
+    list.put_word_le(mut out, (0 : u64))
+    put_i16(mut out, x)
+    put_i16(mut out, y)
+    list.put_word_le(mut out, (0 : u64))
+}
+
+// ---- replies ----
+fn reply(p: Bytes, what: String) -> Result[(), Malformed] {
+    if list.len(p) < 32 || p[0] != 1 {
+        return Error(short(what))
+    }
+    let words: u32 = list.word_le(p, 4)
+    if list.len(p) != 32u64 + 4u64 * int.widen(words) {
+        return Error(Malformed("\(what) length"))
+    }
+    Ok(())
+}
+
+pub fn query_extension_reply(p: Bytes) -> Result[Option[Extension], Malformed] {
+    reply(p, "QueryExtension")?
+    if p[8] == 0 {
+        return Ok(None)
+    }
+    Ok(Some(Extension(major: p[9], first_event: p[10], first_error: p[11])))
+}
+
+/// The version from a DAMAGE or XFIXES QueryVersion reply.
+pub fn version_reply(p: Bytes) -> Result[(u32, u32), Malformed] {
+    reply(p, "QueryVersion")?
+    Ok((list.word_le(p, 8), list.word_le(p, 12)))
+}
+
+/// The version from an XTEST GetVersion reply.
+pub fn test_version_reply(p: Bytes) -> Result[(u32, u32), Malformed] {
+    reply(p, "GetVersion")?
+    let minor: u16 = list.word_le(p, 8)
+    Ok((int.widen(p[1]), int.widen(minor)))
+}
+
+pub fn geometry_reply(p: Bytes) -> Result[Geometry, Malformed] {
+    reply(p, "GetGeometry")?
+    Ok(Geometry(root: list.word_le(p, 8), depth: p[1], x: i16_at(p, 12), y: i16_at(p, 14),
+        width: list.word_le(p, 16), height: list.word_le(p, 18)))
+}
+
+pub fn pointer_reply(p: Bytes) -> Result[Pointer, Malformed] {
+    reply(p, "QueryPointer")?
+    Ok(Pointer(same_screen: p[1] != 0, child: list.word_le(p, 12), x: i16_at(p, 16), y: i16_at(p,
+        18), mask: list.word_le(p, 24)))
+}
+
+pub fn region_reply(p: Bytes, mut out: List[Rect]) -> Result[(), Malformed] {
+    reply(p, "FetchRegion")?
+    let words: u32 = list.word_le(p, 4)
+    if words % 2 != 0 {
+        return Error(Malformed("FetchRegion length"))
+    }
+    let mut at: u64 = 32
+    while at < list.len(p) {
+        list.push(mut out, Rect(x: i16_at(p, at), y: i16_at(p, at + 2), width: list.word_le(p, at +
+            4), height: list.word_le(p, at + 6)))
+        at += 8
+    }
+    Ok(())
+}
+
+pub fn cursor_reply(p: Bytes) -> Result[Cursor, Malformed] {
+    reply(p, "GetCursorImageAndName")?
+    let width: u16 = list.word_le(p, 12)
+    let height: u16 = list.word_le(p, 14)
+    let name_len: u16 = list.word_le(p, 28)
+    let wide: u64 = int.widen(width)
+    let count = wide * int.widen(height)
+    if 32 + 4 * count + int.widen(name_len) > list.len(p) {
+        return Error(short("cursor image"))
+    }
+    let mut argb: List[u32] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        list.push(mut argb, list.word_le(p, 32 + 4 * i))
+    }
+    Ok(Cursor(x: i16_at(p, 8), y: i16_at(p, 10), width, height, xhot: list.word_le(p, 16),
+        yhot: list.word_le(p, 18), serial: list.word_le(p, 20), argb))
+}
+
+/// Straight-alpha RGBA of a premultiplied ARGB cursor, as a browser wants it.
+pub fn cursor_rgba(c: Cursor, mut out: Bytes) {
+    for argb in c.argb {
+        let a = argb >> 24
+        if a == 0 {
+            list.put_word_le(mut out, (0 : u32))
+        } else {
+            list.push(mut out, unmultiply(argb >> 16 & 255, a))
+            list.push(mut out, unmultiply(argb >> 8 & 255, a))
+            list.push(mut out, unmultiply(argb & 255, a))
+            list.push(mut out, int.narrow(a))
+        }
+    }
+}
+
+fn unmultiply(c: u32, a: u32) -> u8 {
+    let v = c * 255 / a
+    if v > 255 {
+        255
+    } else {
+        int.narrow(v)
+    }
+}
+
+fn mask_shift(mask: u32) -> Option[(u32, u32)] {
+    if mask == 0 {
+        return None
+    }
+    let shift = int.trailing_zeros(mask)
+    let bits = int.count_ones(mask)
+    Some((shift, bits))
+}
+
+fn channel(pixel: u32, shift: u32, bits: u32) -> u8 {
+    let v = (pixel >> shift) & ((1 << bits) - 1)
+    if bits >= 8 {
+        int.narrow(v >> (bits - 8))
+    } else {
+        // Scale a narrow channel up so that its maximum is 255.
+        int.narrow(v * 255 / ((1 << bits) - 1))
+    }
+}
+
+/// Appends a ZPixmap GetImage reply of a `width` by `height` rectangle to `out` as RGBA
+/// rows, 4 bytes per pixel, no row padding, alpha 255. It handles 24- and 32-bit pixels
+/// of a TrueColor or DirectColor visual in either image byte order and any scanline pad.
+pub fn image_rgba(s: Setup, p: Bytes, width: u16, height: u16, mut out: Bytes) -> Result[(),
+    Malformed] {
+    reply(p, "GetImage")?
+    let depth = p[1]
+    let visual_id: u32 = list.word_le(p, 8)
+    let mut bpp: u64 = 0
+    let mut pad: u64 = 0
+    for f in s.formats {
+        if f.depth == depth {
+            bpp = int.widen(f.bits_per_pixel)
+            pad = int.widen(f.scanline_pad)
+        }
+    }
+    if bpp != 24 && bpp != 32 {
+        return Error(Malformed("unsupported image of \(bpp) bits per pixel at depth \(depth)"))
+    }
+    if pad == 0 || pad % 8 != 0 {
+        return Error(Malformed("scanline pad \(pad)"))
+    }
+    let mut masks: Option[(u32, u32, u32)] = None
+    for v in s.visuals {
+        if v.id == visual_id && (v.class == 4 || v.class == 5) {
+            masks = Some((v.red, v.green, v.blue))
+        }
+    }
+    let Some((red, green, blue)) = masks else {
+        return Error(Malformed("image visual \(visual_id) is not TrueColor or DirectColor"))
+    }
+    let Some((rs, rb)) = mask_shift(red) else {
+        return Error(Malformed("empty red mask"))
+    }
+    let Some((gs, gb)) = mask_shift(green) else {
+        return Error(Malformed("empty green mask"))
+    }
+    let Some((bs, bb)) = mask_shift(blue) else {
+        return Error(Malformed("empty blue mask"))
+    }
+    let w: u64 = int.widen(width)
+    let h: u64 = int.widen(height)
+    let stride = (w * bpp + pad - 1) / pad * pad / 8
+    if 32 + stride * h > list.len(p) {
+        return Error(short("image data"))
+    }
+    let step = bpp / 8
+    list.reserve(mut out, w * h * 4)
+    let standard = red == 0xff0000 && green == 0xff00 && blue == 0xff && !s.image_msb_first &&
+        bpp == 32
+    for row in 0u64 .. h {
+        let base = 32 + row * stride
+        if standard {
+            // The common little-endian 32-bit layout is B, G, R, X in memory.
+            for col in 0u64 .. w {
+                let at = base + 4 * col
+                list.push(mut out, p[at + 2])
+                list.push(mut out, p[at + 1])
+                list.push(mut out, p[at])
+                list.push(mut out, 255)
+            }
+        } else {
+            for col in 0u64 .. w {
+                let at = base + step * col
+                let mut pixel: u32 = 0
+                for k in 0u64 .. step {
+                    let b: u32 = int.widen(p[at + k])
+                    if s.image_msb_first {
+                        pixel = pixel << 8 | b
+                    } else {
+                        pixel = pixel | b << int.narrow(8 * k)
+                    }
+                }
+                list.push(mut out, channel(pixel, rs, rb))
+                list.push(mut out, channel(pixel, gs, gb))
+                list.push(mut out, channel(pixel, bs, bb))
+                list.push(mut out, 255)
+            }
+        }
+    }
+    Ok(())
+}

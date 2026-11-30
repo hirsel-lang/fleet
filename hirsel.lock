@@ -97,6 +97,18 @@ source = "member:guest/tiles/tool"
 edges = ["hirsel.ai/fleet/tiles@1", "std@1"]
 
 [[package]]
+id = "hirsel.ai/fleet/x11@1"
+version = "1.0.0"
+source = "member:guest/x11"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/x11_probe@1"
+version = "1.0.0"
+source = "member:guest/x11/probe"
+edges = ["hirsel.ai/fleet/x11@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/media_bits@1"
 version = "1.0.0"
 root = "sha256:1b01d3a9c4514233110c1638241b4fb04be6ff90c4bba1e50fb4af8dcdb6c6bb"

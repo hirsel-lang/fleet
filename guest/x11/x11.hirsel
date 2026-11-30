@@ -1,0 +1,602 @@
+// A display connection over the local X socket.
+//
+// One reader task owns the socket's read half and frames what the server sends. Replies
+// go to the connection; events and errors go to it too, and after each read that brought
+// one the reader posts the caller's `note` on the caller's `wake` channel with
+// `channel.try_send`. A caller that waits on that channel beside its other sources and
+// calls `next` on every wake misses nothing: a note dropped because the channel was full
+// leaves an earlier note there, and `next` drains everything the reader has framed.
+//
+// Requests that have replies wait for them, at most `WAIT_MS`. Events that arrive
+// meanwhile are folded into the pending changes that `next` returns.
+/// How long a request waits for its reply.
+pub const WAIT_MS: u64 = 5000
+
+/// The reader task's byte limit. It holds at most one partial and one framed reply of up
+/// to `wire.REPLY_MAX` bytes.
+const READER_BYTES: u64 = 2 * wire.REPLY_MAX + 1048576
+
+const CHUNK: u64 = 65536
+
+pub type Error: send = Display(String) | Net(NetError) | Refused(String) | NoCookie(u32) | AuthFile(
+    String) | Missing(String) | Malformed(String) | Protocol(wire.XError) | TimedOut | Closed
+    | Outside(wire.Rect) | Capacity
+
+/// What changed since the last `next`. `damage` holds the damaged rectangles clipped to
+/// the screen; `cursor` is set when the cursor image changed; `size` is the new screen
+/// size after the root window was resized; `errors` holds protocol errors of requests
+/// that have no reply.
+pub type Changes {
+    damage: List[wire.Rect],
+    cursor: bool,
+    size: Option[(u16, u16)],
+    errors: List[wire.XError]
+}
+
+type Packet: send = Reply(Bytes) | Event(Bytes) | Failure(Bytes) | Ended(Option[NetError]) | Bad(
+    String)
+
+pub resource type Display {
+    out: WriteHalf,
+    inbox: Receiver[Packet],
+    reader: Task[()],
+    clock: Clock,
+    setup: wire.Setup,
+    sent: u64,
+    next_id: u32,
+    damage_major: u8,
+    damage_event: u8,
+    fixes_major: u8,
+    fixes_event: u8,
+    test_major: u8,
+    damage: u32,
+    parts: u32,
+    width: u16,
+    height: u16,
+    damaged: bool,
+    cursor_changed: bool,
+    resized: bool,
+    errors: List[wire.XError],
+    keys: List[u16],
+    buttons: u8,
+    position: Option[(u16, u16)],
+    request: Bytes
+} drop(d) {
+    task.cancel(mut d.reader)
+}
+
+// ---- opening ----
+/// The MIT-MAGIC-COOKIE-1 for `display` from the Xauthority file `path` under `d`.
+pub fn cookie(d: Dir, path: String, display: String) -> Result[Bytes, Error] waits {
+    let Some(number) = wire.display_number(display) else {
+        return Error(Display(string.from(display)))
+    }
+    let file = match std.file.read_bounded(d, path, 1048576) {
+        Ok(take b) => take b,
+        Error(_) => return Error(AuthFile(string.from(path))),
+    }
+    match wire.cookie(file, number) {
+        Some(take c) => Ok(take c),
+        None => Error(NoCookie(number)),
+    }
+}
+
+/// Connects to local `display` (a `DISPLAY` value such as `:0`) through the Unix root
+/// label `root`, which the run binds to `/tmp/.X11-unix`; authenticates with `cookie`
+/// (empty for none); and sets up damage reports and cursor-change events on the root
+/// window. The connection posts `note` on `wake` whenever it has something for `next`.
+pub fn open(n: Net, tasks: Tasks, clock: Clock, root: String, display: String, auth: Bytes,
+    wake: Sender[u64], note: u64) -> Result[Display, Error] waits {
+    let Some(number) = wire.display_number(display) else {
+        return Error(Display(string.from(display)))
+    }
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), WAIT_MS))
+    let socket = host.connect_unix(n, root, "X\(number)", until) ?=> Net
+    let (take read_half, take write_half) = net.split(take socket)
+    let mut from = take read_half
+    let mut out = take write_half
+    let mut hello: Bytes = list.new()
+    let name = if list.len(auth) == 0 {
+        ""
+    } else {
+        "MIT-MAGIC-COOKIE-1"
+    }
+    wire.setup_request(name, auth, mut hello)
+    send_all(mut out, hello, until)?
+    let mut buffer: Bytes = list.with_capacity(CHUNK)
+    let mut need: u64 = 8
+    while list.len(buffer) < need {
+        if list.capacity(buffer) - list.len(buffer) < CHUNK {
+            list.reserve(mut buffer, CHUNK)
+        }
+        let room = list.capacity(buffer) - list.len(buffer)
+        let got = host.recv_bounded(mut from, mut buffer, room, until) ?=> Net
+        if got == 0 {
+            return Error(Closed)
+        }
+        if let Some(total) = wire.setup_len(buffer) {
+            need = total
+        }
+    }
+    let reply = match wire.setup_reply(list.slice(buffer, 0, need)) {
+        Ok(take r) => take r,
+        Error(Malformed(m)) => return Error(Malformed(m)),
+    }
+    let accepted = match take reply {
+        Accepted(take s) => take s,
+        Failed(why) => return Error(Refused(why)),
+        Authenticate(why) => return Error(Refused(why)),
+    }
+    let mut rest: Bytes = list.with_capacity(CHUNK)
+    list.append(mut rest, list.slice(buffer, need, list.len(buffer)))
+    let (packets, inbox): (Sender[Packet], Receiver[Packet]) = channel.new(256u64)
+    let reader = task.spawn(tasks, bytes READER_BYTES, (take from, take rest, packets,
+        channel.sender(wake), note), read_loop)
+    let width = accepted.width
+    let height = accepted.height
+    let base = accepted.xid_base
+    let made = Display(out: take out, inbox: take inbox, reader: take reader, clock,
+        setup: take accepted, sent: 0, next_id: base, damage_major: 0, damage_event: 0,
+        fixes_major: 0, fixes_event: 0, test_major: 0, damage: 0, parts: 0, width, height,
+        damaged: false, cursor_changed: false, resized: false, errors: list.new(), keys: list.new(),
+        buttons: 0, position: None, request: list.new())
+    let mut d = match take made {
+        Ok(take made_display) => take made_display,
+        Error(_) => return Error(Capacity),
+    }
+    let damage = extension(mut d, "DAMAGE")?
+    d.damage_major = damage.major
+    d.damage_event = damage.first_event
+    wire.damage_query_version(d.damage_major, mut d.request)
+    let _ = wire.version_reply(call(mut d)?) ?=> |m| malformed(m)
+    let fixes = extension(mut d, "XFIXES")?
+    d.fixes_major = fixes.major
+    d.fixes_event = fixes.first_event
+    wire.fixes_query_version(d.fixes_major, mut d.request)
+    let (fixes_version, _) = wire.version_reply(call(mut d)?) ?=> |m| malformed(m)
+    if fixes_version < 2 {
+        return Error(Missing("XFIXES 2"))
+    }
+    let test = extension(mut d, "XTEST")?
+    d.test_major = test.major
+    wire.test_get_version(d.test_major, mut d.request)
+    let _ = wire.test_version_reply(call(mut d)?) ?=> |m| malformed(m)
+    let screen = d.setup.root
+    wire.get_geometry(screen, mut d.request)
+    let g = wire.geometry_reply(call(mut d)?) ?=> |m| malformed(m)
+    d.width = g.width
+    d.height = g.height
+    // StructureNotify, for ConfigureNotify when the root is resized.
+    wire.select_input(screen, 0x20000, mut d.request)
+    void(mut d)?
+    let damage_id = new_id(mut d)
+    d.damage = damage_id
+    wire.damage_create(d.damage_major, d.damage, screen, 3, mut d.request)
+    void(mut d)?
+    // DisplayCursorNotifyMask.
+    wire.fixes_select_cursor_input(d.fixes_major, screen, 1, mut d.request)
+    void(mut d)?
+    let parts_id = new_id(mut d)
+    d.parts = parts_id
+    wire.fixes_create_region(d.fixes_major, d.parts, mut d.request)
+    void(mut d)?
+    Ok(take d)
+}
+
+fn malformed(m: wire.Malformed) -> Error {
+    match m {
+        Malformed(what) => Malformed(string.from(what)),
+    }
+}
+
+fn extension(mut d: Display, name: String) -> Result[wire.Extension, Error] waits {
+    wire.query_extension(name, mut d.request)
+    match wire.query_extension_reply(call(mut d)?) ?=> |m| malformed(m) {
+        Some(e) => Ok(e),
+        None => Error(Missing(string.from(name))),
+    }
+}
+
+fn new_id(mut d: Display) -> u32 {
+    // Ids step by the lowest bit of the mask, as the server hands them out.
+    let mask = d.setup.xid_mask
+    let step = mask & int.wrapping_neg(mask)
+    d.next_id = d.next_id + step
+    d.next_id
+}
+
+// ---- the reader ----
+fn read_loop(take job: (ReadHalf, Bytes, Sender[Packet], Sender[u64], u64)) waits {
+    let (take from, take rest, packets, wake, note) = take job
+    let mut r = take from
+    let mut buf = take rest
+    while true {
+        let mut noted = false
+        let mut at: u64 = 0
+        let mut want: u64 = 32
+        while true {
+            match wire.packet_len(buf, at) {
+                Error(Malformed(why)) => {
+                    let _ = channel.send(packets, Bad(why))
+                    let _ = channel.try_send(wake, note)
+                    return
+                },
+                Ok(None) => {
+                    want = 32
+                    break
+                },
+                Ok(Some(n)) => {
+                    if at + n > list.len(buf) {
+                        want = n
+                        break
+                    }
+                    let kind = wire.kind(buf, at)
+                    let p = if at == 0 && n > CHUNK {
+                        // A large reply leaves in the receive buffer itself.
+                        let mut tail: Bytes = list.with_capacity(CHUNK)
+                        list.append(mut tail, list.slice(buf, n, list.len(buf)))
+                        let mut whole = replace(mut buf, take tail)
+                        list.truncate(mut whole, n)
+                        take whole
+                    } else {
+                        let mut piece: Bytes = list.with_capacity(n)
+                        list.append(mut piece, list.slice(buf, at, at + n))
+                        at += n
+                        take piece
+                    }
+                    let packet = match kind {
+                        ReplyPacket => Reply(take p),
+                        ErrorPacket => {
+                            noted = true
+                            Failure(take p)
+                        },
+                        EventPacket => {
+                            noted = true
+                            Event(take p)
+                        },
+                    }
+                    match channel.send(packets, take packet) {
+                        Ok(()) => {},
+                        Error(_) => return,
+                    }
+                },
+            }
+        }
+        if at > 0 {
+            let left = list.len(buf) - at
+            list.copy_within(mut buf, at, 0, left)
+            list.truncate(mut buf, left)
+        }
+        if noted {
+            let _ = channel.try_send(wake, note)
+        }
+        if list.capacity(buf) < want || list.capacity(buf) - list.len(buf) < CHUNK / 4 {
+            list.reserve(mut buf, if want > CHUNK {
+                want - list.len(buf)
+            } else {
+                CHUNK
+            })
+        }
+        let room = list.capacity(buf) - list.len(buf)
+        match host.recv_bounded(mut r, mut buf, room, Never) {
+            Ok(0u64) => {
+                let _ = channel.send(packets, Ended(None))
+                let _ = channel.try_send(wake, note)
+                return
+            },
+            Ok(_) => {},
+            Error(e) => {
+                let _ = channel.send(packets, Ended(Some(e)))
+                let _ = channel.try_send(wake, note)
+                return
+            },
+        }
+    }
+}
+
+// ---- requests ----
+fn send_all(mut w: WriteHalf, b: Bytes, until: Until) -> Result[(), Error] waits {
+    let empty: Bytes = list.new()
+    let mut done: u64 = 0
+    while done < list.len(b) {
+        let n = host.send_pair(mut w, list.slice(b, done, list.len(b)), empty, until) ?=> Net
+        if n == 0 {
+            return Error(Closed)
+        }
+        done += n
+    }
+    Ok(())
+}
+
+fn deadline(d: Display) -> Until {
+    At(d.clock, std.clock.deadline_after_ms(host.mono_ns(d.clock), WAIT_MS))
+}
+
+/// Sends the one request in `d.request`.
+fn void(mut d: Display) -> Result[(), Error] waits {
+    let until = deadline(d)
+    let request = replace(mut d.request, list.new())
+    send_all(mut d.out, request, until)?
+    d.sent += 1
+    d.request = take request
+    list.clear(mut d.request)
+    Ok(())
+}
+
+/// Sends the one request in `d.request` and waits for its reply.
+fn call(mut d: Display) -> Result[Bytes, Error] waits {
+    void(mut d)?
+    let want: u16 = int.truncate(d.sent)
+    let until = deadline(d)
+    while true {
+        match channel.receive_until(d.inbox, until) {
+            Ok(Reply(take p)) => {
+                let s = wire.sequence(p) ?=> |m| malformed(m)
+                if s != want {
+                    return Error(Malformed("reply \(s) while waiting for \(want)"))
+                }
+                return Ok(take p)
+            },
+            Ok(Event(take p)) => absorb(mut d, p)?,
+            Ok(Failure(take p)) => {
+                let e = wire.error(p) ?=> |m| malformed(m)
+                if e.sequence == want {
+                    return Error(Protocol(e))
+                }
+                list.push(mut d.errors, e)
+            },
+            Ok(Ended(e)) => return Error(ended(e)),
+            Ok(Bad(why)) => return Error(Malformed(why)),
+            Error(Empty) => return Error(TimedOut),
+            Error(_) => return Error(Closed),
+        }
+    }
+    Error(Closed)
+}
+
+fn ended(e: Option[NetError]) -> Error {
+    match e {
+        Some(n) => Net(n),
+        None => Closed,
+    }
+}
+
+fn absorb(mut d: Display, p: Bytes) -> Result[(), Error] {
+    match wire.event(p, d.damage_event, d.fixes_event) ?=> |m| malformed(m) {
+        Damage(area: _) => {
+            d.damaged = true
+        },
+        CursorShape(serial: _) => {
+            d.cursor_changed = true
+        },
+        Configure(window, width, height) => {
+            if window == d.setup.root && (width != d.width || height != d.height) {
+                d.width = width
+                d.height = height
+                d.resized = true
+            }
+        },
+        Other(code: _) => {},
+    }
+    Ok(())
+}
+
+// ---- the API ----
+/// The screen size in pixels.
+pub fn size(d: Display) -> (u16, u16) {
+    (d.width, d.height)
+}
+
+pub fn setup(d: Display) -> View[wire.Setup] in d {
+    view d.setup
+}
+
+/// Takes everything the reader framed and returns what changed. It waits only for the
+/// replies of the damage fetch, never for an event.
+pub fn next(mut d: Display) -> Result[Changes, Error] waits {
+    while true {
+        match channel.try_receive(d.inbox) {
+            Ok(Event(take p)) => absorb(mut d, p)?,
+            Ok(Failure(take p)) => list.push(mut d.errors, wire.error(p) ?=> |m| malformed(m)),
+            Ok(Reply(_)) => return Error(Malformed("reply with no request")),
+            Ok(Ended(e)) => return Error(ended(e)),
+            Ok(Bad(why)) => return Error(Malformed(why)),
+            Error(Closed) => return Error(Closed),
+            Error(_) => break,
+        }
+    }
+    let mut damage: List[wire.Rect] = list.new()
+    if d.damaged {
+        d.damaged = false
+        wire.damage_subtract(d.damage_major, d.damage, d.parts, mut d.request)
+        void(mut d)?
+        wire.fixes_fetch_region(d.fixes_major, d.parts, mut d.request)
+        let mut found: List[wire.Rect] = list.new()
+        wire.region_reply(call(mut d)?, mut found) ?=> |m| malformed(m)
+        for r in found {
+            if let Some(c) = clip(r, d.width, d.height) {
+                list.push(mut damage, c)
+            }
+        }
+    }
+    let resized = if d.resized {
+        Some((d.width, d.height))
+    } else {
+        None
+    }
+    let changes = Changes(damage: take damage, cursor: d.cursor_changed, size: resized,
+        errors: replace(mut d.errors, list.new()))
+    d.cursor_changed = false
+    d.resized = false
+    Ok(take changes)
+}
+
+fn clip(r: wire.Rect, width: u16, height: u16) -> Option[wire.Rect] {
+    let x0: i64 = int.widen(r.x)
+    let y0: i64 = int.widen(r.y)
+    let x1 = x0 + int.widen(r.width)
+    let y1 = y0 + int.widen(r.height)
+    let left = if x0 < 0 {
+        0i64
+    } else {
+        x0
+    }
+    let top = if y0 < 0 {
+        0i64
+    } else {
+        y0
+    }
+    let w: i64 = int.widen(width)
+    let h: i64 = int.widen(height)
+    let right = if x1 > w {
+        w
+    } else {
+        x1
+    }
+    let bottom = if y1 > h {
+        h
+    } else {
+        y1
+    }
+    if left >= right || top >= bottom {
+        return None
+    }
+    Some(wire.Rect(x: int.narrow(left), y: int.narrow(top), width: int.narrow(right - left),
+        height: int.narrow(bottom - top)))
+}
+
+/// Appends the pixels of `r` to `out` as RGBA rows: 4 bytes per pixel in R, G, B, A
+/// order, `r.width * 4` bytes per row with no padding, top row first, alpha 255.
+pub fn read(mut d: Display, r: wire.Rect, mut out: Bytes) -> Result[(), Error] waits {
+    let inside = match clip(r, d.width, d.height) {
+        Some(c) => c.x == r.x && c.y == r.y && c.width == r.width && c.height == r.height,
+        None => false,
+    }
+    if !inside {
+        return Error(Outside(r))
+    }
+    wire.get_image(d.setup.root, r, mut d.request)
+    let p = call(mut d)?
+    wire.image_rgba(d.setup, p, r.width, r.height, mut out) ?=> |m| malformed(m)
+    Ok(())
+}
+
+/// The current cursor image. Use `wire.cursor_rgba` for straight-alpha RGBA.
+pub fn cursor(mut d: Display) -> Result[wire.Cursor, Error] waits {
+    wire.fixes_get_cursor_image_and_name(d.fixes_major, mut d.request)
+    let p = call(mut d)?
+    Ok(wire.cursor_reply(p) ?=> |m| malformed(m))
+}
+
+/// Where the pointer is on the root window.
+pub fn pointer_at(mut d: Display) -> Result[(i16, i16), Error] waits {
+    wire.query_pointer(d.setup.root, mut d.request)
+    let p = wire.pointer_reply(call(mut d)?) ?=> |m| malformed(m)
+    Ok((p.x, p.y))
+}
+
+/// Presses or releases the key with Linux evdev code `code` (1 to 247; X keycodes are
+/// evdev codes plus 8). A code outside that range, or a key already in that state, sends
+/// nothing.
+pub fn key(mut d: Display, code: u16, down: bool) -> Result[(), Error] waits {
+    if code < 1 || code > 247 {
+        return Ok(())
+    }
+    let mut held: Option[u64] = None
+    for i in 0u64 .. list.len(d.keys) {
+        if d.keys[i] == code {
+            held = Some(i)
+        }
+    }
+    let is_held = match held {
+        Some(_) => true,
+        None => false,
+    }
+    if is_held == down {
+        return Ok(())
+    }
+    let input = if down {
+        wire.KEY_PRESS
+    } else {
+        wire.KEY_RELEASE
+    }
+    wire.test_fake_input(d.test_major, input, int.narrow(code + 8), 0, 0, 0, mut d.request)
+    void(mut d)?
+    match held {
+        Some(i) => {
+            let last = list.len(d.keys) - 1
+            list.swap(mut d.keys, i, last)
+            let _ = list.pop(mut d.keys)
+        },
+        None => list.push(mut d.keys, code),
+    }
+    Ok(())
+}
+
+// Browser button bits to X buttons: primary 1, secondary 3, auxiliary (middle) 2.
+const BUTTON_BITS: Inline[u8, 3] =[1, 2, 4]
+
+const BUTTON_X: Inline[u8, 3] =[1, 3, 2]
+
+/// Moves the pointer to (`x`, `y`) in 1/65536ths of the screen's width and height and
+/// sets the pressed buttons to `buttons` (bit 1 primary, bit 2 secondary, bit 4 middle,
+/// as a browser's `buttons`). Only what changed is sent.
+pub fn pointer(mut d: Display, x: u16, y: u16, buttons: u8) -> Result[(), Error] waits {
+    let px = scale(x, d.width)
+    let py = scale(y, d.height)
+    if d.position != Some((px, py)) {
+        wire.test_fake_input(d.test_major, wire.MOTION, 0, d.setup.root, int.narrow(px), int.narrow(
+            py), mut d.request)
+        void(mut d)?
+        d.position = Some((px, py))
+    }
+    set_buttons(mut d, buttons & 7)
+}
+
+fn scale(v: u16, extent: u16) -> u16 {
+    let wide: u64 = int.widen(v)
+    let p = wide * int.widen(extent) / 65536
+    int.narrow(p)
+}
+
+fn set_buttons(mut d: Display, buttons: u8) -> Result[(), Error] waits {
+    for i in 0u64 .. 3 {
+        let bit = BUTTON_BITS[i]
+        let was = d.buttons & bit != 0
+        let now = buttons & bit != 0
+        if was != now {
+            let input = if now {
+                wire.BUTTON_PRESS
+            } else {
+                wire.BUTTON_RELEASE
+            }
+            wire.test_fake_input(d.test_major, input, BUTTON_X[i], 0, 0, 0, mut d.request)
+            void(mut d)?
+            d.buttons = d.buttons ^ bit
+        }
+    }
+    Ok(())
+}
+
+/// Releases every key and button this connection holds down.
+pub fn release(mut d: Display) -> Result[(), Error] waits {
+    while list.len(d.keys) > 0 {
+        let code = d.keys[list.len(d.keys) - 1]
+        key(mut d, code, false)?
+    }
+    set_buttons(mut d, 0)
+}
+
+/// Releases what is held, frees the server-side damage and region, and closes.
+pub fn close(take d: Display) -> Result[(), Error] waits {
+    let mut c = take d
+    release(mut c)?
+    wire.damage_destroy(c.damage_major, c.damage, mut c.request)
+    void(mut c)?
+    wire.fixes_destroy_region(c.fixes_major, c.parts, mut c.request)
+    void(mut c)?
+    // A round trip, so that the server has acted on everything before the socket closes.
+    wire.get_input_focus(mut c.request)
+    let _ = call(mut c)?
+    Ok(())
+}
