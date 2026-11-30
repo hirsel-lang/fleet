@@ -837,8 +837,11 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
     painter = os.open(fifo, os.O_WRONLY)
     stack.callback(os.close, painter)
     os.write(painter, color.encode() + b"\n")
+    scope = f"hirsel-8031-guest-{name}-{os.getpid()}.scope"
+    stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope],
+                   check=False, capture_output=True)
     helper = subprocess.run(
-        ["systemd-run", "--user", "--scope", "--quiet", f"--unit=hirsel-8029-guest-{name}-{os.getpid()}",
+        ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}",
          "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "web/guest/desktop.py"),
          ORIGIN, "--display", display, "--chrome", str(args.chrome), "--ca", str(ca)],
         capture_output=True, text=True, timeout=90, env=dict(os.environ, DISPLAY=display))
