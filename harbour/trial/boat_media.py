@@ -498,8 +498,12 @@ def capture_suite(args, evidence):
     while True:
         load, available = host_ready()
         if load < 24 and available >= 25 << 30:
+            print(f"Capture starting at load1 {load:.2f}", flush=True)
             break
         if time.monotonic() > deadline:
+            if args.wait_host >= 1200 and available >= 25 << 30:
+                print(f"Capture starting at load1 {load:.2f} after the host wait", flush=True)
+                break
             raise Failed(f"host busy: load1 {load:.1f}, MemAvailable {available >> 30} GiB")
         time.sleep(15)
     work = Path(os.environ.get("TMPDIR", "/tmp")) / f"boat-media-{os.getpid()}"
@@ -992,8 +996,8 @@ def main():
     p.add_argument("--evidence", type=Path, default=ROOT / ".local/boat-media")
     p.add_argument("--chrome", type=Path, default=BROWSER / "chrome")
     p.add_argument("--chromedriver", type=Path, default=BROWSER / "chromedriver")
-    p.add_argument("--wait-host", type=int, default=1800,
-                   help="seconds to wait for load1 < 24 and 25 GiB available before browsers")
+    p.add_argument("--wait-host", type=int, default=1200,
+                   help="seconds to wait for load1 < 24 before starting with 25 GiB available")
     args = p.parse_args()
     args.evidence = args.evidence / args.suite
     args.evidence.mkdir(parents=True, exist_ok=True)
