@@ -719,6 +719,20 @@ def capture_suite(args, evidence):
                     "p.center[2] < 90)(sailPixels())", 10, "yellow drag frame reached the viewer")
         law(results, "input visible to viewers", True, north.js("return sailPixels()"))
 
+        # The hold above has lapsed by now (input expires 1.5 s after the last event), so
+        # take the current epoch and hold the key and button again, then revoke mid-hold.
+        status, held = fixture.post("control/grant", {"controller": members["north"]},
+                                    sessions["owner"])
+        epoch = held["input_epoch"] if held else epoch
+        mark = desk_events(events)[1]
+        fixture.post("control/input", {"target": target, "publish_epoch": "1",
+                                       "input_epoch": epoch, "sequence": "1",
+                                       "events": [{"Key": [KEY_A, True]},
+                                                  {"Pointer": [30000, 30000, 1]}]},
+                     sessions["north"])
+        deadline = time.monotonic() + 5
+        while "button 1 down" not in desk_events(events, mark)[0] and time.monotonic() < deadline:
+            time.sleep(.05)
         mark = desk_events(events)[1]
         status, revoked = fixture.post("control/revoke", {"input_epoch": epoch}, sessions["owner"])
         law(results, "owner revokes", status == 200 and revoked["controller"] is None,
@@ -792,13 +806,13 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     viewer.js("window.viewer?.view.focusSail(null)")  # Distance alone picks the tier from here.
     colors = list(DESK_RGB)
     devices = [secrets.token_hex(32) for _ in range(len(colors) + 1)]
-    ships = host.js("""const {HarbourSession} = await import('/net/session.js');
-        window.owners = [];
-        for (const [i, device] of args[0].entries()) {
-          owners.push(await HarbourSession.open({name: 'sail' + i + args[1],
-                                                 credential: async () => device}));
-        }
-        return owners.map(s => s.prediction.current.ship);""", devices, os.getpid() % 1000)
+    host.js("window.owners = []; return true")
+    for i, device in enumerate(devices):  # One script per session keeps each under the timeout.
+        host.js("""const {HarbourSession} = await import('/net/session.js');
+            owners.push(await HarbourSession.open({name: 'sail' + args[0] + args[1],
+                                                   credential: async () => args[2]}));
+            return true;""", i, os.getpid() % 1000, device)
+    ships = host.js("return owners.map(s => s.prediction.current.ship)")
     expected = {str(ship): DESK_RGB[c] for ship, c in zip(ships, colors)}
     viewer.js("watchColours(args[0]); return true", expected)
     sessions = [secrets.token_hex(16) for _ in colors]
