@@ -17,6 +17,126 @@ pub type Tables: shareable + send {
     rings: store.Table[u32, u32],
     serial: store.Cell[u32],
     names: store.Table[Bytes, u32],
+    account: Private,
+}
+
+// Private account state. No Room slot, query slot or browser entry names
+// these tables; only the gateway's recovered transactions read or write them.
+pub type Private: shareable + send {
+    sessions: store.Table[String, Session],
+    ceremonies: store.Table[Bytes, Ceremony],
+    accounts: store.Table[String, Account],
+    grants: store.Table[String, Grant],
+    bindings: store.Table[String, Binding],
+    targets: store.Table[Bytes, String],
+    publications: store.Table[u32, Publication],
+    due: store.Table[Due, bool],
+}
+
+pub type Endpoints: codec + send {
+    issuer: String,
+    authorize: String,
+    token: String,
+    revoke: String,
+}
+
+// A first-party browser session. The cookie's secret part and the CSRF token
+// appear here only as SHA-256 digests.
+pub type Session: codec + send {
+    digest: Bytes,
+    csrf: Bytes,
+    subject: Bytes,
+    device: Option[Bytes],
+    user: Option[String],
+    epoch: u64,
+    expires_at: u64,
+}
+
+pub type Staged: codec + send {
+    access: Bytes,
+    refresh: Bytes,
+    scopes: List[String],
+    lifetime_ms: u64,
+}
+
+pub type CeremonyPhase: codec + send = Open | Exchanging | Staged(Staged) | Finished | Refused
+
+pub type Ceremony: codec + send {
+    session: String,
+    verifier: Bytes,
+    redirect: String,
+    endpoints: Endpoints,
+    starts_at: u64,
+    expires_at: u64,
+    attempt: u64,
+    phase: CeremonyPhase,
+}
+
+pub type Account: codec + send {
+    captain: Bytes,
+    ship: u32,
+    preferred: Option[String],
+    next_operation: u64,
+    ceremony: u64,
+}
+
+pub type Rotation: codec + send = Idle | Refreshing(u64, u64)
+
+pub type Standing: codec + send = Active | NeedsConsent | Disconnected
+
+pub type Grant: codec + send {
+    endpoints: Endpoints,
+    scopes: List[String],
+    org: Option[String],
+    environment: Option[String],
+    epoch: u64,
+    version: u64,
+    access: Bytes,
+    refresh: Bytes,
+    access_expires: u64,
+    fleet_expires: u64,
+    rotation: Rotation,
+    standing: Standing,
+    revoke_pending: bool,
+    revoke_attempts: u64,
+}
+
+pub type Provenance: codec + send = Owned | Borrowed
+
+pub type BindingPhase: codec + send = Planned | Issued | Bound | Retiring | Deleting | Unresolved(
+    String)
+
+pub type Binding: codec + send {
+    phase: BindingPhase,
+    intent: String,
+    provenance: Provenance,
+    org: String,
+    environment: Option[String],
+    body: Bytes,
+    key: String,
+    target: Option[String],
+    epoch: u64,
+    created_at: u64,
+    deadline: u64,
+    operation: Option[String],
+    next_attempt: u64,
+    attempts: u64,
+    error: Option[String],
+}
+
+pub type Publication: codec + send {
+    user: String,
+    target: String,
+    grant_epoch: u64,
+    ship_generation: u64,
+    publish_epoch: u64,
+    digest: Option[Bytes],
+    expires_at: u64,
+}
+
+pub type Due: key + codec + send {
+    at: u64,
+    user: String,
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -25,8 +145,111 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let rings = store.declare_table(mut d, "berths", std.codec.key_u32(), std.codec.of_u32())?
     let serial = store.declare_cell(mut d, "ship-serial", std.codec.of_u32())?
     let names = store.declare_table(mut d, "names", std.codec.key_bytes(), std.codec.of_u32())?
-    Ok(Tables(captains: store.finish(mut d, take captains)?, rings: store.finish(mut d,
-        take rings)?, serial: take serial, names: store.finish(mut d, take names)?))
+    let owners = store.finish(mut d, take captains)?
+    let berths = store.finish(mut d, take rings)?
+    let claimed = store.finish(mut d, take names)?
+    let account = private_schema(mut d)?
+    Ok(Tables(captains: take owners, rings: take berths, serial: take serial, names: take claimed,
+        account: take account))
+}
+
+fn table[K, V: codec](mut d: store.Declare, name: String, key: std.codec.Key[K]) -> Result[
+    store.Table[K, V], store.Error] {
+    let value: std.codec.Codec[V] = std.codec.of()
+    let def = store.declare_table(mut d, name, key, value)?
+    store.finish(mut d, take def)
+}
+
+fn private_schema(mut d: store.Declare) -> Result[Private, store.Error] {
+    Ok(Private(sessions: table(mut d, "fleet-sessions", std.codec.key_string())?,
+        ceremonies: table(mut d, "boat-pkce", std.codec.key_bytes())?, accounts: table(mut d,
+        "boat-accounts", std.codec.key_string())?, grants: table(mut d, "boat-grants",
+        std.codec.key_string())?, bindings: table(mut d, "boat-bindings",
+        std.codec.key_string())?, targets: table(mut d, "boat-targets", std.codec.key_bytes())?,
+        publications: table(mut d, "boat-publications", std.codec.key_u32())?, due: table(mut d,
+        "boat-due", std.codec.key_of())?))
+}
+
+// Claims a unique name for a new ship. An explicit choice refuses a collision;
+// a default tries the preferred name, then the numbered fallback, with suffixes.
+pub fn enlist(mut tx: store.Tx, tables: Tables, chosen: Option[String],
+    preferred: Option[String], fallback: String) -> Result[Ownership, Refusal] {
+    let next = match store.cell_fetch(tx, tables.serial) ?=> |_| Storage {
+        Some(id) => id + 1,
+        None => 1,
+    }
+    let name = match view chosen {
+        Some(name) => {
+            let Some(key) = names.key(name) else {
+                return Error(Invalid)
+            }
+            if let Some(_) = store.fetch(tx, tables.names, key) ?=> |_| Storage {
+                return Error(NameTaken)
+            }
+            store.put(mut tx, tables.names, key, next) ?=> |_| Storage
+            let picked: String = clone(name)
+            take picked
+        },
+        None => default_name(mut tx, tables, preferred, fallback, next)?,
+    }
+    store.cell_set(mut tx, tables.serial, next) ?=> |_| Storage
+    Ok(Ownership(ship: next, generation: 0, last_safe: None, occupied: None, name: take name))
+}
+
+fn scalars(text: String) -> u64 {
+    let mut at = 0u64
+    let mut count = 0u64
+    while let Some((_, next)) = string.next_scalar(text, at) {
+        at = next
+        count += 1
+    }
+    count
+}
+
+fn try_name(mut tx: store.Tx, tables: Tables, candidate: String, ship: u32) -> Result[bool,
+    Refusal] {
+    let Some(key) = names.key(candidate) else {
+        return Ok(false)
+    }
+    if let Some(_) = store.fetch(tx, tables.names, key) ?=> |_| Storage {
+        return Ok(false)
+    }
+    store.put(mut tx, tables.names, key, ship) ?=> |_| Storage
+    Ok(true)
+}
+
+fn default_name(mut tx: store.Tx, tables: Tables, preferred: Option[String], fallback: String,
+    ship: u32) -> Result[String, Refusal] {
+    let mut numbered = string.from(fallback)
+    string.push(mut numbered, " ")
+    string.push_u64(mut numbered, int.widen(ship))
+    let mut bases: List[String] = list.new()
+    if let Some(name) = view preferred {
+        if scalars(name) <= 20 {
+            if let Some(_) = names.key(name) {
+                let picked: String = clone(name)
+                list.push(mut bases, take picked)
+            }
+        }
+    }
+    list.push(mut bases, take numbered)
+    for base in bases {
+        if try_name(mut tx, tables, base, ship)? {
+            let picked: String = clone(base)
+            return Ok(take picked)
+        }
+    }
+    for base in bases {
+        for suffix in 2u64 .. 100u64 {
+            let mut candidate: String = clone(base)
+            string.push(mut candidate, "-")
+            string.push_u64(mut candidate, suffix)
+            if try_name(mut tx, tables, candidate, ship)? {
+                return Ok(take candidate)
+            }
+        }
+    }
+    Error(NameTaken)
 }
 
 pub fn service(caller: runner.Caller) -> bool {
@@ -74,23 +297,11 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
             let mut current = match store.fetch(tx, tables.captains, owner) ?=> |_| Storage {
                 Some(previous) => previous,
                 None => {
-                    let Some(take name) = take chosen else {
-                        return Error(Invalid)
+                    // Boat captains get their ship when the account is bound.
+                    if list.starts_with(owner, b"boat/") {
+                        return Error(Forbidden)
                     }
-                    let Some(take key) = names.key(name) else {
-                        return Error(Invalid)
-                    }
-                    if let Some(_) = store.fetch(tx, tables.names, key) ?=> |_| Storage {
-                        return Error(NameTaken)
-                    }
-                    let next = match store.cell_fetch(tx, tables.serial) ?=> |_| Storage {
-                        Some(id) => id + 1,
-                        None => 1,
-                    }
-                    store.cell_set(mut tx, tables.serial, next) ?=> |_| Storage
-                    store.put(mut tx, tables.names, key, next) ?=> |_| Storage
-                    Ownership(ship: next, generation: 0, last_safe: None, occupied: None,
-                        name: take name)
+                    enlist(mut tx, tables, take chosen, None, "Guest")?
                 },
             }
             if recovering && current.occupied == None {

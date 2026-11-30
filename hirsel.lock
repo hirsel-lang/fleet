@@ -9,6 +9,18 @@ source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/fleet/boat_api@1"
+version = "1.0.0"
+source = "member:harbour/boat_api"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/boat_api_probe@1"
+version = "1.0.0"
+source = "member:harbour/boat_api/probe"
+edges = ["hirsel.ai/fleet/boat_api@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/fleet/captain@1"
 version = "1.0.0"
 source = "member:launcher"
