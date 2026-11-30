@@ -45,6 +45,8 @@ const ISLES = [
 // The lighthouse berths (sim/sailing.hirsel `mooring`) and the half-width of the square ocean.
 const MOORINGS = [[-1.676, -24.443], [-15.211, -19.206], [-23.409, -7.23], [-23.393, 7.283]];
 const OCEAN_HALF = 500;
+const renderIsles = ISLES.map(isle => ({ ...isle, z: -isle.z }));
+const renderMoorings = MOORINGS.map(([east, north]) => [east, -north]);
 
 export function createHarbourView(canvas, opts = {}) {
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -443,7 +445,7 @@ export function createHarbourView(canvas, opts = {}) {
   const octx = controls.overlay.getContext('2d');
   const audio = createAudio({ root });
   const minimap = createMinimap({
-    root, isles: ISLES, moorings: MOORINGS, bound: OCEAN_HALF, touch,
+    root, isles: renderIsles, moorings: renderMoorings, bound: OCEAN_HALF, touch,
     ships: () => ships.values(),
     wind: () => wind,
     hidden: () => F.mode !== 'helm',
@@ -508,7 +510,7 @@ export function createHarbourView(canvas, opts = {}) {
   const cloudArr = new Float32Array(clouds.length * INST);
   const shipU = new Float32Array(WATER_SHIPS * 4);
   const isleU = new Float32Array(12 * 4);
-  ISLES.forEach((s, i) => isleU.set([s.x, -s.z, s.r, 0], i * 4));
+  renderIsles.forEach((s, i) => isleU.set([s.x, s.z, s.r, 0], i * 4));
 
   function lampOf(st) {
     if (st.data.isAgent) return LAMP.agent;
