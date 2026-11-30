@@ -124,10 +124,6 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
         return Error(Invalid("Commit HIRSEL-PIN before deploying"))
     }
     pack(ctx, cfg, env, source)?
-    host.rename(scratch, "source/deploy/fly", "runtime") ?=> |_| Io("Fly runtime directory")
-    host.rename(scratch, "source/web", "runtime/web") ?=> |_| Io("runtime/web")
-    host.rename(scratch, "source/vm/dist", "runtime/dist") ?=> |_| Io("runtime/dist")
-    let runtime = policy.path(staging, "runtime")
     let mut cp = processes.command("cp", "work", "-a", list.new())
     processes.arg(mut cp, policy.path(prefix, "."))
     processes.arg(mut cp, policy.path(staging, "toolchain"))
@@ -136,16 +132,16 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
         cfg.tools)
     let mut label = string.from("org.opencontainers.image.revision=")
     string.push(mut label, revision)
-    for word in[label, "--tag", string.from(image), "--file", policy.path(runtime, "Dockerfile"),
-        string.from(staging)] {
+    for word in[label, "--tag", string.from(image), "--file", policy.path(source,
+        "deploy/fly/Dockerfile"), string.from(staging)] {
         processes.arg(mut docker, word)
     }
     run(ctx, take docker)?
     let mut fly_env: List[(String, Bytes)] = clone(cfg.tools)
     set_env(mut fly_env, "FLY_API_TOKEN", token)
     let mut fly = processes.command("fly", "work", "deploy\n--config", fly_env)
-    for word in[policy.path(runtime, "fly.toml"), "--image", image, "--local-only", "--ha=false",
-        "--no-public-ips", "--yes"] {
+    for word in[policy.path(source, "deploy/fly/fly.toml"), "--image", image, "--local-only",
+        "--ha=false", "--no-public-ips", "--yes"] {
         processes.arg(mut fly, word)
     }
     run(ctx, take fly)

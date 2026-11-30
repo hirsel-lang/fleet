@@ -4,7 +4,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY toolchain/ /opt/hirsel/
 ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2
 WORKDIR /srv/fleet
-COPY source/ ./
+COPY source/hirsel.hcfg source/hirsel.lock ./
+COPY source/harbour/ harbour/
+COPY source/launcher/ launcher/
+COPY source/sim/ sim/
 RUN mkdir -p ocean-config ocean-volume/harbour-private web vm/dist
 RUN mkdir -p bin && \
     hirsel build harbour/ocean --locked -o bin/ocean --set build.root_limit=1610612736
@@ -25,9 +28,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /srv/fleet
 COPY --from=build /srv/fleet/bin/ bin/
 COPY --from=build /srv/fleet/sdk/ web/net/sdk/
-COPY runtime/web/ web/
-COPY runtime/dist/ vm/dist/
-COPY runtime/nginx.conf /etc/nginx/fleet.conf
-COPY runtime/start.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
+COPY source/web/ web/
+COPY source/vm/dist/ vm/dist/
+COPY source/deploy/fly/nginx.conf /etc/nginx/fleet.conf
+COPY source/deploy/fly/start.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
 RUN mkdir -p ocean-config ocean-volume && chmod -R a+rX web vm/dist
 ENTRYPOINT ["python3", "-E", "/srv/fleet/bin/start.py"]
