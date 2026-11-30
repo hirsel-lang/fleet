@@ -933,8 +933,11 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.meters >= {meters})", 180,
                      f"viewer {meters} m away")
         steer(0, True)
-        viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.lod === '{tier}' && "
-                     f"s.width && s.width <= {width})", 60, f"{tier} tier within {width}")
+        try:  # The tier law below judges the samples; a slow switch must not end the suite.
+            viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.lod === '{tier}' && "
+                         f"s.width && s.width <= {width})", 60, f"{tier} tier within {width}")
+        except Failed:
+            pass
         rows = samples(tier)
         law(results, f"{tier} tier caps the layer at {width} px",
             all(r["lod"] == tier and 0 < r["width"] <= width
@@ -946,11 +949,17 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     i = ships.index(retired)
     previous = max(r["last"] for r in rows)
     status, _ = fixture.post("retire", {"owner": devices[i], "publish_epoch": "1"})
-    viewer.until(f"((r) => r.lod === 'pennant' && !textures.has({retired}))"
-                 f"(sailSamples([{retired}])[0])", 30, "retired sail became a pennant")
+    try:  # The replacement law below judges both sails.
+        viewer.until(f"((r) => r.lod === 'pennant' && !textures.has({retired}))"
+                     f"(sailSamples([{retired}])[0])", 30, "retired sail became a pennant")
+    except Failed:
+        pass
     waiting = next(s for s in ships if s not in shown)
-    viewer.until(f"((r) => r.lod === 'far' && r.width === 160 && r.color)"
-                 f"(sailSamples([{waiting}])[0])", 60, "waiting sail promoted")
+    try:
+        viewer.until(f"((r) => r.lod === 'far' && r.width === 160 && r.color)"
+                     f"(sailSamples([{waiting}])[0])", 60, "waiting sail promoted")
+    except Failed:
+        pass
     rows = samples("replacement")
     misbound = viewer.js("return misbound")
     law(results, "replacement reuses the section without a stale frame",
