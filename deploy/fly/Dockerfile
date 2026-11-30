@@ -11,7 +11,13 @@ COPY toolchain/ /opt/hirsel/
 ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2 HOME=/var/lib/fleet
 WORKDIR /srv/fleet
 COPY source/hirsel.hcfg source/hirsel.lock ./
-COPY source/harbour/ harbour/
+COPY source/harbour/*.hirsel source/harbour/hirsel.hcfg harbour/
+COPY source/harbour/boat_api/ harbour/boat_api/
+COPY source/harbour/media/ harbour/media/
+COPY source/harbour/ocean/ harbour/ocean/
+COPY source/harbour/sfu/ harbour/sfu/
+COPY source/harbour/trial/main.hirsel source/harbour/trial/hirsel.hcfg harbour/trial/
+COPY source/harbour/trial/boat_ui/main.hirsel source/harbour/trial/boat_ui/hirsel.hcfg harbour/trial/boat_ui/
 COPY source/launcher/ launcher/
 COPY source/sim/ sim/
 COPY source/web/ web/

@@ -432,8 +432,18 @@ def install_inner(root):
                   json.dumps({"before": initial, "after": changed, "retiredInput": refused}),
                   flush=True)
 
+        pixel_error = None
+
+        def check_pixels(account):
+            nonlocal pixel_error
+            try:
+                pixels(account)
+            except (AssertionError, RuntimeError) as error:
+                pixel_error = error
+                print(f"FAIL integrated desktop pixels or control: {error}", flush=True)
+
         lifecycle(root, started=recovered, signed_in=signed_in,
-                  capture=capture.command, pixels=pixels)
+                  capture=capture.command, pixels=check_pixels)
         baseline = (evidence / "ocean-before.log").read_text()
         candidate = (evidence / "ocean.log").read_text()
         before = re.findall(r"Ocean serving activation (\d+)", baseline)
@@ -443,6 +453,8 @@ def install_inner(root):
         assert candidate.count("starting one standalone install") == 1
         print(f"PASS one standalone install, activation {before[0]} -> {after[0]}, same-build reopen",
               flush=True)
+        if pixel_error is not None:
+            raise pixel_error
 
 
 if __name__ == "__main__":
