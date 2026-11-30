@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import base64
+import json
 import secrets
 import subprocess
 import sys

@@ -124,7 +124,7 @@ def main():
             b.evaluate("localStorage.removeItem('fleet-captain')")
             b.go(args.origin)
             b.guest(OBSERVE_ROOM)
-            submit(b, '')
+            b.evaluate("document.querySelector('#reconnect').click()")
             if i < 2:
                 b.wait_js('window.image && !document.querySelector("#aboard").hidden')
                 ship, gen = b.evaluate('return [image.ship,image.generation]')

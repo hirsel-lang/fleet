@@ -62,11 +62,13 @@ CanvasRenderingContext2D.prototype.drawImage = function (...input) {
   const expected = window.colors?.[ship];
   if (!expected) return;
   const pixel = (x, y) => Array.from(this.getImageData(x, y, 1, 1).data.slice(0, 3));
-  const first = pixel(15, 15);
+  // The moving marker crosses y=15 on the 160x120 layer.
+  const middle = this.canvas.height >> 1;
+  const first = pixel(15, middle);
   const binding = watch.binding;
   const key = [watch.sail.publication, binding.mid, binding.source.primary].join('/');
   if (colorError(first, expected) >= 45 ** 2) {
-    const pixels = [first, pixel(this.canvas.width >> 1, 15), pixel(15, this.canvas.height - 16)];
+    const pixels = [first, pixel(this.canvas.width >> 1, middle), pixel(15, this.canvas.height - 16)];
     const owner = Object.keys(window.colors).find(id => pixels.every(
       rgb => colorError(rgb, window.colors[id]) < 45 ** 2));
     const faults = owner ? misbound : unattributed;
@@ -113,7 +115,7 @@ session.media = async (admission, action) => {
     throw error;
   }
   const row = {kind, released: state.releases?.map(r => [r.publication, r.stop?.primary.ssrc]),
-    result: state.result && Object.keys(state.result)[0], offer: state.offer?.version,
+    result: state.result && Object.keys(state.result)[0], offer: state.offer?.[0],
     needed: state.needed};
   if (kind !== 'Pulse' || row.result || row.offer || row.released?.length) diagnostics.push(row);
   if (glare?.armed && state.offer && !state.result && !peer.pending) {
