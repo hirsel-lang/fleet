@@ -571,9 +571,19 @@ fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, ran
     }
     let context: (berths.Tables, berths.Change) = (store.copy_env(tables), Attach(clone(captain),
         None, false))
-    match store.run(mut db, None, context, world_change) {
-        Ok(Committed(done)) => result.unwrap(store.durable(mut db, done.ticket)),
+    let generation = match store.run(mut db, None, context, world_change) {
+        Ok(Committed(done)) => {
+            result.unwrap(store.durable(mut db, done.ticket))
+            done.value.generation
+        },
         _ => return Error(6u64),
+    }
+    // The world took the seat and says so.
+    let held: (berths.Tables, berths.Change) = (store.copy_env(tables), Seated(clone(captain),
+        generation))
+    match store.run(mut db, None, held, world_change) {
+        Ok(Committed(done)) => result.unwrap(store.durable(mut db, done.ticket)),
+        _ => return Error(11u64),
     }
     act(mut db, tables, Rest(clone(user), accounts.BIND, running.serial)) ?=> |_| 7u64
     // The seat's own trigger survives the older step's outcome.
@@ -582,6 +592,143 @@ fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, ran
     if next.lane != accounts.BIND || next.user != user {
         return Error(10u64)
     }
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+fn wake_due(mut tx: store.Tx, input: (berths.Tables, runner.triggers.Id)) -> Result[(),
+    accounts.Fault] {
+    let Some(pending) = runner.triggers.fetch_pending(tx, input.0 .triggers,
+        input.1) ?=> |_| Storage else {
+        return Error(Missing)
+    }
+    let codec: std.codec.Codec[accounts.Wake] = std.codec.of()
+    let Ok(take w) = std.codec.decode(codec, runner.triggers.argument(pending)) else {
+        return Error(Invalid)
+    }
+    accounts.wake(mut tx, input.0, accounts.steps_caller(), take w)?
+    runner.triggers.finish_transact(mut tx, input.0 .triggers, pending, Returned(
+        list.new())) ?=> |_| Storage
+    Ok(())
+}
+
+// Runs every pending trigger that is due by `at`, as the Place does. Unlike `fire`, it runs
+// nothing when no trigger was written.
+fn run_due(mut db: store.Db, tables: berths.Tables, at: u64) -> Result[(), u64] waits {
+    loop {
+        let mut ripe: List[runner.triggers.Id] = list.new()
+        {
+            let reader = store.reader(db, store.READER_PIN_MIN) ?=> |_| 200u64
+            let mut rows = runner.triggers.scan_pending(reader, store.snapshot(db),
+                tables.triggers) ?=> |_| 201u64
+            while let Some(pending) = runner.triggers.next_scanned(reader,
+                mut rows) ?=> |_| 202u64 {
+                if runner.triggers.due_time(pending) <= at {
+                    list.push(mut ripe, runner.triggers.pending_id(pending))
+                }
+            }
+        }
+        if list.len(ripe) == 0 {
+            return Ok(())
+        }
+        for id in ripe {
+            let context: (berths.Tables, runner.triggers.Id) = (store.copy_env(tables), id)
+            match store.run(mut db, None, context, wake_due) {
+                Ok(Committed(done)) => store.durable(mut db, done.ticket) ?=> |_| 203u64,
+                _ => return Error(204u64),
+            }
+        }
+    }
+}
+
+// The gateway's side of the capture chain: runs the due triggers, takes every ready step and
+// asks the world for the captain's seat. A step that finds the seat schedules its renewal; one
+// that finds none rests. Returns (steps that found the seat, steps taken).
+fn capture_steps(mut d: Disk, mut sea: Ocean, user: String, captain: Bytes, at: u64) -> Result[(u64,
+    u64), u64] waits {
+    let mut found = 0u64
+    let mut taken = 0u64
+    loop {
+        run_due(mut d.db, d.tables, at)?
+        let Ok(Taken(task)) = act(mut d.db, d.tables, Take) else {
+            return Ok((found, taken))
+        }
+        if task.lane != accounts.BIND || task.user != user {
+            return Error(210u64)
+        }
+        taken += 1
+        if let Ok(_) = ask(mut sea, captain, None) {
+            found += 1
+            let _ = act(mut d.db, d.tables, Advance(clone(user), string.from(""), After(
+                60000))) ?=> |_| 211u64
+        } else {
+            let _ = act(mut d.db, d.tables, Rest(clone(user), accounts.BIND,
+                task.serial)) ?=> |_| 212u64
+        }
+    }
+}
+
+// The world takes a seat only when the writer's answer to the Attach arrives. However late
+// that is, the capture step runs once the seat is held and not before.
+@test
+fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Clock, random: Random,
+    tasks: Tasks) -> Result[(), u64] waits {
+    let (time, hand0) = provide.clock(1000, T0)
+    let mut hand = hand0
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
+    let mut d = disk(take db0, tables)
+    let mut sea = ocean(7)
+    let user = string.from("late")
+    let browser = sign_in(mut d.db, tables, clone(user), b"late", all_scopes())?
+    let epoch = (viewed(act(mut d.db, tables, Look(cred(browser))), 1u64)?).epoch
+    act(mut d.db, tables, Attach(cred(browser), string.from("o"), string.from("sbx-late"),
+        epoch)) ?=> |_| 2u64
+    let Ok(Target(captain, _, _)) = act(mut d.db, tables, GetCapture(clone(user))) else {
+        return Error(3u64)
+    }
+    // The binding's own step runs before any seat is open: it finds none and rests.
+    if capture_steps(mut d, mut sea, user, captain, T0)? != (0u64, 1u64) {
+        return Error(4u64)
+    }
+    // The captain opens a seat. The Attach commits and the writer's answer is held for 30 s.
+    let _ = board(mut sea, store.Caller(issuer: 2, subject: clone(captain)), None)
+    let _ = beat(mut d, mut sea)
+    let Ok(take write) = channel.try_receive(d.work) else {
+        return Error(5u64)
+    }
+    let Ok(take saved) = persist(mut d.db, d.tables, write.change) else {
+        return Error(6u64)
+    }
+    let mut early = 0u64
+    for half in 1u64 .. 61u64 {
+        clock.set_wall(mut hand, T0 + half * 500)
+        let _ = beat(mut d, mut sea)
+        commit(mut d)
+        let (_, taken) = capture_steps(mut d, mut sea, user, captain, T0 + half * 500)?
+        early += taken
+    }
+    result.unwrap(channel.try_send(d.answers, Wrote(ticket: write.ticket, outcome: Ok(take saved))))
+    let mut found = 0u64
+    let mut late = 0u64
+    for half in 61u64 .. 121u64 {
+        clock.set_wall(mut hand, T0 + half * 500)
+        let _ = beat(mut d, mut sea)
+        commit(mut d)
+        let (seen, taken) = capture_steps(mut d, mut sea, user, captain, T0 + half * 500)?
+        found += seen
+        late += taken
+    }
+    // Exactly one step once the seat is held, and it finds the seat.
+    if found != 1 || late != 1 {
+        return Error(7u64)
+    }
+    // No step while the world did not hold the seat.
+    if early != 0 {
+        return Error(8u64)
+    }
+    let Disk(db: take db, ..) = take d
     result.unwrap(store.close(take db))
     Ok(())
 }

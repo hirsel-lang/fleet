@@ -61,8 +61,6 @@ pub type Task: codec + send {
     user: String,
     lane: u8,
     serial: u64,
-    // Earlier tries of this chain; 0 on the step's first run.
-    tries: u64,
     work: Work,
 }
 
@@ -502,7 +500,7 @@ pub fn posted(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take a
     Ok(runner.Answer(value, covers: runner.covers()))
 }
 
-// A Boat captain's seat opened: the committed generation row schedules the capture step.
+// The world holds a Boat captain's seat: that commit schedules the capture step.
 pub fn seat_opened(mut tx: store.Tx, tables: berths.Tables, owner: Bytes) -> Result[(), Fault] {
     let t = view tables.account
     let Some(user) = store.fetch(tx, t.owners, owner) ?=> |_| Storage else {
@@ -1144,8 +1142,8 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             let serial = arm(mut tx, tables, slot.user, slot.lane, At(at + lease), tries + 1, true)?
             let grant = store.fetch(tx, t.grants, slot.user) ?=> |_| Storage
             let binding = store.fetch(tx, t.bindings, slot.user) ?=> |_| Storage
-            Ok(Taken(Task(user: clone(slot.user), lane: slot.lane, serial, tries, work: Work(
-                now: at, grant, binding))))
+            Ok(Taken(Task(user: clone(slot.user), lane: slot.lane, serial, work: Work(now: at,
+                grant, binding))))
         },
         Retry(take user, lane, serial) => {
             let slot = berths.Slot(user: clone(user), lane)

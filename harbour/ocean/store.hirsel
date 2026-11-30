@@ -6,8 +6,9 @@ pub type Ownership: codec + send {
     name: String,
 }
 
+// Seated(captain, generation) records that the world holds the seat the Attach committed.
 pub type Change: codec + send = Attach(Bytes, Option[String], bool) | Berth(Bytes, u32, u64, Option[
-    u32])
+    u32]) | Seated(Bytes, u64)
 
 pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage | NameTaken
     | Queued(u32) | ConnectUnavailable
@@ -296,6 +297,11 @@ pub fn device(token: Bytes) -> Option[runner.Caller] {
     Some(store.Caller(issuer: 2, subject: take subject))
 }
 
+// A captain that belongs to a Boat account. Only these have account steps.
+pub fn account_captain(owner: Bytes) -> bool {
+    list.starts_with(owner, b"boat/")
+}
+
 pub fn captain(caller: runner.Caller) -> bool {
     caller.issuer == 2 && !service(caller) && !gateway(caller) && list.len(caller.subject) > 0
 }
@@ -316,7 +322,7 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
                 Some(previous) => previous,
                 None => {
                     // Boat captains get their ship when the account is bound.
-                    if list.starts_with(owner, b"boat/") {
+                    if account_captain(owner) {
                         return Error(Forbidden)
                     }
                     enlist(mut tx, tables, take chosen, None, "Guest")?
@@ -333,7 +339,17 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
             }
             current.generation += 1
             store.put(mut tx, tables.captains, owner, current) ?=> |_| Storage
-            // The new seat is the row a Boat captain's capture step waits for.
+            Ok(current)
+        },
+        Seated(take owner, gen) => {
+            let Some(current) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {
+                return Error(Stale)
+            }
+            // A newer Attach brings its own Seated.
+            if current.generation != gen {
+                return Error(Stale)
+            }
+            // The world holds this seat now: a Boat captain's capture step can find it.
             accounts.seat_opened(mut tx, tables, owner) ?=> |_| Storage
             Ok(current)
         },

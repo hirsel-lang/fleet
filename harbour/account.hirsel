@@ -497,7 +497,7 @@ fn waits_on(w: Worker, user: String, why: String) waits {
     note(w.errors, take text)
 }
 
-fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64, tries: u64,
+fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     binding: ocean.berths.Binding, grant: ocean.berths.Grant) -> Result[Outcome, u16] waits {
     // Without the scopes, the helper or HTTPS there is no step until a re-consent or a new seat.
     if !has_scope(grant.scopes, "sandbox.read") || !has_scope(grant.scopes, "desktop") ||
@@ -517,15 +517,9 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64, t
         requests: channel.sender(w.requests))
     if let Error(problem) = ocean.agents.submit(principal, Observe(None)) {
         let why = match problem {
-            // A captain who is not sailing has nothing to pair with. The seat
-            // opening is a committed row, and that row schedules the next step.
-            // The world seats the captain only after that row commits, so the
-            // first tries after a seat opens can still see no seat.
-            Stale => return if tries < 4 {
-                Ok(Again)
-            } else {
-                Ok(Idle)
-            },
+            // A captain who is not sailing has nothing to pair with. The world
+            // commits each seat it takes, and that commit schedules the next step.
+            Stale => return Ok(Idle),
             Forbidden => "captain seat lookup was forbidden",
             Occupied => "captain seat lookup was busy",
             ConnectUnavailable => "captain seat lookup could not connect",
@@ -656,7 +650,7 @@ fn run_step(p: boat_api.oauth.Provider, w: Worker, task: ocean.accounts.Task) ->
         Deleting => retire_step(p, w, task.user, binding),
         Bound => {
             if let Active = view grant.standing {
-                capture_step(p, w, task.user, task.work.now, task.tries, binding, grant)
+                capture_step(p, w, task.user, task.work.now, binding, grant)
             } else {
                 Ok(Idle)
             }
