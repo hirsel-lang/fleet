@@ -415,7 +415,7 @@ class Chrome:
                 f"--ignore-certificate-errors-spki-list={spki}", f"--user-data-dir={profile}",
                 *extra]}}}})
         self.session = f"/session/{caps['sessionId']}"
-        self.call("POST", "/timeouts", {"script": 60000})
+        self.call("POST", "/timeouts", {"script": 180000})
         self.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
                                                 "params": {"source": OBSERVE}})
 
