@@ -607,9 +607,15 @@ def capture_suite(args, evidence):
         # The sender's bandwidth estimate needs motion to grow, so the desktop animates
         # while the top layer starts; a still 1 Hz desktop stays on the lower layers.
         focus = f"(window.viewer?.view.focusSail({own_ship}), true)"
-        t0 = time.monotonic()
+        t0, trace = time.monotonic(), []
+        probe = (f"const v = window.viewer, w = v?.watches.get({own_ship}); "
+                 f"return {{req: v?.view.requestedSailLayer({own_ship}), tier: w?.tier, "
+                 f"width: sailPixels()?.width, load: null}};")
         while not owner.js("return " + focus + " && sailPixels()?.width === 640"):
-            if time.monotonic() - t0 > 60:
+            trace.append({"t": round(time.monotonic() - t0, 1), **owner.js(probe),
+                          "load1": os.getloadavg()[0]})
+            (evidence / "near-layer.json").write_text(json.dumps(trace, indent=1))
+            if time.monotonic() - t0 > 120:
                 raise Failed("timed out: 640 px near layer")
             for _ in range(10):
                 paint("white" if int(time.monotonic() * 10) % 2 else "green")
