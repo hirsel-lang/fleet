@@ -1,5 +1,4 @@
 /.local/
-/vm/dist/
 __pycache__/
 .hirsel-core/
 /web/net/sdk/

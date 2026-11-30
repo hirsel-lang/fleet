@@ -5,14 +5,14 @@ CDPATH= cd -P -- "$(dirname -- "$0")"
 case "${1:-}" in
     up)
         policy=${FLEET_CAPTAIN_POLICY:?set FLEET_CAPTAIN_POLICY to the approved Exec policy}
-        env_grant=Env=PATH,HOME,ZIG,FLEET_HIRSEL_SOURCE,FLEET_HIRSEL_PREFIX,FLEET_VM_DOWNLOADS
+        env_grant=Env=PATH,HOME,FLEET_HIRSEL_SOURCE,FLEET_HIRSEL_PREFIX
         case "${2:-}" in
             --local)
-                profiles=hirsel,dev,git,python,nginx
+                profiles=dev,git,python,nginx
                 env_grant=$env_grant,TMPDIR
                 ;;
             --fly)
-                profiles=git,python,tar,cp,docker,fly
+                profiles=git,tar,cp,docker,fly
                 env_grant=$env_grant,FLY_API_TOKEN
                 ;;
             *) echo 'usage: captain up --local | captain up --fly' >&2; exit 2 ;;
@@ -23,13 +23,5 @@ case "${1:-}" in
             --grant "$env_grant" \
             --grant Clock --grant Process --grant Tasks --grant Stdout --grant Stderr -- "$PWD" "$@"
         ;;
-    armada|attach|down)
-        state=${FLEET_CAPTAIN_STATE:?set FLEET_CAPTAIN_STATE to the private journal directory}
-        key=${FLEET_BOAT_KEY_FILE:?set FLEET_BOAT_KEY_FILE to the scoped key file}
-        net=${FLEET_CAPTAIN_NET:-'Net=Resolve boat.dev;Resolve fleet.hirsel.ai;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Tls boat.dev 443-443 System;Tls fleet.hirsel.ai 443-443 System'}
-        exec hirsel run launcher --locked --entry hirsel.ai/fleet/captain@1/main/main --dir "$state" --dir guest \
-            --grant "Secret:boat=file:$key to boat.dev" --grant "$net" \
-            --grant Clock --grant Tasks --grant Random --grant Stdout -- "$@"
-        ;;
-    *) echo "usage: captain up --local | captain up --fly | captain armada --ships N | captain attach ID --display :N | captain down" >&2; exit 2 ;;
+    *) echo 'usage: captain up --local | captain up --fly' >&2; exit 2 ;;
 esac
