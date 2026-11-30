@@ -598,22 +598,27 @@ def capture_suite(args, evidence):
                                             for r in routes.values()), [r["codec"] for r in routes.values()])
         law(results, "owner self-view decodes", routes["owner"]["frames"] > 0, routes["owner"])
 
-        north = browsers["north"]
-        # A sail asks for the near layer only when it fills the screen or is focused.
+        north, owner = browsers["north"], browsers["owner"]
+        own_ship = int(members["owner"]["ship"])
+        (evidence / "spawn.json").write_text(json.dumps(
+            north.js("return sailSamples(args[0])", [own_ship]), indent=2))
+        # The owner's own view is the near tier by distance. A sail asks for the near
+        # layer only when it fills the screen or is focused.
         # The sender's bandwidth estimate needs motion to grow, so the desktop animates
         # while the top layer starts; a still 1 Hz desktop stays on the lower layers.
-        focus = f"(window.viewer?.view.focusSail({int(members['owner']['ship'])}), true)"
+        focus = f"(window.viewer?.view.focusSail({own_ship}), true)"
         t0 = time.monotonic()
-        while not north.js("return " + focus + " && sailPixels()?.width === 640"):
+        while not owner.js("return " + focus + " && sailPixels()?.width === 640"):
             if time.monotonic() - t0 > 60:
                 raise Failed("timed out: 640 px near layer")
             for _ in range(10):
                 paint("white" if int(time.monotonic() * 10) % 2 else "green")
                 time.sleep(.1)
         paint("green")
-        north.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
+        owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
                     "(sailPixels())", 10, "green near frame")
-        pixels = north.js("return sailPixels()")
+        pixels = owner.js("return sailPixels()")
+        owner.js("window.viewer?.view.focusSail(null)")
         law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
             and max(pixels["top"]) < 40 and max(pixels["bottom"]) < 40, pixels)
 
