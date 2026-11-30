@@ -2,9 +2,8 @@
 // guest, media and boat services and adds a second loopback listener that
 // stands in for the account worker's private pair, retire and session checks.
 // The shipping entry (`main`) never reaches this file.
-
-type TrialCall: send = Register(BoatViewer, Sender[()]) | Expire(Bytes, Sender[()])
-    | Unbind(BoatBinding, Sender[()]) | Lookup(Bytes, Sender[Option[BoatViewer]])
+type TrialCall: send = Register(BoatViewer, Sender[()]) | Expire(Bytes, Sender[()]) | Unbind(
+    BoatBinding, Sender[()]) | Lookup(Bytes, Sender[Option[BoatViewer]])
 
 type TrialVerifier: send {
     clock: Clock,
@@ -47,6 +46,26 @@ type TrialSession: codec + send {
 type TrialOwner: codec + send {
     owner: String,
     publish_epoch: u64,
+}
+
+type TrialBootstrap: codec + send {
+    origin: String,
+    helper_sha256: String,
+    display: String,
+    ca: Option[String],
+}
+
+type TrialCommand: codec + send {
+    command: String,
+}
+
+fn trial_bootstrap(mut out: std.http.Responder) -> Result[TrialCommand, u16] waits {
+    let body: TrialBootstrap = trial_body(mut out)?
+    let Some(command) = boat_bootstrap(body.origin, body.helper_sha256, body.display,
+        body.ca) else {
+        return Error(422)
+    }
+    Ok(TrialCommand(command: take command))
 }
 
 type TrialBound: codec + send {
@@ -129,8 +148,8 @@ fn trial_verify(take verifier: TrialVerifier) waits {
     }
 }
 
-fn trial_call[T: send](to: Sender[TrialCall], make: scoped[view] fn(take Sender[T]) -> TrialCall) -> Result[T, u16]
-    waits {
+fn trial_call[T: send](to: Sender[TrialCall], make: scoped[view] fn(take Sender[T]) -> TrialCall) ->
+    Result[T, u16] waits {
     let (reply, from): (Sender[T], Receiver[T]) = channel.new(1)
     channel.try_send(to, make(take reply)) ?=> |_| 503u16
     Ok(channel.receive(from) ?=> |_| 503u16)
@@ -162,8 +181,8 @@ fn trial_binding(owner: BoatMember, publish_epoch: u64) -> BoatBinding {
 fn trial_register(state: TrialState, device: String, session: String) -> Result[(
     ocean.agents.Principal, BoatMember), u16] waits {
     let (take principal, member) = trial_principal(state, device)?
-    let viewer = BoatViewer(member, session: clone(string.as_bytes(session)),
-        subject: clone(principal.captain), grant_epoch: 1)
+    let viewer = BoatViewer(member, session: clone(string.as_bytes(session)), subject: clone(
+        principal.captain), grant_epoch: 1)
     trial_call(state.calls, fn(take reply: Sender[()]) -> TrialCall {
         Register(clone(viewer), take reply)
     })?
@@ -186,6 +205,7 @@ fn trial_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
         "expire" => trial_expire(mut out, state),
         "retire" => trial_retire(mut out, state, false),
         "unbind" => trial_retire(mut out, state, true),
+        "bootstrap" => return boat_reply(trial_bootstrap(mut out)),
         "grant" => return trial_control(req, mut out, state, ControlGrant),
         "revoke" => return trial_control(req, mut out, state, ControlRevoke),
         "input" => return trial_control(req, mut out, state, ControlInput),
@@ -197,15 +217,14 @@ fn trial_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
 fn trial_pair(mut out: std.http.Responder, state: TrialState) -> Result[TrialBound, u16] waits {
     let body: TrialPair = trial_body(mut out)?
     let (take principal, member) = trial_register(state, body.owner, body.session)?
-    let pair = BoatPair(binding: trial_binding(member, body.publish_epoch), principal: take principal,
-        digest: clone(body.digest), expires_at: host.mono_ns(state.clock) + body.ttl_ms * 1000000,
-        verify: channel.sender(state.verify))
+    let pair = BoatPair(binding: trial_binding(member, body.publish_epoch),
+        principal: take principal, digest: clone(body.digest), expires_at: host.mono_ns(
+        state.clock) + body.ttl_ms * 1000000, verify: channel.sender(state.verify))
     boat_pair(state.boats, take pair)?
     Ok(TrialBound(ship: member.ship, generation: member.generation))
 }
 
-fn trial_session(mut out: std.http.Responder, state: TrialState) -> Result[TrialBound, u16]
-    waits {
+fn trial_session(mut out: std.http.Responder, state: TrialState) -> Result[TrialBound, u16] waits {
     let body: TrialSession = trial_body(mut out)?
     let (_, member) = trial_register(state, body.device, body.session)?
     Ok(TrialBound(ship: member.ship, generation: member.generation))
@@ -281,8 +300,8 @@ fn trial_port(argv: Args, index: u64) -> Result[u16, Exit] {
 }
 
 fn trial_listener(net: Net, port: u16) -> Result[(Listener, u16), Exit] waits {
-    let (listener, address) = host.listen(net, Addr(ip: V4(0x7f000001u32), port), 128) ?=> |_|
-        Exit(status: 1)
+    let (listener, address) = host.listen(net, Addr(ip: V4(0x7f000001u32), port), 128) ?=> |_| Exit(
+        status: 1)
     Ok((take listener, address.port))
 }
 
@@ -337,10 +356,9 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(web_files: arc.share(web_files), release_files: arc.share(web_files),
-            browser: Some(BrowserSite(private_dir, random, requests: channel.sender(requests),
-            origin: clone(origin), media: channel.sender(media_to), boats: channel.sender(boats))),
-            agent: None)
+        Harbour(web_files: arc.share(web_files), release_files: arc.share(web_files), browser: Some(
+            BrowserSite(private_dir, random, requests: channel.sender(requests), origin: clone(
+            origin), media: channel.sender(media_to), boats: channel.sender(boats))), agent: None)
     }
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take harbour_listener)

@@ -1,0 +1,160 @@
+// Boat client steps for the real guest media qualification. boat_real.py builds
+// this file into a throwaway package beside the captain launcher's Boat client
+// (`boat_api`), so the scoped key is reached only through this entry's Secret.
+// Output carries sandbox and operation IDs and command output, never the key or
+// a desktop URL.
+type Error = Usage | Api(boat_api.Error) | Input | Output
+
+type Exec: codec {
+    command: String,
+    timeoutSeconds: u64,
+}
+
+fn say(out: Stdout, first: String, rest: String) -> Result[(), Error] waits {
+    let mut line = string.from(first)
+    string.push(mut line, " ")
+    string.push(mut line, rest)
+    string.push(mut line, "\n")
+    stdout.write(out, line) ?=> |_| Output
+    Ok(())
+}
+
+fn arg(argv: Args, i: u64) -> Result[String, Error] {
+    let Some(value) = args.get(argv, i) else {
+        return Error(Usage)
+    }
+    Ok(string.from(value))
+}
+
+fn status(e: boat_api.Error) -> String {
+    let mut text = string.from("error ")
+    match e {
+        Http(code) => string.push_u64(mut text, int.widen(code)),
+        Quota => string.push(mut text, "quota"),
+        Network(_) => string.push(mut text, "network"),
+        _ => string.push(mut text, "response"),
+    }
+    take text
+}
+
+fn create(api: boat_api.Api, run: String, key: String, out: Stdout) -> Result[(), Error] waits {
+    let mut body = string.from("{\"type\":\"default\",\"noEnv\":true,\"ttlSeconds\":")
+    string.push_u64(mut body, boat_api.TTL)
+    string.push(mut body, ",\"labels\":{\"fleet.run\":\"")
+    string.push(mut body, run)
+    string.push(mut body, "\",\"fleet.slot\":\"0\"}}")
+    match boat_api.create(api, body, key) {
+        Ok(take id) => say(out, "created", take id),
+        Error(e) => {
+            say(out, "create", status(e))?
+            Error(Api(e))
+        },
+    }
+}
+
+fn desktop(api: boat_api.Api, id: String, out: Stdout) -> Result[(), Error] waits {
+    if !boat_api.sandbox_id(id) {
+        return Error(Input)
+    }
+    let mut target = boat_api.join("/api/v1/sandboxes/", id)
+    string.push(mut target, "/desktop?vnc=1")
+    let mut attempts = 0u64
+    while attempts < 60 {
+        attempts += 1
+        // The reply carries a secret-bearing desktop URL. Only readiness is kept.
+        let reply = boat_api.request(api, "POST", target, "{}", None, 200) ?=> Api
+        if string.find(reply, 0, "\"provisioning\":true") == None {
+            return say(out, "desktop", "ready")
+        }
+        boat_api.pause(api.clock, 2000)
+    }
+    say(out, "desktop", "deadline")?
+    Error(Output)
+}
+
+fn exec(api: boat_api.Api, id: String, assets: Dir, file: String, seconds: u64, out: Stdout) ->
+    Result[(), Error] waits {
+    if !boat_api.sandbox_id(id) || seconds == 0 || seconds > 300 {
+        return Error(Input)
+    }
+    let command = std.file.read_string_bounded(assets, file, 262144) ?=> |_| Input
+    let format: std.json.Format[Exec] = result.unwrap(std.json.interop())
+    let body = result.unwrap(std.json.to_string(format, Exec(command: take command,
+        timeoutSeconds: seconds)))
+    let mut target = boat_api.join("/api/v1/sandboxes/", id)
+    string.push(mut target, "/commands")
+    let reply = boat_api.request_until(api, "POST", target, body, None, 200, seconds * 1000 +
+        15000) ?=> Api
+    stdout.write(out, reply) ?=> |_| Output
+    stdout.write(out, "\n") ?=> |_| Output
+    Ok(())
+}
+
+fn scope(api: boat_api.Api, out: Stdout) -> Result[(), Error] waits {
+    match boat_api.account(api) {
+        Ok(_) => say(out, "account", "allowed")?,
+        Error(e) => say(out, "account", status(e))?,
+    }
+    match boat_api.preflight(api, 1) {
+        Ok(_) => say(out, "preflight", "allowed")?,
+        Error(e) => say(out, "preflight", status(e))?,
+    }
+    // Listing API keys is account administration, outside the key's scope.
+    match boat_api.request(api, "GET", "/api/v1/api-keys", "", None, 200) {
+        Ok(_) => say(out, "administration", "allowed"),
+        Error(e) => say(out, "administration", status(e)),
+    }
+}
+
+fn delete(api: boat_api.Api, id: String, out: Stdout) -> Result[(), Error] waits {
+    let operation = boat_api.delete(api, id) ?=> Api
+    boat_api.await_deleted(api, id, operation) ?=> Api
+    {
+        let mut done = string.from(id)
+        string.push(mut done, " completed")
+        say(out, "deleted", done)
+    }
+}
+
+fn state(api: boat_api.Api, id: String, out: Stdout) -> Result[(), Error] waits {
+    if !boat_api.sandbox_id(id) {
+        return Error(Input)
+    }
+    match boat_api.check_running(api, id) {
+        Ok(()) => say(out, "state", "running"),
+        Error(e) => say(out, "state", status(e)),
+    }
+}
+
+pub fn real(argv: Args, api_key: Secret, assets: Dir, n: Net, c: Clock, tasks: Tasks,
+    out: Stdout) -> Result[(), Error] waits {
+    let pool = boat_api.connect(n, c, tasks) ?=> Api
+    let api = boat_api.Api(pool: take pool, origin: "https://boat.dev", clock: c,
+        token: secret.share(api_key))
+    let verb = arg(argv, 0)?
+    if verb == "scope" {
+        return scope(api, out)
+    }
+    if verb == "create" {
+        return create(api, arg(argv, 1)?, arg(argv, 2)?, out)
+    }
+    let id = arg(argv, 1)?
+    if verb == "ready" {
+        boat_api.await_ready(api, id) ?=> Api
+        return say(out, "ready", id)
+    }
+    if verb == "desktop" {
+        return desktop(api, id, out)
+    }
+    if verb == "exec" {
+        let parsed: Result[u64, ParseError] = int.parse(arg(argv, 3)?)
+        return exec(api, id, assets, arg(argv, 2)?, parsed ?=> |_| Input, out)
+    }
+    if verb == "delete" {
+        return delete(api, id, out)
+    }
+    if verb == "state" {
+        return state(api, id, out)
+    }
+    Error(Usage)
+}
