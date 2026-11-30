@@ -626,8 +626,11 @@ def capture_suite(args, evidence):
         law(results, "near tier reaches the 640 px layer", trace == [] or
             owner.js("return sailPixels()?.width") == 640, trace[-3:])
         paint("green")
-        owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
-                    "(sailPixels())", 30, "green near frame")
+        try:  # The letterbox law below judges the frame; a slow one must not end the suite.
+            owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
+                        "(sailPixels())", 30, "green near frame")
+        except Failed:
+            pass
         pixels = owner.js("return sailPixels()")
         owner.js("window.viewer?.view.focusSail(null)")
         law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
