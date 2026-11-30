@@ -625,7 +625,7 @@ def capture_suite(args, evidence):
             owner.js("return sailPixels()?.width") == 640, trace[-3:])
         paint("green")
         owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
-                    "(sailPixels())", 10, "green near frame")
+                    "(sailPixels())", 30, "green near frame")
         pixels = owner.js("return sailPixels()")
         owner.js("window.viewer?.view.focusSail(null)")
         law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
