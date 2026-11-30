@@ -1,4 +1,4 @@
-// Scene viewer for web/game: drives createHarbourView with a scripted 10 Hz frame
+// Scene viewer for web/game: drives createHarbourView with a scripted frame
 // sequence and one live animated canvas sail. Not a product path: no network.
 // Query: ?tod=day|golden|dusk|cycle  &t=<script seconds to freeze at>  &focus=1
 import { createHarbourView } from '../harbour.js';
@@ -9,6 +9,7 @@ const todParam = q.get('tod') || 'day';
 const freeze = q.has('t') ? Number(q.get('t')) : null;
 
 const view = createHarbourView(document.getElementById('view'), {
+  sampleFrame: now => frameAt(freeze ?? (now - t0) / 1000),
   onFrame: (ms) => perf.cpu.push(ms),
 });
 const perf = { cpu: [], raf: [] };
@@ -93,7 +94,6 @@ function lod(d) { return d < 45 ? 'near' : d < 95 ? 'mid' : d < 170 ? 'far' : 'p
 
 let tick = 0;
 const t0 = performance.now();
-function scriptTime() { return freeze ?? (performance.now() - t0) / 1000; }
 function frameAt(t) {
   const ships = SHIPS.map((f) => f(t));
   const self = ships.find((s) => s.isSelf);
@@ -101,8 +101,6 @@ function frameAt(t) {
   const tod = todParam === 'cycle' ? (Math.sin(t * 0.05) * 0.5 + 0.5) : (TOD[todParam] ?? 0);
   return { tick: tick++, timeOfDay: tod, wind: WIND, ships };
 }
-view.applyFrame(frameAt(scriptTime()));
-setInterval(() => view.applyFrame(frameAt(scriptTime())), 100);
 
 view.setSailSource('s1', prog);
 const staleSince = performance.now() - 12000;

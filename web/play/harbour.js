@@ -6,7 +6,7 @@ import { populateWorkloadSelect, SailVm } from '../vm/sail.js';
 
 const el = id => document.getElementById(id);
 populateWorkloadSelect(el('sail-workload'));
-const view = createHarbourView(el('water'), { hudRoot: el('harbour') });
+const view = createHarbourView(el('water'), { hudRoot: el('harbour'), sampleFrame });
 const canvas = document.createElement('canvas');
 let boat, session, media, vm, ship, display = false;
 let helm, sent, course, trimRate = 0, busy = false, timer;
@@ -156,6 +156,15 @@ function showWaypoint(own) {
   el('waypoint').textContent = distance < 5 ? name + ' reached' : `${name} · ${bearing}° · ${Math.round(distance)} m`;
 }
 
+function sampleFrame(at) {
+  const frame = session?.snapshot(at);
+  if (frame) {
+    if (media) media.frame(frame);
+    else for (const ship of frame.ships) ship.lod = ship.isSelf ? 'near' : 'pennant';
+  }
+  return frame;
+}
+
 async function tick() {
   const frame = session?.snapshot();
   if (!frame) return;
@@ -166,9 +175,6 @@ async function tick() {
     helm.turn = Math.abs(delta) < .08 ? 0 : Math.sign(delta);
   }
   if (trimRate) helm.sheet = Math.max(0, Math.min(100, (helm.sheet < 0 ? own.trim * 100 : helm.sheet) + Math.sign(trimRate) * 2));
-  for (const s of frame.ships) s.lod = s.isSelf ? 'near' : 'pennant';
-  media?.frame(frame);
-  view.applyFrame(frame);
   view.applyAuthority(session.prediction.current);
   el('anchor').textContent = helm.anchored ? 'Weigh anchor' : 'Drop anchor';
   el('position').textContent = own.moored ? 'Moored' : (own.anchored ? 'Anchored' : 'Under sail') +

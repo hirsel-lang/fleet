@@ -7,13 +7,15 @@ Room client cannot publish current peer state. The browser posts to
 
 ```js
 import { HarbourSession } from '/net/session.js';
+import { createHarbourView } from '/game/harbour.js';
 
 const session = await HarbourSession.open({ name: "Morgan", onError });
 await session.intent({ Steer: { turn: 1, sheet: -1, anchored: false } });
-harbourView.applyFrame(session.snapshot());
+const harbourView = createHarbourView(canvas, {sampleFrame: at => session.snapshot(at)});
 await session.intent({ Moor: 3 });
 await session.reconnect();
 await session.close();
+harbourView.dispose();
 ```
 
 Returning browsers open with the stored device credential. A successful open supplies the
@@ -22,7 +24,7 @@ site requests a fresh Room grant with the newly verified credential while the
 previous native membership is still open. The ocean fences the old generation
 when it attaches the replacement. The ocean anchors a detached hull and retains
 its authoritative pose for the ten-second attachment window. A later return
-uses the Store's safe berth. The client polls at 10 Hz with one
+uses the Store's safe berth. The client schedules polls 100 ms apart from send time with one
 snapshot request outstanding. Commands carry that generation and a strictly
 increasing sequence. `intent` predicts the helm immediately and resolves to
 the authoritative image on acceptance. Requests are limited to 4 KiB, with

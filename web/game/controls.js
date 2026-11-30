@@ -338,7 +338,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
   // ---- gamepad ----
   const padPrev = [];
   let padSteer = 0, padTrim = 0;
-  function pollPad() {
+  function pollPad(dt) {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     const p = [...pads].find((x) => x && x.connected);
     if (!p) return;
@@ -358,7 +358,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     if (a) emit({ kind: 'anchor' });
     if (y) { const s = view.self(); if (s) view.enterFocus(s.id, 'gamepad'); }
     if (b && spyglass) setSpyglass(false);
-    if (Math.abs(p.axes[2] || 0) > 0.2) orbitYaw -= (p.axes[2] || 0) * 0.03;
+    if (Math.abs(p.axes[2] || 0) > 0.2) orbitYaw -= (p.axes[2] || 0) * 1.8 * dt;
   }
 
   return {
@@ -368,7 +368,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     get orbitPitch() { return orbitPitch; },
     relaxOrbit(k) { if (!down && !orbiting) { orbitYaw *= k; orbitPitch *= k; } },
     reducedMotion,
-    update() { pollPad(); },
+    update: pollPad,
     showFocus,
     hideFocus,
     drawFocus,

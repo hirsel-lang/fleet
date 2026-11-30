@@ -22,7 +22,7 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, touch, sailFps:
 
 | call | effect |
 |---|---|
-| `applyFrame(frame)` | new authoritative snapshot; ships interpolate from where they were drawn to it over the measured frame interval |
+| `applyFrame(frame)` | display a sampled pose, in metres and radians. Supply `sampleFrame(rafTimestamp)` in the view options for continuous motion |
 | `setSailSource(shipId, source \| null, {stale, ageMs})` | `source` is a canvas or video (any size; drawn 4:3, letterboxed in the 16:10 sail). `null` withdraws it and clears the texture layer. `stale` desaturates the sail, hatches it amber and shows the age |
 | `focusSail(shipId \| null)` | enter focus mode on that sail; `null` returns to the helm |
 | `onIntent(cb)` | input intents (below); returns an unsubscribe |

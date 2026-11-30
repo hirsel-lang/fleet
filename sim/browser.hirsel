@@ -4,3 +4,20 @@ pub fn step(seed: u64, tick: u64, hull: sailing.Hull, helm: sailing.Helm, contac
     let coding: std.codec.Codec[List[sailing.Hull]] = std.codec.of()
     sailing.step(seed, tick, hull, helm, result.unwrap(std.codec.decode(coding, contacts)))
 }
+
+pub type Arrival: codec {
+    tick: i64,
+    micros: u64
+}
+
+// Room images carry extended simulation ticks. Transit jitter uses the same
+// clock-rate calculation as media playout, without RTP or sender reports.
+pub fn jitter_us(earlier: Bytes, newest: Arrival) -> u64 {
+    let samples: std.codec.Codec[List[Arrival]] = std.codec.of()
+    let mut delay = rtp_jitter.playout.new(30, 32, 0, 300000)
+    for arrival in result.unwrap(std.codec.decode(samples, earlier)) {
+        rtp_jitter.playout.observe(mut delay, arrival.tick, arrival.micros)
+    }
+    rtp_jitter.playout.observe(mut delay, newest.tick, newest.micros)
+    rtp_jitter.playout.target_us(delay)
+}

@@ -14,7 +14,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const sessions = [], peers = [], timers = [];
 const requested = new Map();
 let view, vm, localDisplay = false, interrupted = false, pressure = null, observer;
-let frameTimes, lastFrame, failReason;
+let frameTimes, lastFrame, failReason, sampleScene;
 const fail = error => { failReason ??= error.message; };
 
 function healthy() {
@@ -60,10 +60,10 @@ async function publisher(identity, guest, n) {
   return peer.own;
 }
 
-function scene(viewer, moving, start) {
-  const frame = viewer.session.snapshot();
+function scene(viewer, moving, start, now) {
+  const frame = viewer.session.snapshot(now);
   const own = frame.ships.find(s => s.isSelf);
-  const elapsed = (performance.now() - start) / 1000;
+  const elapsed = (now - start) / 1000;
   // Fill the qualification scene to 32 hulls without admitting invented media identities.
   frame.ships = [own, ...Array.from(requested.keys(), id => frame.ships.find(s => s.id === id)).filter(Boolean)];
   while (frame.ships.length < 32) {
@@ -82,7 +82,7 @@ function scene(viewer, moving, start) {
     }
   }
   viewer.frame(frame);
-  view.applyFrame(frame);
+  return frame;
 }
 
 async function inbound(viewer) {
@@ -104,9 +104,9 @@ async function sample(viewer, count, moving, battery) {
   const intervals = [];
   frameTimes = intervals;
   lastFrame = null;
-  const timer = setInterval(() => scene(viewer, moving, start), 100);
+  sampleScene = now => scene(viewer, moving, start, now);
   try { await sleep(6000); }
-  finally { clearInterval(timer); frameTimes = null; }
+  finally { sampleScene = null; frameTimes = null; }
   healthy();
   if (!localDisplay || intervals.length < 2) throw Error('Local display or renderer stopped');
   const after = await inbound(viewer);
@@ -153,7 +153,7 @@ async function run() {
     observer = new PressureObserver(rows => { pressure = rows.at(-1)?.state ?? null; });
     await observer.observe('cpu');
   } catch {}
-  view = createHarbourView(canvas, {onFrame() {
+  view = createHarbourView(canvas, {sampleFrame: now => sampleScene?.(now), onFrame() {
     const now = performance.now();
     if (frameTimes && lastFrame != null) frameTimes.push(now - lastFrame);
     lastFrame = now;
@@ -187,7 +187,6 @@ async function run() {
     }), 'all ' + count + ' negotiated VP8 tiers');
     for (const moving of [false, true]) {
       status.textContent = count + ' remote sails · ' + (moving ? 'sail-by' : 'stationary view');
-      scene(viewer, moving, performance.now());
       rows.push(await sample(viewer, count, moving, battery));
     }
   }

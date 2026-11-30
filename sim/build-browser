@@ -7,4 +7,5 @@ exec "${HIRSEL:-hirsel}" sdk ts . --target wasm32-unknown-unknown \
     --entry hirsel.ai/fleet/sailing@1/sailing/can_moor \
     --entry hirsel.ai/fleet/sailing@1/sailing/slot \
     --entry hirsel.ai/fleet/sailing@1/sailing/steer_to \
+    --entry hirsel.ai/fleet/sailing@1/browser/jitter_us \
     --output ../web/net/sailing

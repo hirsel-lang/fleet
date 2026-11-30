@@ -1,6 +1,6 @@
 // Fleet harbour view: plain WebGL2, no libraries. See README.md for the contract.
 import {
-  clamp, lerp, lerpAngle, smooth, perspective, lookAt, mul, invert, transformPoint,
+  clamp, lerp, smooth, perspective, lookAt, mul, invert, transformPoint,
   rotY, add, sub, normalize, cross, dot, hexRgb, hashString, rng,
 } from './math.js';
 import { program, celVao, instanceAttrs, dynamicBuffer } from './gl.js';
@@ -197,7 +197,7 @@ export function createHarbourView(canvas, opts = {}) {
   const ships = new Map();
   let wind = { dir: 0, speed: 6 };
   let timeOfDay = 0;
-  let lastFrameAt = 0, frameDt = 100;
+  let lastFrameAt;
   const intentCbs = new Set(), focusCbs = new Set();
   const emit = (it) => { for (const cb of intentCbs) cb(it); };
 
@@ -206,7 +206,7 @@ export function createHarbourView(canvas, opts = {}) {
     if (!st) {
       const hue = hashString(String(s.owner ?? s.id)) % HUES.length;
       st = {
-        id: s.id, x: s.x, z: s.z, heading: s.heading, from: { x: s.x, z: s.z, heading: s.heading },
+        id: s.id, x: s.x, z: s.z, heading: s.heading,
         vx: 0, vz: 0, billow: 0.5, pose: 0, swing: 0, luff: 0, awa: Math.PI, wstr: 0.5, heel: 0,
         hue: HUES[hue], pattern: hue % 4, y: 0, roll: 0, pitch: 0, data: s,
       };
@@ -215,9 +215,8 @@ export function createHarbourView(canvas, opts = {}) {
     return st;
   }
 
-  function applyFrame(frame) {
-    const now = performance.now();
-    frameDt = lastFrameAt ? clamp(now - lastFrameAt, 33, 400) : 100;
+  function applyFrame(frame, now = performance.now()) {
+    const dt = lastFrameAt == null ? 0 : (now - lastFrameAt) / 1000;
     lastFrameAt = now;
     if (frame.wind) wind = frame.wind;
     if (typeof frame.timeOfDay === 'number') timeOfDay = frame.timeOfDay;
@@ -225,10 +224,17 @@ export function createHarbourView(canvas, opts = {}) {
     for (const s of frame.ships || []) {
       const st = shipState(s);
       seen.add(s.id);
-      const dts = frameDt / 1000;
-      const nvx = (s.x - st.data.x) / dts, nvz = (s.z - st.data.z) / dts;
-      if (st.data !== s && Math.hypot(nvx, nvz) < 40) { st.vx = lerp(st.vx, nvx, 0.5); st.vz = lerp(st.vz, nvz, 0.5); }
-      st.from = { x: st.x, z: st.z, heading: st.heading };
+      if (dt > 0) {
+        const vx = (s.x - st.x) / dt, vz = (s.z - st.z) / dt;
+        if (Math.hypot(vx, vz) < 40) {
+          const k = 1 - Math.exp(-Math.LN2 * dt / .1);
+          st.vx = lerp(st.vx, vx, k);
+          st.vz = lerp(st.vz, vz, k);
+        }
+      }
+      st.x = s.x;
+      st.z = s.z;
+      st.heading = s.heading;
       st.data = s;
     }
     for (const id of [...ships.keys()]) if (!seen.has(id)) ships.delete(id);
@@ -461,13 +467,9 @@ export function createHarbourView(canvas, opts = {}) {
 
   // ---- per-frame ship dynamics ----
   function stepShips(dt, now, dirs) {
-    const a = clamp((now - lastFrameAt) / frameDt, 0, 1);
     const wv = [Math.sin(wind.dir) * wind.speed, Math.cos(wind.dir) * wind.speed];
     for (const st of ships.values()) {
       const s = st.data;
-      st.x = lerp(st.from.x, s.x, a);
-      st.z = lerp(st.from.z, s.z, a);
-      st.heading = lerpAngle(st.from.heading, s.heading, a);
       // Apparent wind in the hull frame (direction it blows toward).
       const ax = wv[0] - st.vx, az = wv[1] - st.vz;
       const lx = ax * Math.cos(st.heading) - az * Math.sin(st.heading);
@@ -538,7 +540,7 @@ export function createHarbourView(canvas, opts = {}) {
   function render(now) {
     raf = requestAnimationFrame(render);
     const t0 = performance.now();
-    const dt = clamp((now - last) / 1000, 0, 0.1);
+    const dt = Math.max(0, (now - last) / 1000);
     last = now;
     const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr);
     const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
@@ -547,7 +549,9 @@ export function createHarbourView(canvas, opts = {}) {
     if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
     cam.aspect = W / Math.max(1, H);
 
-    controls.update();
+    const frame = opts.sampleFrame?.(now);
+    if (frame) applyFrame(frame, now);
+    controls.update(dt);
     const pal = paletteAt(timeOfDay);
     const dirs = waveDirs();
     stepShips(dt, now, dirs);

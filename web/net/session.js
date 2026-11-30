@@ -94,18 +94,19 @@ export class HarbourSession {
     }
   }
 
-  poll(link) {
+  poll(link, delay = 100) {
     link.timer = setTimeout(async () => {
+      const sentAt = performance.now();
       try {
         await this.request(link, { Snapshot: link.generation });
-        if (this.link === link) this.poll(link);
+        if (this.link === link) this.poll(link, Math.max(0, 100 - (performance.now() - sentAt)));
       } catch (error) {
         if (this.link === link) {
           this.detach();
           this.onError?.(error);
         }
       }
-    }, 100);
+    }, delay);
   }
 
   async request(link, packet, resync = false) {
@@ -116,8 +117,7 @@ export class HarbourSession {
     }
     const accepted = BigInt(frame.accepted);
     if (accepted > link.sequence) link.sequence = accepted;
-    if (resync && BigInt(frame.tick) >= BigInt(this.prediction.current.tick)) this.prediction.reset();
-    this.prediction.correct(frame);
+    this.prediction.correct(frame, performance.now(), resync);
     if (this.prediction.current === frame) this.onFrame?.(frame);
     return frame;
   }
@@ -125,10 +125,11 @@ export class HarbourSession {
   async intent(action) {
     const link = this.link;
     if (!link?.generation) throw new Error('Harbour disconnected');
-    const previous = link.commands || Promise.resolve();
+    const previous = link.commands;
     let done;
-    link.commands = new Promise(resolve => { done = resolve; });
-    await previous;
+    const command = new Promise(resolve => { done = resolve; });
+    link.commands = command;
+    if (previous) await previous;
     if (this.link !== link) { done(); throw new Error('Retired harbour session'); }
     const sequence = ++link.sequence;
 
@@ -136,9 +137,10 @@ export class HarbourSession {
       if (action.Steer) this.prediction.helm(sequence, action.Steer);
       return await this.request(link, { Intent: [link.generation, String(sequence), action] });
     } catch (error) {
-      if (this.link === link) this.prediction.pending = this.prediction.pending.filter(input => input.sequence !== sequence);
+      if (this.link === link) this.prediction.reject(sequence);
       throw error;
     } finally {
+      if (link.commands === command) link.commands = null;
       done();
     }
   }

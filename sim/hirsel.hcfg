@@ -3,7 +3,21 @@ pkg_v1.Package(
     version: "1.0.0",
     charge: ChargeV1,
     sources: [("sailing.hirsel", "sailing"), ("browser.hirsel", "browser")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("rtp_jitter", Published(
+            package: "hirsel.ai/rtp_jitter",
+            major: 1,
+            root: "sha256:e51c747deee60800ee55eacacff6e38969eda9c866aea70f53554a430d685803",
+            locator: Git(
+                url: "https://github.com/hirsel-lang/realtime",
+                rev: "2201f49212d8bc2e23e7110467f2b2ab849ddb35",
+                reference: None,
+                dir: Some("rtp_jitter"),
+            ),
+            authority: [],
+        )),
+    ],
     tests: Some(Tests(sources: [("sailing_law.hirsel", "sailing")], root_limit: Some(67108864),
         grants: [], runs: [])),
 )

@@ -34,11 +34,20 @@ async page => page.evaluate(async () => {
   if (view.frame(171).ships[0].x !== 40) throw new Error('unacknowledged anchor drifted');
   const next = { ...first, tick: '13', fleet: [ship(1, 41000), ship(2, 81000)] };
   view.correct(next, 200);
-  const middle = view.frame(250);
-  if (middle.ships[0].x !== 41 || middle.ships[1].x !== 80.5) {
-    throw new Error('replay or peer interpolation lost the correction');
+  if (view.frame(200).ships[0].x !== 40) throw new Error('correction snapped at receipt');
+  // Replayed anchor stays engaged while the visible position settles on 41 m.
+  for (let i = 1; i <= 8; i++) {
+    view.correct({ ...next, tick: String(13 + 3 * i), fleet: [ship(1, 41000), ship(2, 81000 + i * 1000)] },
+      200 + 100 * i);
   }
-  view.correct({ ...next, tick: '16', accepted: '1' }, 300);
-  if (view.frame(350).ships[0].x <= 41) throw new Error('acknowledged anchor was replayed');
+  const atStart = view.frame(1000).ships;
+  const later = view.frame(1050).ships;
+  if (Math.abs(later[0].x - 41) > .01 || !later[0].anchored ||
+      !(later[1].x > atStart[1].x && later[1].x < 89)) {
+    throw new Error('anchor replay or buffered peer interpolation lost the correction');
+  }
+  view.correct({ ...next, tick: '40', accepted: '1' }, 1100);
+  const released = view.frame(1250).ships[0];
+  if (released.anchored || released.x <= 41) throw new Error('acknowledged anchor was replayed');
   return 'Predicted anchor, authoritative correction, replay, acknowledgement and peer interpolation passed';
 })
