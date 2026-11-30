@@ -5,6 +5,7 @@ type BrowserSite: send {
     origin: String,
     media: Sender[media.seats.Call],
     boats: Sender[BoatCall],
+    accounts: Option[AccountSite],
 }
 
 fn mount_media(mut routes: std.router.Builder[Harbour]) {

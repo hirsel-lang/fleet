@@ -134,9 +134,18 @@ pkg fn object(status: u16, take body: Bytes, expected: u16) -> Result[String, Er
         if let Ok(text) = string.from_utf8(take body) {
             region r {
                 if let Ok(doc) = std.json.parse(r, text) {
-                    if let Ok(code) = read_text(doc, "error") {
+                    // OAuth errors carry text in "error"; Boat API envelopes carry "code".
+                    let found = match read_text(doc, "error") {
+                        Ok(take c) => Some(take c),
+                        Error(_) => match read_text(doc, "code") {
+                            Ok(take c) => Some(take c),
+                            Error(_) => None,
+                        },
+                    }
+                    if let Some(code) = view found {
                         for known in["invalid_client", "invalid_grant", "idempotency_in_progress",
-                            "idempotency_key_reused", "org_required", "scope_forbidden"] {
+                            "idempotency_key_reused", "org_required", "scope_forbidden", "insufficient_scope",
+                            "not_found", "sandbox_not_found", "rate_limited", "quota_exceeded"] {
                             if code == known {
                                 reason = Some(string.from(known))
                                 break
@@ -373,5 +382,161 @@ pub fn identity(p: Provider, token: Bytes) -> Result[Identity, Error] waits {
             },
         }
         Ok(Identity(id: take id, preferred_name: take preferred_name))
+    }
+}
+
+pub type Sandbox: codec + send {
+    id: String,
+    name: String,
+    state: String,
+    intent: Option[String],
+}
+
+pub type Page: codec + send {
+    sandboxes: List[Sandbox],
+    next: Option[String],
+}
+
+pub type Created: codec + send = Ready(String) | InProgress | Later(u64)
+
+pub type Deletion: codec + send = Deleting(String) | Gone
+
+pub type Progress: codec + send = Pending | Completed
+
+fn org_url(p: Provider, path: String, org: String) -> Result[String, Error] {
+    let mut url = std.uri.builder(join(api_base(p), path)) ?=> |_| Config
+    std.uri.push_query(mut url, b"org", string.as_bytes(org)) ?=> |_| Config
+    Ok(std.uri.finish_builder(take url))
+}
+
+fn path_id(id: String) -> Result[String, Error] {
+    if string.byte_len(id) == 0 || string.byte_len(id) > 64 {
+        return Error(Response)
+    }
+    for byte in string.as_bytes(id) {
+        if !(int.is_ascii_alpha(byte) || int.is_ascii_digit(byte) || byte == b'_' || byte == b'-') {
+            return Error(Response)
+        }
+    }
+    Ok(clone(id))
+}
+
+fn sandbox_of(value: View[std.json.Json]) -> Result[Sandbox, Error] {
+    let id = path_id(read_text(value, "id")?)?
+    let name = match read_text(value, "name") {
+        Ok(take n) => take n,
+        Error(_) => string.from(""),
+    }
+    let intent = match field(value, "labels") {
+        Ok(labels) => match read_text(labels, "fleet.intent") {
+            Ok(take i) => Some(take i),
+            Error(_) => None,
+        },
+        Error(_) => None,
+    }
+    Ok(Sandbox(id: take id, name: take name, state: read_text(value, "state")?, intent: take intent))
+}
+
+
+/// Sends one create with the frozen body and Idempotency-Key. A replayed key returns the
+/// original sandbox; an in-flight key asks the caller to wait.
+pub fn create(p: Provider, token: Bytes, org: String, key: String, body: Bytes) -> Result[Created,
+    Error] waits {
+    let mut extra: List[std.http_client.Header] = list.new()
+    list.push(mut extra, header("Idempotency-Key", string.as_bytes(key)))
+    let url = org_url(p, "/sandboxes", org)?
+    let (status, take reply) = api(p, token, "POST", url, body, take extra)?
+    if status == 429 || status == 503 {
+        return Ok(Later(5000))
+    }
+    if status == 409 {
+        return match object(status, take reply, 202) {
+            Error(Refused(_, Some(code))) if code == "idempotency_in_progress" => Ok(InProgress),
+            Error(take e) => Error(take e),
+            Ok(_) => Error(Response),
+        }
+    }
+    let ok = if status == 200 {
+        200u16
+    } else {
+        202u16
+    }
+    let text = object(status, take reply, ok)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let Sandbox(id: take id, name: _, state: _, intent: _) = sandbox_of(field(value,
+            "sandbox")?)?
+        Ok(Ready(take id))
+    }
+}
+
+pub fn sandboxes(p: Provider, token: Bytes, org: String, cursor: Option[String]) -> Result[Page,
+    Error] waits {
+    let mut url = std.uri.builder(join(api_base(p), "/sandboxes")) ?=> |_| Config
+    std.uri.push_query(mut url, b"org", string.as_bytes(org)) ?=> |_| Config
+    std.uri.push_query(mut url, b"limit", b"50") ?=> |_| Config
+    if let Some(c) = view cursor {
+        std.uri.push_query(mut url, b"cursor", string.as_bytes(c)) ?=> |_| Config
+    }
+    let (status, take reply) = api(p, token, "GET", std.uri.finish_builder(take url), b"",
+        list.new())?
+    let text = object(status, take reply, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let Arr(items) = field(value, "sandboxes")? else {
+            return Error(Response)
+        }
+        let mut out: List[Sandbox] = list.new()
+        for item in items {
+            list.push(mut out, sandbox_of(item)?)
+            if list.len(out) >= 200 {
+                break
+            }
+        }
+        let next = match field(value, "pageInfo") {
+            Ok(info) => match read_text(info, "nextCursor") {
+                Ok(take c) if c != "" => Some(take c),
+                _ => None,
+            },
+            Error(_) => None,
+        }
+        Ok(Page(sandboxes: take out, next: take next))
+    }
+}
+
+pub fn delete(p: Provider, token: Bytes, org: String, id: String) -> Result[Deletion, Error] waits {
+    let target = path_id(id)?
+    let mut extra: List[std.http_client.Header] = list.new()
+    list.push(mut extra, header("X-Ascii-Confirm-Delete", string.as_bytes(target)))
+    let url = org_url(p, join("/sandboxes/", target), org)?
+    let (status, take reply) = api(p, token, "DELETE", url, b"", take extra)?
+    if status == 404 {
+        return Ok(Gone)
+    }
+    let ok = if status == 200 {
+        200u16
+    } else {
+        202u16
+    }
+    let text = object(status, take reply, ok)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let op = field(value, "operation")?
+        Ok(Deleting(path_id(read_text(op, "id")?)?))
+    }
+}
+
+pub fn operation(p: Provider, token: Bytes, org: String, id: String) -> Result[Progress,
+    Error] waits {
+    let url = org_url(p, join("/deletion-operations/", path_id(id)?), org)?
+    let (status, take reply) = api(p, token, "GET", url, b"", list.new())?
+    let text = object(status, take reply, 200)?
+    region r {
+        let value = std.json.parse(r, text) ?=> |_| Response
+        let op = field(value, "operation")?
+        if read_text(op, "status")? == "completed" {
+            return Ok(Completed)
+        }
+        Ok(Pending)
     }
 }

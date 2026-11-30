@@ -98,6 +98,8 @@ pub type Grant: codec + send {
     rotation: Rotation,
     standing: Standing,
     revoke_pending: bool,
+    retry_at: u64,
+    fence: u64,
     revoke_attempts: u64,
 }
 

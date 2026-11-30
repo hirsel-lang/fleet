@@ -1,0 +1,873 @@
+// Private Boat account authority. Only the gateway's service subject can run
+// these recovered transactions. Arguments hold digests and wrapped token bytes,
+// never a cookie, CSRF token, verifier or provider token in clear.
+const SESSION_MS: u64 = 86400000
+
+const CEREMONY_MS: u64 = 300000
+
+const INACTIVE_MS: u64 = 86400000
+
+const REFRESH_EARLY_MS: u64 = 120000
+
+const REPLAY_CUTOFF_MS: u64 = 45000
+
+const CREATE_HORIZON_MS: u64 = 82800000
+
+const NAME_PREFIX: String = "Captain"
+
+pub type Fault: codec + send = Forbidden | Unauthorized | Missing | Stale | Busy | Expired
+    | Conflict | Storage | Invalid | NameTaken
+
+pub type Credential: codec + send {
+    id: String,
+    digest: Bytes,
+}
+
+pub type Fresh: codec + send {
+    id: String,
+    digest: Bytes,
+    csrf: Bytes,
+}
+
+pub type Step: codec + send = Issued | Created(String) | Retry(u64, String) | Delete
+    | Accepted(String) | Released | Hold(String)
+
+pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Look(Credential) | Touch(Credential)
+    | Begin(Credential, Bytes, Bytes, String, berths.Endpoints)
+    | Consume(Credential, Bytes, Option[String])
+    | Stage(Bytes, berths.Staged) | Accept(Bytes, String, Option[String], Fresh) | Fail(Bytes)
+    | Disconnect(Credential, Fresh) | Attach(Credential, String, String, u64)
+    | Create(Credential, String, Option[String], String, String, Bytes, u64) | Due(u64)
+    | Load(String) | RefreshBegin(String, u64) | RefreshDone(String, u64, berths.Staged)
+    | Consent(String, u64) | Expire(String) | Advance(String, String, Step) | Revoked(String, bool)
+    | Pair(String, String, Bytes, u64) | Guest(Bytes)
+
+pub type View: codec + send {
+    subject: Bytes,
+    csrf: Bytes,
+    device: Option[Bytes],
+    user: Option[String],
+    name: Option[String],
+    ship: Option[u32],
+    generation: Option[u64],
+    scopes: List[String],
+    standing: Option[berths.Standing],
+    phase: Option[berths.BindingPhase],
+    provenance: Option[berths.Provenance],
+    org: Option[String],
+    target: Option[String],
+    cleanup: Option[String],
+    fence: u64,
+    epoch: u64,
+    expires_at: u64,
+}
+
+pub type Exchange: codec + send {
+    verifier: Bytes,
+    redirect: String,
+    endpoints: berths.Endpoints,
+}
+
+pub type Work: codec + send {
+    now: u64,
+    grant: Option[berths.Grant],
+    binding: Option[berths.Binding],
+}
+
+pub type Paired: codec + send {
+    ship: u32,
+    captain: Bytes,
+    publication: berths.Publication,
+}
+
+pub type Reply: codec + send = Viewed(View) | Done | Started(Exchange) | Users(List[String])
+    | Loaded(Work) | Rotating(berths.Grant) | Publication(Paired)
+
+// Phase tags let a caller test a row's state and then rewrite that row.
+fn bphase(p: berths.BindingPhase) -> u8 {
+    match view p {
+        Planned => 0,
+        Issued => 1,
+        Bound => 2,
+        Retiring => 3,
+        Deleting => 4,
+        Unresolved(_) => 5,
+    }
+}
+
+fn cphase(p: berths.CeremonyPhase) -> u8 {
+    match view p {
+        Open => 0,
+        Exchanging => 1,
+        Staged(_) => 2,
+        Finished => 3,
+        Refused => 4,
+    }
+}
+
+fn staged_of(p: berths.CeremonyPhase) -> Result[berths.Staged, Fault] {
+    match view p {
+        Staged(s) => Ok(clone(s)),
+        _ => Error(Stale),
+    }
+}
+
+fn standing(p: berths.Standing) -> u8 {
+    match view p {
+        Active => 0,
+        NeedsConsent => 1,
+        Disconnected => 2,
+    }
+}
+
+fn owned(p: berths.Provenance) -> bool {
+    match view p {
+        Owned => true,
+        Borrowed => false,
+    }
+}
+
+fn refreshing(r: berths.Rotation) -> Option[(u64, u64)] {
+    match view r {
+        Idle => None,
+        Refreshing(attempt, first) => Some((attempt, first)),
+    }
+}
+
+fn now(mut tx: store.Tx) -> u64 {
+    store.info(mut tx).at
+}
+
+pub fn captain_subject(user: String) -> Bytes {
+    let mut raw = std.http.copy_bytes(b"fleet.boat.user\x00")
+    list.append(mut raw, string.as_bytes(user))
+    let digest = std.sha256.hash(raw)
+    let mut fingerprint: Bytes = list.with_capacity(32)
+    for byte in digest {
+        list.push(mut fingerprint, byte)
+    }
+    let mut subject = std.http.copy_bytes(b"boat/")
+    std.base64.encode(fingerprint, mut subject)
+    take subject
+}
+
+fn has(scopes: List[String], wanted: String) -> bool {
+    for scope in scopes {
+        if scope == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn target_key(org: String, id: String) -> Bytes {
+    let mut key = std.http.copy_bytes(string.as_bytes(org))
+    list.push(mut key, 0u8)
+    list.append(mut key, string.as_bytes(id))
+    take key
+}
+
+fn fresh_session(mut tx: store.Tx, t: berths.Private, f: Fresh, subject: Bytes, device: Option[
+    Bytes], user: Option[String], fence: u64, at: u64) -> Result[berths.Session, Fault] {
+    if string.byte_len(f.id) != 22 || list.len(f.digest) != 32 || list.len(f.csrf) != 32 {
+        return Error(Invalid)
+    }
+    if let Some(_) = store.fetch(tx, t.sessions, f.id) ?=> |_| Storage {
+        return Error(Conflict)
+    }
+    let row = berths.Session(digest: clone(f.digest), csrf: clone(f.csrf), subject: clone(subject),
+        device: clone(device), user: clone(user), epoch: fence, expires_at: at + SESSION_MS)
+    store.put(mut tx, t.sessions, f.id, row) ?=> |_| Storage
+    Ok(row)
+}
+
+// A signed-in session stays valid only while its grant keeps the same fence.
+fn session(tx: store.Tx, t: berths.Private, c: Credential, at: u64) -> Result[berths.Session,
+    Fault] {
+    let Some(row) = store.fetch(tx, t.sessions, c.id) ?=> |_| Storage else {
+        return Error(Unauthorized)
+    }
+    if list.len(c.digest) != 32 || !std.hmac.equal(row.digest, c.digest) || at >= row.expires_at {
+        return Error(Unauthorized)
+    }
+    if let Some(user) = view row.user {
+        let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+            return Error(Unauthorized)
+        }
+        if grant.fence != row.epoch {
+            return Error(Unauthorized)
+        }
+    }
+    Ok(row)
+}
+
+fn retire(mut tx: store.Tx, t: berths.Private, id: String) -> Result[(), Fault] {
+    if let Some(take row) = store.fetch(tx, t.sessions, id) ?=> |_| Storage {
+        let mut ended = take row
+        ended.expires_at = 0
+        store.put(mut tx, t.sessions, id, ended) ?=> |_| Storage
+    }
+    Ok(())
+}
+
+fn view_of(tx: store.Tx, tables: berths.Tables, row: berths.Session) -> Result[View, Fault] {
+    let t = view tables.account
+    let mut out = View(subject: clone(row.subject), csrf: clone(row.csrf), device: clone(row.device),
+        user: clone(row.user), name: None, ship: None, generation: None, scopes: list.new(),
+        standing: None, phase: None, provenance: None, org: None, target: None, cleanup: None,
+        fence: row.epoch, epoch: 0, expires_at: row.expires_at)
+    if let Some(owner) = store.fetch(tx, tables.captains, row.subject) ?=> |_| Storage {
+        out.name = Some(clone(owner.name))
+        out.ship = Some(owner.ship)
+        out.generation = Some(owner.generation)
+    }
+    if let Some(user) = view row.user {
+        if let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage {
+            out.scopes = clone(grant.scopes)
+            out.standing = Some(clone(grant.standing))
+            out.org = clone(grant.org)
+            out.epoch = grant.epoch
+        }
+        if let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
+            out.phase = Some(clone(binding.phase))
+            out.provenance = Some(clone(binding.provenance))
+            out.target = clone(binding.target)
+            out.cleanup = match view binding.phase {
+                Unresolved(reason) => Some(clone(reason)),
+                Retiring => Some(string.from("pending")),
+                Deleting => Some(string.from("deleting")),
+                _ => None,
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn next_due(grant: Option[berths.Grant], binding: Option[berths.Binding], at: u64) -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut consider = scoped fn(when: u64) {
+        best = match best {
+            Some(b) if b <= when => Some(b),
+            _ => Some(when),
+        }
+    }
+    if let Some(g) = view grant {
+        match view g.standing {
+            Active => {
+                match view g.rotation {
+                    Refreshing(_, _) => consider(at),
+                    Idle => {
+                        consider(int.saturating_sub(g.access_expires, REFRESH_EARLY_MS))
+                        consider(g.fleet_expires)
+                    },
+                }
+            },
+            _ => {},
+        }
+        if g.revoke_pending {
+            consider(g.retry_at)
+        }
+    }
+    if let Some(b) = view binding {
+        match view b.phase {
+            Planned => consider(b.next_attempt),
+            Issued => consider(b.next_attempt),
+            Retiring => consider(b.next_attempt),
+            Deleting => consider(b.next_attempt),
+            _ => {},
+        }
+    }
+    best
+}
+
+// The due index is derived from grant and binding state after every change.
+fn reschedule(mut tx: store.Tx, t: berths.Private, user: String) -> Result[(), Fault] {
+    let at = now(mut tx)
+    let mut stale: List[berths.Due] = list.new()
+    {
+        let mut rows = store.range(tx, t.due, Unbounded, Unbounded) ?=> |_| Storage
+        while let Some((key, _)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+            if key.user == user {
+                list.push(mut stale, clone(key))
+            }
+        }
+    }
+    for key in stale {
+        let _ = store.delete(mut tx, t.due, key) ?=> |_| Storage
+    }
+    let grant = store.fetch(tx, t.grants, user) ?=> |_| Storage
+    let binding = store.fetch(tx, t.bindings, user) ?=> |_| Storage
+    if let Some(when) = next_due(grant, binding, at) {
+        store.put(mut tx, t.due, berths.Due(at: when, user: clone(user)), true) ?=> |_| Storage
+    }
+    Ok(())
+}
+
+fn ceremony(tx: store.Tx, t: berths.Private, state: Bytes) -> Result[berths.Ceremony, Fault] {
+    let Some(row) = store.fetch(tx, t.ceremonies, state) ?=> |_| Storage else {
+        return Error(Missing)
+    }
+    Ok(row)
+}
+
+fn fence_all(mut tx: store.Tx, t: berths.Private, user: String, at: u64) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+        return Ok(())
+    }
+    let mut grant = take found
+    grant.fence += 1
+    grant.standing = Disconnected
+    grant.revoke_pending = true
+    grant.retry_at = at
+    store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+    if let Some(take found_binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
+        let mut binding = take found_binding
+        match bphase(binding.phase) {
+            0 => {
+                // Never sent: cancel without any provider effect.
+                let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
+            },
+            1 => {
+                binding.phase = Unresolved(string.from("create outcome unknown at disconnect"))
+                store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+            },
+            2 => {
+                binding.phase = Retiring
+                binding.next_attempt = at
+                store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+            },
+            _ => {},
+        }
+    }
+    let mut ships: List[u32] = list.new()
+    {
+        let mut rows = store.range(tx, t.publications, Unbounded, Unbounded) ?=> |_| Storage
+        while let Some((ship, row)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+            if row.user == user {
+                list.push(mut ships, ship)
+            }
+        }
+    }
+    for ship in ships {
+        let _ = store.delete(mut tx, t.publications, ship) ?=> |_| Storage
+    }
+    Ok(())
+}
+
+pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take op: Op) ->
+    Result[Reply, Fault] {
+    if !berths.gateway(caller) {
+        return Error(Forbidden)
+    }
+    let t = view tables.account
+    let at = now(mut tx)
+    match take op {
+        Visit(take f, take device) => {
+            let subject: Bytes = match view device {
+                Some(d) => clone(d),
+                None => list.new(),
+            }
+            let row = fresh_session(mut tx, t, f, subject, take device, None, 0, at)?
+            Ok(Viewed(view_of(tx, tables, row)?))
+        },
+        Look(take c) => Ok(Viewed(view_of(tx, tables, session(tx, t, c, at)?)?)),
+        Touch(take c) => {
+            let row = session(tx, t, c, at)?
+            if let Some(user) = view row.user {
+                if let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage {
+                    let mut grant = take found
+                    grant.fleet_expires = at + INACTIVE_MS
+                    store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+                    reschedule(mut tx, t, user)?
+                }
+            }
+            Ok(Done)
+        },
+        Begin(take c, take state, take verifier, take redirect, take endpoints) => {
+            let _ = session(tx, t, c, at)?
+            if list.len(state) != 32 || list.len(verifier) == 0 {
+                return Error(Invalid)
+            }
+            if let Some(_) = store.fetch(tx, t.ceremonies, state) ?=> |_| Storage {
+                return Error(Conflict)
+            }
+            let row = berths.Ceremony(session: clone(c.id), verifier: take verifier,
+                redirect: take redirect, endpoints: take endpoints, starts_at: at,
+                expires_at: at + CEREMONY_MS, attempt: at, phase: Open)
+            store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+            Ok(Done)
+        },
+        Consume(take c, take state, take issuer) => {
+            // The ceremony is spent by any attempt, valid or not.
+            let mut row = ceremony(tx, t, state)?
+            let browser = session(tx, t, c, at)
+            let open = cphase(row.phase) == 0
+            if open {
+                row.phase = Refused
+            }
+            let Ok(_) = view browser else {
+                store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+                return Error(Unauthorized)
+            }
+            let issuer_ok = match view issuer {
+                Some(i) => i == row.endpoints.issuer,
+                None => true,
+            }
+            if !open || row.session != c.id || at >= row.expires_at || !issuer_ok {
+                store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+                return Error(Stale)
+            }
+            row.phase = Exchanging
+            store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+            Ok(Started(Exchange(verifier: clone(row.verifier), redirect: clone(row.redirect),
+                endpoints: clone(row.endpoints))))
+        },
+        Stage(take state, take staged) => {
+            let mut row = ceremony(tx, t, state)?
+            if cphase(row.phase) != 1 {
+                return Error(Stale)
+            }
+            row.phase = Staged(take staged)
+            store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+            Ok(Done)
+        },
+        Fail(take state) => {
+            let mut row = ceremony(tx, t, state)?
+            row.phase = Refused
+            store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+            Ok(Done)
+        },
+        Accept(take state, take user, take preferred, take f) => {
+            let mut row = ceremony(tx, t, state)?
+            let tokens = staged_of(row.phase)?
+            if user == "" || string.byte_len(user) > 512 {
+                return Error(Invalid)
+            }
+            let subject = captain_subject(user)
+            let old = store.fetch(tx, t.sessions, row.session) ?=> |_| Storage
+            let device: Option[Bytes] = match view old {
+                Some(s) => clone(s.device),
+                None => None,
+            }
+            let account = match store.fetch(tx, t.accounts, user) ?=> |_| Storage {
+                Some(take existing) => {
+                    if existing.ceremony > row.attempt {
+                        // A newer ceremony already identified this account.
+                        row.phase = Refused
+                        store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+                        return Error(Stale)
+                    }
+                    let mut updated = take existing
+                    updated.ceremony = row.attempt
+                    take updated
+                },
+                None => {
+                    let owner = berths.enlist(mut tx, tables, None, clone(preferred),
+                        NAME_PREFIX) ?=> |problem| match problem {
+                        NameTaken => NameTaken,
+                        Storage => Storage,
+                        _ => Invalid,
+                    }
+                    store.put(mut tx, tables.captains, subject, owner) ?=> |_| Storage
+                    berths.Account(captain: clone(subject), ship: owner.ship,
+                        preferred: clone(preferred), next_operation: 1, ceremony: row.attempt)
+                },
+            }
+            store.put(mut tx, t.accounts, user, account) ?=> |_| Storage
+            let (fence, epoch, version) = match store.fetch(tx, t.grants, user) ?=> |_| Storage {
+                Some(previous) => (previous.fence, previous.epoch + 1, previous.version + 1),
+                None => (0u64, 1u64, 1u64),
+            }
+            // A re-consent after disconnect still owes cleanup; keep that obligation.
+            let (revoke_pending, retry_at) = match store.fetch(tx, t.grants, user) ?=> |_| Storage {
+                Some(previous) => (false, previous.retry_at),
+                None => (false, 0u64),
+            }
+            let grant = berths.Grant(endpoints: clone(row.endpoints), scopes: clone(tokens.scopes),
+                org: None, environment: None, epoch, version, access: clone(tokens.access),
+                refresh: clone(tokens.refresh), access_expires: at + tokens.lifetime_ms,
+                fleet_expires: at + INACTIVE_MS, rotation: Idle, standing: Active, revoke_pending,
+                retry_at, fence, revoke_attempts: 0)
+            store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+            retire(mut tx, t, row.session)?
+            let session_row = fresh_session(mut tx, t, f, subject, device, Some(clone(user)), fence,
+                at)?
+            row.phase = Finished
+            store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Viewed(view_of(tx, tables, session_row)?))
+        },
+        Disconnect(take c, take f) => {
+            let row = session(tx, t, c, at)?
+            retire(mut tx, t, c.id)?
+            if let Some(user) = view row.user {
+                fence_all(mut tx, t, user, at)?
+                reschedule(mut tx, t, user)?
+            }
+            let subject: Bytes = match view row.device {
+                Some(d) => clone(d),
+                None => list.new(),
+            }
+            let next = fresh_session(mut tx, t, f, subject, clone(row.device), None, 0, at)?
+            Ok(Viewed(view_of(tx, tables, next)?))
+        },
+        Attach(take c, take org, take id, epoch) => {
+            let row = session(tx, t, c, at)?
+            let Some(user) = view row.user else {
+                return Error(Unauthorized)
+            }
+            let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Unauthorized)
+            }
+            if grant.epoch != epoch {
+                return Error(Stale)
+            }
+            if !has(grant.scopes, "sandbox.read") || !has(grant.scopes, "desktop") || !has(
+                grant.scopes, "exec") {
+                return Error(Forbidden)
+            }
+            if let Some(_) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
+                return Error(Busy)
+            }
+            let key = target_key(org, id)
+            if let Some(_) = store.fetch(tx, t.targets, key) ?=> |_| Storage {
+                return Error(Conflict)
+            }
+            store.put(mut tx, t.targets, key, clone(user)) ?=> |_| Storage
+            let binding = berths.Binding(phase: Bound, intent: string.from(""), provenance: Borrowed,
+                org: take org, environment: None, body: list.new(), key: string.from(""),
+                target: Some(take id), epoch, created_at: at, deadline: 0, operation: None,
+                next_attempt: 0, attempts: 0, error: None)
+            store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Viewed(view_of(tx, tables, row)?))
+        },
+        Create(take c, take org, take environment, take intent, take key, take body, epoch) => {
+            let row = session(tx, t, c, at)?
+            let Some(user) = view row.user else {
+                return Error(Unauthorized)
+            }
+            let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Unauthorized)
+            }
+            if let Some(_) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
+                // Concurrent tabs observe the existing intent.
+                return Ok(Viewed(view_of(tx, tables, row)?))
+            }
+            if grant.epoch != epoch {
+                return Error(Stale)
+            }
+            for wanted in["sandbox.create", "sandbox.delete-own", "sandbox.read", "desktop", "exec"] {
+                if !has(grant.scopes, wanted) {
+                    return Error(Forbidden)
+                }
+            }
+            if string.byte_len(intent) < 16 || string.byte_len(key) < 32 || list.len(body) == 0 ||
+                list.len(body) > 4096 {
+                return Error(Invalid)
+            }
+            let binding = berths.Binding(phase: Planned, intent: take intent, provenance: Owned,
+                org: take org, environment: take environment, body: take body, key: take key,
+                target: None, epoch, created_at: at, deadline: at + CREATE_HORIZON_MS,
+                operation: None, next_attempt: at, attempts: 0, error: None)
+            store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Viewed(view_of(tx, tables, row)?))
+        },
+        Due(limit) => {
+            let mut users: List[String] = list.new()
+            let mut rows = store.range(tx, t.due, Unbounded, Unbounded) ?=> |_| Storage
+            while let Some((key, _)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+                if key.at > at || list.len(users) >= limit {
+                    break
+                }
+                let mut seen = false
+                for u in users {
+                    if u == key.user {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    list.push(mut users, clone(key.user))
+                }
+            }
+            Ok(Users(take users))
+        },
+        Load(take user) => {
+            let grant = store.fetch(tx, t.grants, user) ?=> |_| Storage
+            let binding = store.fetch(tx, t.bindings, user) ?=> |_| Storage
+            Ok(Loaded(Work(now: at, grant, binding)))
+        },
+        RefreshBegin(take user, version) => {
+            let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let mut grant = take found
+            if grant.version != version {
+                return Error(Stale)
+            }
+            // Cleanup after disconnect or expiry still refreshes; missing consent never does.
+            if standing(grant.standing) == 1 {
+                return Error(Expired)
+            }
+            match refreshing(grant.rotation) {
+                None => {
+                    grant.rotation = Refreshing(1, at)
+                },
+                Some((attempt, first)) => {
+                    // Only an identical retry inside the local cutoff may follow.
+                    if at < first || at - first >= REPLAY_CUTOFF_MS {
+                        grant.rotation = Idle
+                        grant.standing = NeedsConsent
+                        store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+                        reschedule(mut tx, t, user)?
+                        return Error(Expired)
+                    }
+                    grant.rotation = Refreshing(attempt + 1, first)
+                },
+            }
+            store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+            Ok(Rotating(grant))
+        },
+        RefreshDone(take user, version, take staged) => {
+            let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let mut grant = take found
+            if refreshing(grant.rotation) == None {
+                return Error(Stale)
+            }
+            if grant.version != version {
+                return Error(Stale)
+            }
+            let reduced = list.len(staged.scopes) < list.len(grant.scopes)
+            grant.access = clone(staged.access)
+            grant.refresh = clone(staged.refresh)
+            grant.access_expires = at + staged.lifetime_ms
+            grant.scopes = clone(staged.scopes)
+            grant.version += 1
+            grant.rotation = Idle
+            if reduced {
+                grant.epoch += 1
+                let mut ships: List[u32] = list.new()
+                {
+                    let mut rows = store.range(tx, t.publications, Unbounded, Unbounded) ?=> |_| Storage
+                    while let Some((ship, row)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+                        if row.user == user {
+                            list.push(mut ships, ship)
+                        }
+                    }
+                }
+                for ship in ships {
+                    let _ = store.delete(mut tx, t.publications, ship) ?=> |_| Storage
+                }
+            }
+            store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Rotating(grant))
+        },
+        Consent(take user, version) => {
+            let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let mut grant = take found
+            if grant.version != version {
+                return Error(Stale)
+            }
+            grant.rotation = Idle
+            if standing(grant.standing) == 0 {
+                grant.standing = NeedsConsent
+            }
+            store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Done)
+        },
+        Expire(take user) => {
+            let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            if let Active = view grant.standing {
+                if at < grant.fleet_expires {
+                    return Error(Stale)
+                }
+            }
+            if standing(grant.standing) != 2 {
+                fence_all(mut tx, t, user, at)?
+            }
+            reschedule(mut tx, t, user)?
+            Ok(Done)
+        },
+        Advance(take user, take intent, take step) => {
+            let Some(take found) = store.fetch(tx, t.bindings, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let mut binding = take found
+            if binding.intent != intent {
+                return Error(Stale)
+            }
+            match take step {
+                Issued => {
+                    let phase = bphase(binding.phase)
+                    if phase == 1 {
+                        return Ok(Done)
+                    }
+                    if phase != 0 {
+                        return Error(Stale)
+                    }
+                    // Paid work never follows cancellation, expiry or missing consent.
+                    let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                        return Error(Forbidden)
+                    }
+                    let Active = view grant.standing else {
+                        return Error(Forbidden)
+                    }
+                    if grant.epoch != binding.epoch || !has(grant.scopes, "sandbox.create") ||
+                        !has(grant.scopes, "sandbox.delete-own") || at >= binding.deadline {
+                        return Error(Forbidden)
+                    }
+                    binding.phase = Issued
+                    binding.attempts += 1
+                },
+                Created(take id) => {
+                    if bphase(binding.phase) != 1 {
+                        return Error(Stale)
+                    }
+                    let key = target_key(binding.org, id)
+                    if let Some(owner) = store.fetch(tx, t.targets, key) ?=> |_| Storage {
+                        if owner != user {
+                            binding.phase = Unresolved(string.from("target claimed elsewhere"))
+                            store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+                            reschedule(mut tx, t, user)?
+                            return Error(Conflict)
+                        }
+                    }
+                    store.put(mut tx, t.targets, key, clone(user)) ?=> |_| Storage
+                    binding.target = Some(take id)
+                    binding.phase = Bound
+                    binding.error = None
+                },
+                Retry(when, take why) => {
+                    binding.next_attempt = when
+                    binding.error = Some(take why)
+                    if bphase(binding.phase) == 1 {
+                        if when >= binding.deadline {
+                            binding.phase = Unresolved(string.from("create replay horizon passed"))
+                        }
+                    }
+                },
+                Delete => {
+                    let phase = bphase(binding.phase)
+                    if phase == 4 {
+                        return Ok(Done)
+                    }
+                    if phase != 3 {
+                        return Error(Stale)
+                    }
+                    if !owned(binding.provenance) {
+                        return Error(Forbidden)
+                    }
+                    binding.phase = Deleting
+                    binding.attempts += 1
+                },
+                Accepted(take operation) => {
+                    if bphase(binding.phase) != 4 {
+                        return Error(Stale)
+                    }
+                    binding.operation = Some(take operation)
+                },
+                Released => {
+                    match bphase(binding.phase) {
+                        3 => {
+                            if owned(binding.provenance) {
+                                return Error(Forbidden)
+                            }
+                        },
+                        4 => {},
+                        _ => return Error(Stale),
+                    }
+                    if let Some(id) = view binding.target {
+                        let _ = store.delete(mut tx, t.targets, target_key(binding.org, id)) ?=> |_| Storage
+                    }
+                    let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
+                    reschedule(mut tx, t, user)?
+                    return Ok(Done)
+                },
+                Hold(take reason) => {
+                    binding.phase = Unresolved(take reason)
+                },
+            }
+            store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Done)
+        },
+        Revoked(take user, ok) => {
+            let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let mut grant = take found
+            if !grant.revoke_pending {
+                return Ok(Done)
+            }
+            if ok {
+                grant.revoke_pending = false
+                grant.access = list.new()
+                grant.refresh = list.new()
+            } else {
+                grant.revoke_attempts += 1
+                let backoff = order.min(3600000u64, 30000u64 * grant.revoke_attempts)
+                grant.retry_at = at + backoff
+            }
+            store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+            reschedule(mut tx, t, user)?
+            Ok(Done)
+        },
+        Pair(take user, take intent, take digest, ship_generation) => {
+            let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let Some(account) = store.fetch(tx, t.accounts, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Missing)
+            }
+            let Bound = view binding.phase else {
+                return Error(Stale)
+            }
+            let Active = view grant.standing else {
+                return Error(Forbidden)
+            }
+            let Some(target) = view binding.target else {
+                return Error(Stale)
+            }
+            if binding.intent != intent || list.len(digest) != 32 {
+                return Error(Stale)
+            }
+            let previous = store.fetch(tx, t.publications, account.ship) ?=> |_| Storage
+            let publish_epoch = match view previous {
+                Some(p) => p.publish_epoch + 1,
+                None => 1,
+            }
+            let row = berths.Publication(user: clone(user), target: clone(target),
+                grant_epoch: grant.epoch, ship_generation, publish_epoch, digest: Some(take digest),
+                expires_at: at + CEREMONY_MS)
+            store.put(mut tx, t.publications, account.ship, row) ?=> |_| Storage
+            Ok(Done)
+        },
+        Guest(take digest) => {
+            let mut rows = store.range(tx, t.publications, Unbounded, Unbounded) ?=> |_| Storage
+            while let Some((ship, row)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+                if let Some(d) = view row.digest {
+                    if std.hmac.equal(d, digest) && at < row.expires_at {
+                        let Some(account) = store.fetch(tx, t.accounts, row.user) ?=> |_| Storage else {
+                            return Error(Missing)
+                        }
+                        return Ok(Publication(Paired(ship, captain: clone(account.captain),
+                            publication: clone(row))))
+                    }
+                }
+            }
+            Error(Unauthorized)
+        },
+    }
+}

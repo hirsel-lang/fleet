@@ -66,22 +66,46 @@ fn mount_routes(mut routes: std.router.Builder[Harbour]) {
     }
 }
 
-fn listen_port(argv: Args) -> Result[u16, Exit] {
-    if args.len(argv) > 1 {
+// argv: [port] [--boat-mock https://localhost:N]. The mock's root certificate
+// is private_dir/boat-mock.pem; without the flag Harbour talks only to boat.dev.
+fn listen_port(argv: Args) -> Result[(u16, Option[String]), Exit] {
+    let n = args.len(argv)
+    if n != 0 && n != 1 && n != 3 {
         return Error(Exit(status: 2))
     }
-    match args.get(argv, 0) {
-        None => Ok(8080),
+    let port = match args.get(argv, 0) {
+        None => 8080u16,
         Some(port) => {
             let parsed: Result[u16, ParseError] = int.parse(port)
-            Ok(parsed ?=> |_| Exit(status: 2))
+            parsed ?=> |_| Exit(status: 2)
         },
     }
+    if n == 3 {
+        if args.get(argv, 1) != Some("--boat-mock") {
+            return Error(Exit(status: 2))
+        }
+        let Some(mock) = args.get(argv, 2) else {
+            return Error(Exit(status: 2))
+        }
+        return Ok((port, Some(string.from(mock))))
+    }
+    Ok((port, None))
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
-    vm: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
-    let port = listen_port(argv)?
+    vm: Dir, private_dir: Dir, errors: Stderr, vars: Env, client_secret: Secret,
+    wrapping_key: Secret) -> Result[(), Exit] waits {
+    let (port, mock_origin) = listen_port(argv)?
+    let mock: Option[(String, Bytes)] = match take mock_origin {
+        Some(take origin) => {
+            let pem = std.file.read_bounded(private_dir, "boat-mock.pem", 8192) ?=> |_| Exit(
+                status: 2)
+            Some((take origin, take pem))
+        },
+        None => None,
+    }
+    let boat = BoatConfig(vars, client_secret: secret.share(client_secret), wrapping_key: secret.share(wrapping_key),
+        mock: take mock)
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
     let mut mount: List[String] = list.new()
     list.push(mut mount, "vm")
@@ -96,6 +120,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     mount_routes(mut routes)
     mount_media(mut routes)
     mount_boats(mut routes)
+    mount_auth(mut routes)
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
     let mut cfg = std.http.defaults()
@@ -110,7 +135,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
             browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
-        take routing, make, private_dir, address.port)
+        take routing, make, private_dir, address.port, take boat)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }

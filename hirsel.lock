@@ -2,6 +2,16 @@
 version = 2
 
 [[package]]
+id = "auth@1"
+source = "toolchain"
+edges = ["effect@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "effect@1"
+source = "toolchain"
+edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
 id = "hirsel.ai/dtls@1"
 version = "1.0.0"
 root = "sha256:20a07809c27d847a0018e74832f7d64ee864dcd3e250e34286e7bfacf3bec7d8"
@@ -30,7 +40,7 @@ edges = ["std@1"]
 id = "hirsel.ai/fleet/harbour@1"
 version = "1.0.0"
 source = "member:harbour"
-edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "mcp@1", "runner@1", "std@1"]
+edges = ["auth@1", "hirsel.ai/fleet/boat_api@1", "hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/media@1"
@@ -42,7 +52,7 @@ edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/webrtc_sfu@1", "runner@1", "std@1
 id = "hirsel.ai/fleet/ocean@1"
 version = "1.0.0"
 source = "member:harbour/ocean"
-edges = ["hirsel.ai/fleet/sailing@1", "mcp@1", "runner@1", "std@1", "store@1"]
+edges = ["auth@1", "hirsel.ai/fleet/sailing@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/room_trial@1"
@@ -128,14 +138,14 @@ edges = ["std@1"]
 id = "hirsel.ai/turn@1"
 version = "1.0.0"
 root = "sha256:731bf9bc51711626f4b33edc7e795e1d43a397da81c5c5a2b560fa2930d10e7a"
-source = "git:https://github.com/hirsel-lang/realtime#d430d237254c2dec442dd5f01bc8eb172dd717bd/turn"
+source = "git:https://github.com/hirsel-lang/realtime#7148bd38624f5cc2547c7897433bcd27fdfbd124/turn"
 edges = ["hirsel.ai/stun_ice@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/webrtc_sfu@1"
 version = "1.0.0"
-root = "sha256:576a19295ca127e7b1f698bae31edd1f7cca97b8ae56274b6214cfe80420f081"
-source = "git:https://github.com/hirsel-lang/realtime#d430d237254c2dec442dd5f01bc8eb172dd717bd/webrtc_sfu"
+root = "sha256:27a9c3df8185f92859b70178ff0baa080078a8b09103fb3a39939c454b53e568"
+source = "git:https://github.com/hirsel-lang/realtime#7148bd38624f5cc2547c7897433bcd27fdfbd124/webrtc_sfu"
 edges = ["hirsel.ai/dtls@1", "hirsel.ai/media_bits@1", "hirsel.ai/moq@1", "hirsel.ai/quic@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "hirsel.ai/stun_ice@1", "hirsel.ai/turn@1", "hirsel.ai/webtransport@1", "lease_directory@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
