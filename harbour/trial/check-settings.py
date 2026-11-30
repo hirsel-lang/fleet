@@ -207,11 +207,13 @@ def check(args):
     shots.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
         path = Path(scratch)
-        port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
-                                         r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+        origin = args.origin
+        if origin is None:
+            port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
+                                             r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+            origin = f"http://localhost:{port}"
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                            r"started successfully on port (\d+)"))
-        origin = f"http://127.0.0.1:{port}"
         chrome = Chrome(driver, args, path, path / "profile", netlog=False)
         stack.callback(chrome.quit)
 
@@ -443,7 +445,9 @@ def check_minimap(chrome, origin, shots):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--harbour", required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--harbour")
+    source.add_argument("--origin")
     p.add_argument("--evidence", type=Path, required=True)
     p.add_argument("--chromedriver", default="chromedriver")
     p.add_argument("--chrome")

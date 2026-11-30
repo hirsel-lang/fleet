@@ -24,14 +24,15 @@ pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[()
     runner.RegisterError] {
     runner.transact_recovered(mut entries, code.describe(berths.change), 65536,
         runner.DEFAULT_STEPS)?
-    runner.transact_recovered(mut entries, code.describe(accounts.change), 65536,
-        runner.DEFAULT_STEPS)?
     let state: std.codec.Codec[world.Snapshot] = std.codec.of()
     let message: std.codec.Codec[world.Intent] = std.codec.of()
     runner.room(mut entries, code.describe(berths.admit), runner.slots(), state, message,
         runner.RoomBounds(peers: 2, state: 8192, message: 4096), 65536, 128, runner.DEFAULT_STEPS)?
     runner.granted(mut entries, code.describe(open), 65536, runner.DEFAULT_STEPS)?
-    runner.granted(mut entries, code.describe(access), 65536, runner.DEFAULT_STEPS)
+    runner.granted(mut entries, code.describe(access), 65536, runner.DEFAULT_STEPS)?
+    // Native Room clients use the ocean's established slot order.
+    runner.transact_recovered(mut entries, code.describe(accounts.change), 65536,
+        runner.DEFAULT_STEPS)
 }
 
 pub fn open(grant: Grant, caller: runner.Caller, take name: Option[String]) -> Result[Result[

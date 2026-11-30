@@ -82,13 +82,16 @@ def check(args):
     args.evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
         path = Path(scratch)
-        port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
-                                         r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                            r"started successfully on port (\d+)"))
-        origin = stack.enter_context(edge(port))
-        (args.ocean_dir / "ocean-config/origin").write_text(origin)
-        stack.enter_context(ocean(args))
+        origin = args.origin
+        if origin is None:
+            port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
+                                             r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+            origin = stack.enter_context(edge(port))
+            (args.ocean_dir / "ocean-config/origin").write_text(origin)
+            stack.enter_context(ocean(args))
         chrome = Chrome(driver, args, path, path / "profile")
         stack.callback(chrome.quit)
         chrome.go(origin + "/blank.html")
@@ -211,11 +214,16 @@ def check(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--harbour", required=True)
-    p.add_argument("--ocean", required=True)
-    p.add_argument("--ocean-dir", type=Path, required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--harbour")
+    source.add_argument("--origin")
+    p.add_argument("--ocean")
+    p.add_argument("--ocean-dir", type=Path)
     p.add_argument("--evidence", type=Path, required=True)
     p.add_argument("--chromedriver", default="chromedriver")
     p.add_argument("--chrome")
     p.add_argument("--chrome-arg", action="append", default=[])
-    check(p.parse_args())
+    args = p.parse_args()
+    if args.harbour and (not args.ocean or not args.ocean_dir):
+        p.error("--harbour requires --ocean and --ocean-dir")
+    check(args)

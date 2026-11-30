@@ -524,6 +524,8 @@ class Processes:
                     time.sleep(0.1)
             status = self.ocean.poll()
             if status == 78 and attempt == 0:
+                log.write(b"Ocean mock fixture starting one standalone install\n")
+                log.flush()
                 subprocess.run([str(self.root / "bin/ocean"), "--hirsel-install"], cwd=self.root,
                                env=self.env, check=True, stdout=log, stderr=log)
                 continue

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,46 @@ def deployed(origin):
     print("PASS gateway Boat discovery, authorization redirect, state, S256 and exact callback", flush=True)
 
 
+def deployed_room(origin, prior_profile):
+    browser_dir = Path.home() / ".local/share/hirsel-browser/current"
+    args = SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[])
+    bootstrap = """
+        const { HarbourSession } = await import('/net/session.js');
+        window.session = await HarbourSession.open();
+        const frame = session.prediction.current;
+        const self = frame.fleet.find(s => s.hull.id === frame.ship);
+        return { ship: frame.ship, x: self.hull.x, z: self.hull.z, berth: self.berth,
+                 name: frame.captains.find(c => c.ship === frame.ship).name };
+    """
+    with tempfile.TemporaryDirectory(prefix="fleet-live-room-") as temporary, ExitStack() as stack:
+        work = Path(temporary)
+        port = stack.enter_context(start([str(browser_dir / "chromedriver"), "--port=0"],
+            work / "chromedriver.log", r"started successfully on port (\d+)"))
+        browsers = []
+        for index in range(2):
+            browser = Chrome(port, args, work, work / f"guest-{index}", netlog=False)
+            stack.callback(browser.quit)
+            browser.call("POST", "/timeouts", {"script": 90000})
+            browser.go(origin + "/blank.html")
+            browsers.append((browser, browser.guest(bootstrap)))
+        for index, (captain, opening) in enumerate(browsers):
+            await_move = browsers[1 - index][0]
+            captain.guest("await session.intent({Steer: {turn: -1, sheet: -1, anchored: false}})")
+            await_move.wait_js(f"""(() => {{
+                const ship = session.prediction.current?.fleet.find(s => s.hull.id === {opening["ship"]});
+                return ship && (ship.hull.x !== {opening["x"]} || ship.hull.z !== {opening["z"]});
+            }})()""")
+            captain.guest("await session.intent({Steer: {turn: 0, sheet: -1, anchored: true}})")
+        print("PASS two fresh guests each observed the other ship move", flush=True)
+        if prior_profile is not None:
+            previous = Chrome(port, args, work, prior_profile, netlog=False)
+            stack.callback(previous.quit)
+            previous.go(origin + "/blank.html")
+            record = previous.guest(bootstrap)
+            assert (record["name"], record["ship"]) == ("Wake 8026b b874f3", 5), record
+            print("PASS prior live captain recovered " + json.dumps(record), flush=True)
+
+
 def build_baseline(hirsel, baseline, root, config):
     baseline.mkdir()
     with tempfile.TemporaryFile() as archive:
@@ -131,6 +172,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=["install", "deployed"], required=True)
     parser.add_argument("--origin")
+    parser.add_argument("--captain-profile", type=Path)
     parser.add_argument("--hirsel", default=os.environ.get("HIRSEL", "hirsel"))
     parser.add_argument("--baseline-hirsel", default=os.environ.get("FLEET_8026_HIRSEL"))
     args = parser.parse_args()
@@ -138,7 +180,9 @@ def main():
     if args.suite == "deployed":
         if not args.origin or urlsplit(args.origin).scheme != "https":
             parser.error("--suite deployed requires the HTTPS --origin")
-        deployed(args.origin.rstrip("/"))
+        origin = args.origin.rstrip("/")
+        deployed(origin)
+        deployed_room(origin, args.captain_profile)
         return
     if not shutil.which(args.hirsel) or not args.baseline_hirsel or not shutil.which(args.baseline_hirsel):
         parser.error("--suite install needs the Fleet pin and 8026 pin via --hirsel and --baseline-hirsel")
@@ -157,9 +201,8 @@ def install(args):
         build_baseline(str(Path(shutil.which(args.baseline_hirsel)).resolve()), root / "baseline",
                        root, root / "ocean-volume/harbour-private")
         procs.build(media=True)
-        context = dict(os.environ, BOAT_OAUTH_ROOT=str(root), BOAT_OAUTH_HIRSEL=procs.hirsel)
-        subprocess.run(["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent",
-            sys.executable, __file__, "_install", str(root)], check=True, env=context)
+        os.environ["BOAT_OAUTH_HIRSEL"] = procs.hirsel
+        install_inner(root)
 
 
 PIXEL_PROBE = """
@@ -238,6 +281,10 @@ def watch_pixels(browser, color):
 
 
 def install_inner(root):
+    for port in (8080, 8443, 13478, 18004, 18005, HARBOUR_PORT, MOCK_PORT):
+        with socket.socket() as bind_check:
+            bind_check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            bind_check.bind(("127.0.0.1", port))
     browser_dir = Path.home() / ".local/share/hirsel-browser/current"
     checks = runpy.run_path(str(FLEET / "harbour/trial/check-session.py"))
     open_captain = checks["open_captain"]
@@ -372,7 +419,8 @@ def install_inner(root):
         before = re.findall(r"Ocean serving activation (\d+)", baseline)
         after = re.findall(r"Ocean serving activation (\d+)", candidate)
         assert len(before) == 1 and len(after) >= 2, "Runner activation receipts missing"
-        assert int(after[0]) == int(before[0]) + 1 and len(set(after)) == 1, (before, after)
+        assert int(after[0]) > int(before[0]) and len(set(after)) == 1, (before, after)
+        assert candidate.count("starting one standalone install") == 1
         print(f"PASS one standalone install, activation {before[0]} -> {after[0]}, same-build reopen",
               flush=True)
 

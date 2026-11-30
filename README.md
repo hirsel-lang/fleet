@@ -67,9 +67,9 @@ The browser keeps the device credential for its ship. The Store compares
 names after NFKC and Unicode full case folding. Lost browser storage means
 losing the credential.
 
-Weigh anchor to leave the lighthouse. Every nearby guest display streams
+Weigh anchor to leave the lighthouse. Nearby Boat desktops stream
 automatically, with up to eight incoming VP8 sails per connection. Enter
-focuses your own guest, and double Shift returns to the helm. The SFU
+focuses your desktop. Double Shift returns to the helm. The SFU
 sends 640×480 within 70 m, 320×240 within 160 m, and 160×120 beyond that.
 A new subscription starts within 250 m and ends at 280 m.
 
@@ -80,21 +80,6 @@ loopback listener at port 18005.
 The harbour checks the captain's authenticated ship generation for every
 signaling request. The gateway retires seats after five seconds without
 a fresh authorized heartbeat. TURN credentials last five minutes.
-
-Build the harbour
-with permission to listen on loopback ports 0–65535 so the harness can
-request an ephemeral port. From the Fleet checkout run:
-
-```sh
-python3 harbour/trial/check-playable.py --ocean .local/ocean --sfu .local/sfu \
-  --harbour .local/harbour --ocean-dir . --chrome ~/.local/share/hirsel-browser/current/chrome \
-  --chromedriver ~/.local/share/hirsel-browser/current/chromedriver \
-  --evidence .local/voyage
-```
-
-The harness creates a fresh ocean and two browser profiles for each route.
-Each captain's screenshots and decoder statistics are under `direct/` and
-`tcp/` in the evidence directory.
 
 ## Guest media checks
 
