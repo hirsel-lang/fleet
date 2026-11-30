@@ -118,12 +118,13 @@ export class Prediction {
       }
       const captain = frame.captains.find(captain => captain.ship === ship.hull.id);
       const controls = mine ? helm : ship.helm;
-      return { id: ship.hull.id, x: x / 1000, z: z / 1000, heading: (90 - heading) * radians,
+      // Model +z is north (port when facing east). WebGL north is -z.
+      return { id: ship.hull.id, x: x / 1000, z: -z / 1000, heading: (90 + heading) * radians,
         trim: controls.sheet < 0 ? Math.abs(turnBetween(heading, wind.from)) / 180 : controls.sheet / 100,
         heel: 0, anchored: controls.anchored, moored: ship.berth != null, isSelf: mine,
         isAgent: captain.agent, owner: captain.name };
     });
     return { tick: Number(end), timeOfDay: (1 - Math.cos(Number(end % 54000n) * 2 * Math.PI / 54000)) / 2,
-      wind: { dir: (270 - wind.from) * radians, speed: wind.strength / 100 }, ships };
+      wind: { dir: (270 + wind.from) * radians, speed: wind.strength / 100 }, ships };
   }
 }

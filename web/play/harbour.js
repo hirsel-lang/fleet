@@ -148,7 +148,8 @@ let leg = 0;
 el('route').onchange = () => { leg = 0; };
 function showWaypoint(own) {
   const route = routes[el('route').value];
-  const [x, z, name] = route[leg];
+  const [x, north, name] = route[leg];
+  const z = -north;
   const distance = Math.hypot(x - own.x, z - own.z);
   if (distance < 5 && leg + 1 < route.length) leg++;
   const bearing = Math.round((Math.atan2(x - own.x, own.z - z) * 180 / Math.PI + 360) % 360);
@@ -162,7 +163,7 @@ async function tick() {
   showWaypoint(own);
   if (course != null) {
     const delta = Math.atan2(Math.sin(course - own.heading), Math.cos(course - own.heading));
-    helm.turn = Math.abs(delta) < .08 ? 0 : -Math.sign(delta);
+    helm.turn = Math.abs(delta) < .08 ? 0 : Math.sign(delta);
   }
   if (trimRate) helm.sheet = Math.max(0, Math.min(100, (helm.sheet < 0 ? own.trim * 100 : helm.sheet) + Math.sign(trimRate) * 2));
   for (const s of frame.ships) s.lod = s.isSelf ? 'near' : 'pennant';
@@ -171,7 +172,7 @@ async function tick() {
   view.applyAuthority(session.prediction.current);
   el('anchor').textContent = helm.anchored ? 'Weigh anchor' : 'Drop anchor';
   el('position').textContent = own.moored ? 'Moored' : (own.anchored ? 'Anchored' : 'Under sail') +
-    ' · ' + own.x.toFixed(0) + ', ' + own.z.toFixed(0) + ' m';
+    ' · ' + own.x.toFixed(0) + ', ' + (-own.z).toFixed(0) + ' m';
   const next = JSON.stringify(helm);
   if (!busy && !own.moored && next !== sent) {
     busy = true;

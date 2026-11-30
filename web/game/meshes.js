@@ -130,7 +130,7 @@ export class Builder {
       }
   }
   // Interleave and compute smooth outline normals over coincident positions.
-  build() {
+  build({ chart = false } = {}) {
     const key = (p) => `${Math.round(p[0] * 500)},${Math.round(p[1] * 500)},${Math.round(p[2] * 500)}`;
     const acc = new Map();
     for (let i = 0; i < this.v.length; i += 4) {
@@ -141,12 +141,19 @@ export class Builder {
       acc.set(k, s);
     }
     const out = new Float32Array((this.v.length / 4) * CEL_STRIDE);
-    let o = 0;
-    for (let i = 0; i < this.v.length; i += 4) {
+    // Reflect chart north into WebGL -z, reversing the winding of each face.
+    const corners = chart ? [0, 2, 1] : [0, 1, 2];
+    for (let vertex = 0; vertex < out.length / CEL_STRIDE; vertex++) {
+      const i = 4 * (vertex - vertex % 3 + corners[vertex % 3]);
+      const o = vertex * CEL_STRIDE;
       const [p, n, c, f] = [this.v[i], this.v[i + 1], this.v[i + 2], this.v[i + 3]];
       const s = normalize(acc.get(key(p)));
       out.set(p, o); out.set(n, o + 3); out.set(c, o + 6); out.set(f, o + 9); out.set(s, o + 13);
-      o += CEL_STRIDE;
+      if (chart) {
+        out[o + 2] *= -1;
+        out[o + 5] *= -1;
+        out[o + 15] *= -1;
+      }
     }
     return out;
   }
@@ -353,7 +360,7 @@ export function buildHarbour(isles) {
       if (r() < 0.35) b.cyl([x, h - 0.5, z], w * 0.97, w * 0.8, 0.5, 6, PAL.grass, F(), true, ph);
     }
   }
-  return b.build();
+  return b.build({ chart: true });
 }
 
 export function buildCloud(seed) {

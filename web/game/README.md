@@ -39,6 +39,7 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, touch, sailFps:
 ```
 
 World units are metres, y up. `heading` 0 points along +z and increases toward +x.
+Chart east maps to +x and chart north to −z. A positive sailing helm turns to port.
 `trim` is 0 (sheeted in) to 1 (eased). Luff, billow, pennant and scarf follow the apparent
 wind against the optimal trim.
 

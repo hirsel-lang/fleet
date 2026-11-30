@@ -10,6 +10,25 @@ async page => page.evaluate(async () => {
   const first = { seed: '8004', tick: '10', accepted: '0', generation: '1', ship: 1,
     fleet: [ship(1, 40000), ship(2, 80000)],
     captains: [{ ship: 1, name: 'north', agent: false }, { ship: 2, name: 'south', agent: false }] };
+  // Project the two Vee slots onto screen right for each compass quadrant.
+  // The sailing law labels slot zero port and slot one starboard.
+  for (const heading of [0, 90, 180, 270]) {
+    const leader = { ...first.fleet[0].hull, heading };
+    const limits = { bytes: 1048576n, steps: 1000000n };
+    const followers = [0, 1].map(index => {
+      const slot = view.compute.sailing.slot(leader, { tag: 'Vee' }, index, limits).value;
+      return { ...ship(index + 2, slot.x), hull: { ...leader, ...slot, id: index + 2 } };
+    });
+    view.reset();
+    view.correct({ ...first, fleet: [{ ...first.fleet[0], hull: leader }, ...followers],
+      captains: [...first.captains, { ship: 3, name: 'third', agent: false }] }, 100);
+    const [bow, port, starboard] = view.frame(100).ships;
+    const screenX = p => -(p.x - bow.x) * Math.cos(bow.heading) +
+      (p.z - bow.z) * Math.sin(bow.heading);
+    if (!(screenX(port) < 0 && screenX(starboard) > 0))
+      throw Error('Port projects to screen right at chart heading ' + heading);
+  }
+  view.reset();
   view.correct(first, 100);
   view.helm(1n, { ...helm, anchored: true }, 100);
   if (view.frame(171).ships[0].x !== 40) throw new Error('unacknowledged anchor drifted');

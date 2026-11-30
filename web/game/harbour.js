@@ -29,7 +29,7 @@ const LAMP = { live: hexRgb('#5CFF8A'), stale: hexRgb('#FFB84A'), agent: hexRgb(
 // Swell relative to the wind: [angle offset, amplitude m, wavelength m].
 const WAVES = [[0.0, 0.42, 31], [0.55, 0.3, 17], [-0.6, 0.18, 9]];
 
-// Lighthouse island first; then the basalt islets (x, z, radius, height, lean, seed).
+// Chart coordinates (+z north). Lighthouse island first; then the basalt islets (x, z, radius, height, lean, seed).
 const ISLES = [
   { x: 0, z: 0, r: 17.5 },
   { x: -64, z: 52, r: 9, h: 14, lean: 0.8, seed: 11 },
@@ -508,7 +508,7 @@ export function createHarbourView(canvas, opts = {}) {
   const cloudArr = new Float32Array(clouds.length * INST);
   const shipU = new Float32Array(WATER_SHIPS * 4);
   const isleU = new Float32Array(12 * 4);
-  ISLES.forEach((s, i) => isleU.set([s.x, s.z, s.r, 0], i * 4));
+  ISLES.forEach((s, i) => isleU.set([s.x, -s.z, s.r, 0], i * 4));
 
   function lampOf(st) {
     if (st.data.isAgent) return LAMP.agent;

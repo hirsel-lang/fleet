@@ -71,7 +71,7 @@ const circ = (id, owner, r, phase, speed, extra = {}) => (t) => {
   return { id, owner, x: Math.sin(a) * r, z: Math.cos(a) * r, heading: a + Math.PI / 2, heel: 0.07, trim: 0.55, ...extra };
 };
 const fixed = (id, owner, x, z, heading, extra = {}) => () => ({ id, owner, x, z, heading, heel: 0, trim: 0.3, ...extra });
-const quay = (a, r = 23.6) => [Math.sin(a) * r, Math.cos(a) * r, a - Math.PI / 2];
+const quay = (a, r = 23.6) => [Math.sin(a) * r, -Math.cos(a) * r, 3 * Math.PI / 2 - a];
 const [q1x, q1z, q1h] = quay(Math.PI * 1.12);
 const [q2x, q2z, q2h] = quay(Math.PI * 1.42);
 // The captain's ship runs a straight leg past the light, so the chase view frames the harbour.
