@@ -487,7 +487,6 @@ fn disconnect_route(req: std.http.Request, _scratch: Region, mut out: std.http.R
         Ok(take v) => take v,
         Error(s) => return bare(s),
     }
-    let _ = channel.try_send(site.worker, Wake)
     if let Some(_) = std.http.field(req, b"x-fleet-csrf") {
         return json_reply(200, v, Some((share_site(site), take cookie)))
     }
@@ -713,7 +712,6 @@ fn create_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
         Ok(take updated) => take updated,
         Error(s) => return bare(s),
     }
-    let _ = channel.try_send(site.worker, Wake)
     json_reply(202, next, None)
 }
 

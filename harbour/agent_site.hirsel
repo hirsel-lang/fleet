@@ -38,9 +38,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         3600000))
     let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
         16)
-    let ports = ocean.bridge.Ports(address: peers.ocean,
-        keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))), net,
-        clock, tasks, random, errors)
+    let ports = ocean.bridge.Ports(address: peers.ocean, keys: result.unwrap(
+        runner.client.entry_keys(code.describe(ocean.main.register))), net, clock, tasks, random,
+        errors)
     let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
         channel.new(16)
     let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
@@ -49,6 +49,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let gateway = match std.file.read_bounded(private_dir, "gateway.token", 32) {
         Ok(take token) => {
             let gateway_seed: Bytes = clone(token)
+            let watch_seed: Bytes = clone(token)
             let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
                 runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[
                 Bytes] {
@@ -59,15 +60,13 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 ocean.agents.serve)
             let media = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
                 random, errors, room: peers.sfu, credential: take credential,
-                calls: take media_calls),
-                media.seats.serve)
+                calls: take media_calls), media.seats.serve)
             let (ledger_to, ledger_calls): (Sender[LedgerCall], Receiver[LedgerCall]) = channel.new(
                 32)
             let ledger_task = task.spawn(tasks, bytes 16777216, LedgerTask(
-                ports: ocean.bridge.Ports(address: peers.ocean,
-                keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))),
-                net, clock, tasks, random, errors), token: take gateway_seed,
-                calls: take ledger_calls), serve_ledger)
+                ports: ocean.bridge.Ports(address: peers.ocean, keys: result.unwrap(
+                runner.client.entry_keys(code.describe(ocean.main.register))), net, clock, tasks,
+                random, errors), token: take gateway_seed, calls: take ledger_calls), serve_ledger)
             let (verify, checks): (Sender[BoatVerify], Receiver[BoatVerify]) = channel.new(16)
             let verifier = task.spawn(tasks, bytes 8388608, MediaVerifier(ledger: channel.sender(
                 ledger_to), calls: take checks), verify_media)
@@ -75,12 +74,27 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 32)
             let BoatConfig(vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
                 mock: take mock, mock_capture: _) = take boat
-            let worker_task = task.spawn(tasks, bytes 33554432, Worker(net, clock, tasks, random,
-                vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
-                mock: take mock, ledger: channel.sender(ledger_to), calls: take worker_calls,
+            let worker = Worker(net, clock, tasks, random, vars, client_secret: take client_secret,
+                wrapping_key: take wrapping_key, mock: take mock, ledger: channel.sender(ledger_to),
                 errors, origin: clone(guest_origin), capture_ca: take capture_ca,
                 helper: take helper, requests: channel.sender(requests), boats: channel.sender(
-                boats), verify: take verify), serve_worker)
+                boats), verify: take verify)
+            // Step runners take the account steps the Place's triggers post.
+            let mut wakes: List[Sender[()]] = list.new()
+            let mut runners: List[Task[()]] = list.new()
+            for _ in 0u64 .. STEP_RUNNERS {
+                let (wake, woken): (Sender[()], Receiver[()]) = channel.new(1)
+                list.push(mut wakes, take wake)
+                list.push(mut runners, task.spawn(tasks, bytes 16777216, StepRunner(
+                    worker: share_worker(worker), wakes: take woken), run_steps))
+            }
+            list.push(mut runners, task.spawn(tasks, bytes 8388608, StepWatch(
+                ports: ocean.bridge.Ports(address: peers.ocean, keys: result.unwrap(
+                runner.client.entry_keys(code.describe(ocean.main.register))), net, clock, tasks,
+                random, errors), token: take watch_seed, ledger: channel.sender(ledger_to),
+                wakes: take wakes), watch_steps))
+            let worker_task = task.spawn(tasks, bytes 33554432, Desk(worker: take worker,
+                calls: take worker_calls), serve_worker)
             let place_key = match std.file.read_bounded(private_dir, "place.key", 128) {
                 Ok(take der) => match secret.seal(take der, "sign(ed25519)") {
                     Ok(take k) => Some(take k),
@@ -91,7 +105,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             let site = AccountSite(clock, random, origin: clone(origin), ledger: take ledger_to,
                 worker: take worker_to, place_key: take place_key)
             Some((take source, take media, take hub, take ledger_task, take worker_task,
-                take verifier, take site))
+                take verifier, take runners, take site))
         },
         Error(_) => None,
     }
@@ -99,7 +113,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         ocean.agents.Principal]]] = fn() -> std.http.ConnectionPlan[Harbour, Receiver[
         mcp.server.Invocation[ocean.agents.Principal]]] {
         let mut state = make()
-        if let Some((_, _, _, _, _, _, site)) = view gateway {
+        if let Some((_, _, _, _, _, _, _, site)) = view gateway {
             state.browser = Some(BrowserSite(private_dir, random, requests: channel.sender(
                 requests), origin: clone(origin), guest_origin: clone(guest_origin),
                 media: channel.sender(media_to), boats: channel.sender(boats), accounts: Some(
@@ -123,7 +137,10 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, errors,
         take cfg, take routing, promotion, None)
     if let Some((take source, take media_worker, take hub, take ledger_task, take worker_task,
-        take verifier, _)) = take gateway {
+        take verifier, take runners, _)) = take gateway {
+        for take running in take runners {
+            let _ = std.task.cancel_join(take running)
+        }
         let _ = std.task.cancel_join(take worker_task)
         let _ = std.task.cancel_join(take verifier)
         let _ = std.task.cancel_join(take ledger_task)

@@ -72,6 +72,8 @@ class Boat:
         self.authorizations = []
         self.hold_create = threading.Event()
         self.hold_create.set()
+        self.hung = set()
+        self.release = threading.Event()
         self.serial = 0
         self.paths = []
 
@@ -318,6 +320,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             check(len(key) >= 32, "create without an idempotency key")
             self.boat.count(user, "create-request")
             body = json.loads(raw)
+            if self.boat.once("create-limited"):
+                return self.fail(429, "rate_limited")
             if self.boat.once("create-in-progress"):
                 return self.fail(409, "idempotency_in_progress")
             with self.boat.lock:
@@ -336,6 +340,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
                     self.boat.sandboxes[sid] = sandbox
                     self.boat.idempotency[(user, org, key)] = {"id": sid, "body": raw}
             self.boat.hold_create.wait(60)
+            if user in self.boat.hung:
+                self.boat.release.wait(120)
             if self.boat.once("create-drop"):
                 return self.drop()
             return self.reply(202, {"sandbox": {"id": sandbox["id"], "name": sandbox["name"],
@@ -722,6 +728,9 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, har
         "u-carol": {"login": "carol", "display": "Carol", "scopes": SCOPES, "lifetime": 3600},
         "u-dave": {"login": "dave", "display": "Dave", "scopes": SCOPES, "lifetime": 121},
         "u-erin": {"login": "erin", "display": "Erin", "scopes": SCOPES, "lifetime": 3600},
+        "u-frank": {"login": "frank", "display": "Frank", "scopes": SCOPES, "lifetime": 3600},
+        "u-grace": {"login": "grace", "display": "Grace", "scopes": SCOPES, "lifetime": 3600},
+        "u-heidi": {"login": "heidi", "display": "Heidi", "scopes": SCOPES, "lifetime": 3600},
     }
     server_tls, client_tls, pem = tls_contexts(root)
     httpd = MockServer(("127.0.0.1", 0), Provider)
@@ -882,6 +891,49 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, har
             signed_in(alice, view)
         if pixels is not None:
             pixels(alice)
+
+        def bound_view(browser):
+            return (lambda v: v if v.get("phase") == "bound" else None)(browser.session())
+
+        # One captain's provider never answers; another captain's create is not held up.
+        frank = sign_in("u-frank")
+        grace = sign_in("u-grace")
+        boat.hung.add("u-frank")
+        status, _ = frank.json("POST", "/boat/create", {"org": "personal"})
+        check(status == 202, f"frank create gave {status}")
+        wait_for(lambda: boat.n("u-frank", "create-request") >= 1,
+                 "frank's create never reached Boat")
+        began = time.monotonic()
+        status, _ = grace.json("POST", "/boat/create", {"org": "personal"})
+        check(status == 202, f"grace create gave {status}")
+        wait_for(lambda: bound_view(grace), "grace never bound behind a hung captain", timeout=60)
+        waited = time.monotonic() - began
+        check(waited < 5, f"a hung captain delayed another captain's create by {waited:.1f} s")
+        check(bound_view(frank) is None, "the hung create bound")
+        boat.hung.clear()
+        boat.release.set()
+        wait_for(lambda: bound_view(frank), "frank never bound after Boat answered", timeout=60)
+        check(boat.n("u-frank", "charged") == 1, "retries of a hung create charged twice")
+        law("a provider that hangs for one captain does not delay another's step")
+
+        # A step waiting on a provider rate limit when both processes die runs once afterwards.
+        heidi = sign_in("u-heidi")
+        boat.arm("create-limited")
+        status, _ = heidi.json("POST", "/boat/create", {"org": "personal"})
+        check(status == 202, f"heidi create gave {status}")
+        wait_for(lambda: boat.n("u-heidi", "create-request") == 1,
+                 "heidi's create never reached Boat")
+        procs.kill_harbour()
+        procs.kill_ocean()
+        procs.start_ocean()
+        procs.start_harbour()
+        if started is not None:
+            started(procs)
+        wait_for(lambda: bound_view(heidi), "heidi's pending create did not run after restarts",
+                 timeout=60)
+        check(boat.n("u-heidi", "create-request") == 2 and boat.n("u-heidi", "charged") == 1,
+              f"a pending create ran {boat.n('u-heidi', 'create-request') - 1} times after restarts")
+        law("after a restart every pending step still runs exactly once")
 
         # Gateway crash while a create is outstanding, then an Ocean restart.
         erin = sign_in("u-erin")

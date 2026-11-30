@@ -100,6 +100,42 @@ fn fault_is(r: Result[accounts.Reply, accounts.Fault], wanted: accounts.Fault) -
     }
 }
 
+fn steps_wake(mut tx: store.Tx, input: (berths.Tables, String, u8)) -> Result[(), accounts.Fault] {
+    let slot = berths.Slot(user: clone(input.1), lane: input.2)
+    let Some(chain) = store.fetch(tx, input.0 .account.chains, slot) ?=> |_| Storage else {
+        return Error(Missing)
+    }
+    accounts.wake(mut tx, input.0, accounts.steps_caller(), accounts.Wake(user: clone(input.1),
+        lane: input.2, serial: chain.serial))
+}
+
+// Fires the chain's pending trigger, as the Place does when it comes due.
+fn fire(mut db: store.Db, tables: berths.Tables, take user: String, lane: u8) -> Result[(),
+    accounts.Fault] waits {
+    let context: (berths.Tables, String, u8) = (store.copy_env(tables), take user, lane)
+    match store.run(mut db, None, context, steps_wake) ?=> |_| Storage {
+        Committed(done) => {
+            store.durable(mut db, done.ticket) ?=> |_| Storage
+            Ok(())
+        },
+        Aborted(undone) => Error(clone(undone.value)),
+        _ => Error(Storage),
+    }
+}
+
+fn take_step(mut db: store.Db, tables: berths.Tables, code: u64) -> Result[accounts.Task,
+    u64] waits {
+    match act(mut db, tables, Take) {
+        Ok(Taken(task)) => Ok(clone(task)),
+        _ => Error(code),
+    }
+}
+
+fn world_change(mut tx: store.Tx, input: (berths.Tables, berths.Change)) -> Result[berths.Ownership,
+    berths.Refusal] {
+    berths.change(mut tx, input.0, store.Caller(issuer: 2, subject: b"fleet.world"), clone(input.1))
+}
+
 fn work(mut db: store.Db, tables: berths.Tables, take user: String, code: u64) -> Result[
     accounts.Work, u64] waits {
     match act(mut db, tables, Load(user)) {
@@ -302,7 +338,7 @@ fn tabs_orgs_and_restarts_keep_one_frozen_create(parent: Dir, wall: Clock, rando
     let Some(landed) = view after.binding else {
         return Error(12u64)
     }
-    if landed.attempts != 1 || landed.target != Some(string.from("sbx-1")) {
+    if landed.target != Some(string.from("sbx-1")) {
         return Error(13u64)
     }
     // Another user whose create answers with an already-claimed sandbox is held, not landed.
@@ -374,7 +410,7 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     let Some(gc) = view wc.grant else {
         return Error(15u64)
     }
-    act(mut db, tables, RefreshBegin(string.from("c"), gc.version)) ?=> |_| 16u64
+    act(mut db, tables, RefreshBegin(string.from("c"), gc.version, None)) ?=> |_| 16u64
     let mut fewer: List[String] = list.new()
     list.push(mut fewer, string.from("sandbox.read"))
     list.push(mut fewer, string.from("account.read"))
@@ -396,11 +432,11 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     let ee = (viewed(act(mut db, tables, Look(cred(e))), 21u64)?).epoch
     act(mut db, tables, Create(cred(e), string.from("o"), None, clone(intent), clone(key), clone(
         body), ee)) ?=> |_| 22u64
-    if !fault_is(act(mut db, tables, Expire(string.from("e"))), Stale) {
-        return Error(23u64)
-    }
+    // The expiry trigger firing before the session's expiry leaves it valid.
+    fire(mut db, tables, string.from("e"), accounts.EXPIRY) ?=> |_| 23u64
+    let _ = viewed(act(mut db, tables, Look(cred(e))), 26u64)?
     clock.set_wall(mut hand, T0 + 86400001)
-    act(mut db, tables, Expire(string.from("e"))) ?=> |_| 24u64
+    fire(mut db, tables, string.from("e"), accounts.EXPIRY) ?=> |_| 24u64
     if let Ok(_) = act(mut db, tables, Advance(string.from("e"), clone(intent), Issued)) {
         return Error(25u64)
     }
@@ -424,19 +460,26 @@ fn one_rotation_and_no_late_reuse(parent: Dir, wall: Clock, random: Random, task
         return Error(2u64)
     }
     let v = g.version
-    act(mut db, tables, RefreshBegin(clone(user), v)) ?=> |_| 3u64
+    act(mut db, tables, RefreshBegin(clone(user), v, None)) ?=> |_| 3u64
     act(mut db, tables, RefreshDone(clone(user), v, tokens(all_scopes()))) ?=> |_| 4u64
     // The stale rotation's reply and a second begin at the old version are refused.
     if !fault_is(act(mut db, tables, RefreshDone(clone(user), v, tokens(all_scopes()))), Stale) {
         return Error(5u64)
     }
-    if !fault_is(act(mut db, tables, RefreshBegin(clone(user), v)), Stale) {
+    if !fault_is(act(mut db, tables, RefreshBegin(clone(user), v, None)), Stale) {
         return Error(6u64)
     }
     // A rotation left unfinished past the replay cutoff needs consent again.
-    act(mut db, tables, RefreshBegin(clone(user), v + 1)) ?=> |_| 7u64
+    act(mut db, tables, RefreshBegin(clone(user), v + 1, None)) ?=> |_| 7u64
+    // While it is in flight, a second caller may not send the refresh token again.
+    if !fault_is(act(mut db, tables, RefreshBegin(clone(user), v + 1, None)), Busy) {
+        return Error(13u64)
+    }
     clock.set_wall(mut hand, T0 + 46000)
-    if !fault_is(act(mut db, tables, RefreshBegin(clone(user), v + 1)), Expired) {
+    fire(mut db, tables, clone(user), accounts.REFRESH) ?=> |_| 14u64
+    let replay = take_step(mut db, tables, 15u64)?
+    if !fault_is(act(mut db, tables, RefreshBegin(clone(user), v + 1, Some(replay.serial))),
+        Expired) {
         return Error(8u64)
     }
     let after = work(mut db, tables, clone(user), 9u64)?
@@ -504,5 +547,41 @@ fn borrowed_targets_survive_disconnect_and_owned_ones_are_retired(parent: Dir, w
         return Error(20u64)
     }
     result.unwrap(store.close(take reopened))
+    Ok(())
+}
+
+@test
+fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, random: Random,
+    tasks: Tasks) -> Result[(), u64] waits {
+    let (time, _) = provide.clock(1000, T0)
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
+    let mut db = db0
+    let user = string.from("seat")
+    let browser = sign_in(mut db, tables, clone(user), b"seat", all_scopes())?
+    let epoch = (viewed(act(mut db, tables, Look(cred(browser))), 1u64)?).epoch
+    act(mut db, tables, Attach(cred(browser), string.from("o"), string.from("sbx-seat"),
+        epoch)) ?=> |_| 2u64
+    fire(mut db, tables, clone(user), accounts.BIND) ?=> |_| 3u64
+    // A capture step is running: it found no seat and is about to rest its chain.
+    let running = take_step(mut db, tables, 4u64)?
+    let Ok(Target(captain, _, _)) = act(mut db, tables, GetCapture(clone(user))) else {
+        return Error(5u64)
+    }
+    let context: (berths.Tables, berths.Change) = (store.copy_env(tables), Attach(clone(captain),
+        None, false))
+    match store.run(mut db, None, context, world_change) {
+        Ok(Committed(done)) => result.unwrap(store.durable(mut db, done.ticket)),
+        _ => return Error(6u64),
+    }
+    act(mut db, tables, Rest(clone(user), accounts.BIND, running.serial)) ?=> |_| 7u64
+    // The seat's own trigger survives the older step's outcome.
+    fire(mut db, tables, clone(user), accounts.BIND) ?=> |_| 8u64
+    let next = take_step(mut db, tables, 9u64)?
+    if next.lane != accounts.BIND || next.user != user {
+        return Error(10u64)
+    }
+    result.unwrap(store.close(take db))
     Ok(())
 }

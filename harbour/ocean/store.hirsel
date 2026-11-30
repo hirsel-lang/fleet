@@ -18,6 +18,7 @@ pub type Tables: shareable + send {
     serial: store.Cell[u32],
     names: store.Table[Bytes, u32],
     account: Private,
+    triggers: runner.triggers.Tables,
 }
 
 // Private account state. No Room slot, query slot or browser entry names
@@ -30,7 +31,10 @@ pub type Private: shareable + send {
     bindings: store.Table[String, Binding],
     targets: store.Table[Bytes, String],
     publications: store.Table[u32, Publication],
-    due: store.Table[Due, bool],
+    owners: store.Table[Bytes, String],
+    chains: store.Table[Slot, Chain],
+    ready: store.Table[Slot, u64],
+    posted: store.Cell[u64],
 }
 
 pub type Endpoints: codec + send {
@@ -104,9 +108,7 @@ pub type Grant: codec + send {
     rotation: Rotation,
     standing: Standing,
     revoke_pending: bool,
-    retry_at: u64,
     fence: u64,
-    revoke_attempts: u64,
 }
 
 pub type Provenance: codec + send = Owned | Borrowed
@@ -127,9 +129,6 @@ pub type Binding: codec + send {
     created_at: u64,
     deadline: u64,
     operation: Option[String],
-    next_attempt: u64,
-    attempts: u64,
-    error: Option[String],
 }
 
 pub type Publication: codec + send {
@@ -142,9 +141,17 @@ pub type Publication: codec + send {
     expires_at: u64,
 }
 
-pub type Due: key + codec + send {
-    at: u64,
+// One chain of account steps for a user: at most one trigger of the chain's
+// current serial is pending, and a trigger of an older serial does nothing.
+pub type Slot: key + codec + send {
     user: String,
+    lane: u8,
+}
+
+pub type Chain: codec + send {
+    serial: u64,
+    tries: u64,
+    leased: bool,
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -157,8 +164,9 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let berths = store.finish(mut d, take rings)?
     let claimed = store.finish(mut d, take names)?
     let account = private_schema(mut d)?
+    let triggers = runner.triggers.declare_tables(mut d)?
     Ok(Tables(captains: take owners, rings: take berths, serial: take serial, names: take claimed,
-        account: take account))
+        account: take account, triggers: take triggers))
 }
 
 fn table[K, V: codec](mut d: store.Declare, name: String, key: std.codec.Key[K]) -> Result[
@@ -174,7 +182,10 @@ fn private_schema(mut d: store.Declare) -> Result[Private, store.Error] {
         std.codec.key_string())?, grants: table(mut d, "boat-grants", std.codec.key_string())?,
         bindings: table(mut d, "boat-bindings", std.codec.key_string())?, targets: table(mut d,
         "boat-targets", std.codec.key_bytes())?, publications: table(mut d, "boat-publications",
-        std.codec.key_u32())?, due: table(mut d, "boat-due", std.codec.key_of())?))
+        std.codec.key_u32())?, owners: table(mut d, "boat-owners", std.codec.key_bytes())?,
+        chains: table(mut d, "boat-chains", std.codec.key_of())?, ready: table(mut d, "boat-ready",
+        std.codec.key_of())?, posted: store.declare_cell(mut d, "boat-posted",
+        std.codec.of_u64())?))
 }
 
 // Claims a unique name for a new ship. An explicit choice refuses a collision;
@@ -322,6 +333,8 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
             }
             current.generation += 1
             store.put(mut tx, tables.captains, owner, current) ?=> |_| Storage
+            // The new seat is the row a Boat captain's capture step waits for.
+            accounts.seat_opened(mut tx, tables, owner) ?=> |_| Storage
             Ok(current)
         },
         Berth(take owner, ship, gen, ring) => {

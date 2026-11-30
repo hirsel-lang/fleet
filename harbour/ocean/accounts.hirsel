@@ -15,6 +15,22 @@ const CREATE_HORIZON_MS: u64 = 82800000
 
 const NAME_PREFIX: String = "Captain"
 
+// A step holds its chain for this long. The lease trigger is committed with the
+// take, before any provider call, and is the retry of a step that never reports.
+const LEASE_MS: u64 = 90000
+
+// A refresh retries inside the replay cutoff.
+const REFRESH_LEASE_MS: u64 = 10000
+
+// The chains of one user's account work.
+pub const BIND: u8 = 0
+
+pub const REFRESH: u8 = 1
+
+pub const REVOKE: u8 = 2
+
+pub const EXPIRY: u8 = 3
+
 pub type Fault: codec + send = Forbidden | Unauthorized | Missing | Stale | Busy | Expired
     | Conflict | Storage | Invalid | NameTaken
 
@@ -29,19 +45,35 @@ pub type Fresh: codec + send {
     csrf: Bytes,
 }
 
-pub type Step: codec + send = Issued | Created(String) | Retry(u64, String) | Delete | Accepted(
-    String) | Released | Hold(String) | PauseCapture(u64)
+// After(ms) asks for the binding's next step that long from now.
+pub type Step: codec + send = Issued | Created(String) | After(u64) | Delete | Accepted(String)
+    | Released | Hold(String) | PauseCapture
+
+// The argument of a chain's trigger.
+pub type Wake: codec + send {
+    user: String,
+    lane: u8,
+    serial: u64,
+}
+
+// One taken step: the chain, the serial of its lease and the rows it works on.
+pub type Task: codec + send {
+    user: String,
+    lane: u8,
+    serial: u64,
+    work: Work,
+}
 
 pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Look(Credential) | Touch(Credential)
     | ClaimDevice(Credential, Bytes) | SessionIdentity(String, Bytes) | Begin(Credential, Bytes,
     Bytes, String, berths.Endpoints) | Consume(Credential, Bytes, Option[String]) | Stage(Bytes,
     berths.Staged) | Accept(Bytes, String, Option[String], Fresh) | Fail(Bytes) | Disconnect(
     Credential, Fresh) | Attach(Credential, String, String, u64) | Create(Credential, String,
-    Option[String], String, String, Bytes, u64) | Due(u64) | Load(String) | RefreshBegin(String,
-    u64) | RefreshDone(String, u64, berths.Staged) | Consent(String, u64) | Expire(String)
-    | Advance(String, String, Step) | Revoked(String, bool) | Pair(String, String, Bytes, u64)
-    | Guest(Bytes) | GetCapture(String) | PublicationIdentity(u32, u64) | ControllerIdentity(u32,
-    u64)
+    Option[String], String, String, Bytes, u64) | Load(String) | RefreshBegin(String, u64, Option[
+    u64]) | RefreshDone(String, u64, berths.Staged) | Consent(String, u64) | Advance(String, String,
+    Step) | Revoked(String) | Pair(String, String, Bytes, u64) | Guest(Bytes) | GetCapture(String)
+    | PublicationIdentity(u32, u64) | ControllerIdentity(u32, u64) | Take | Retry(String, u8, u64)
+    | Rest(String, u8, u64) | Recover
 
 pub type View: codec + send {
     subject: Bytes,
@@ -86,7 +118,7 @@ pub type Paired: codec + send {
     publication: berths.Publication,
 }
 
-pub type Reply: codec + send = Viewed(View) | Done | Started(Exchange) | Users(List[String])
+pub type Reply: codec + send = Viewed(View) | Done | Started(Exchange) | Taken(Task) | Idle
     | Loaded(Work) | Rotating(berths.Grant) | Publication(Paired)
 // A refusal whose bookkeeping must commit (a spent state, lost consent, a held claim).
     | Target(Bytes, berths.Ownership, Option[berths.Publication]) | Controller(String, View)
@@ -302,63 +334,186 @@ fn view_of(tx: store.Tx, tables: berths.Tables, row: berths.Session) -> Result[V
     Ok(out)
 }
 
-fn next_due(grant: Option[berths.Grant], binding: Option[berths.Binding], at: u64) -> Option[u64] {
-    let mut best: Option[u64] = None
-    let mut consider = scoped fn(when: u64) {
-        best = match best {
-            Some(b) if b <= when => Some(b),
-            _ => Some(when),
-        }
-    }
-    if let Some(g) = view grant {
-        match view g.standing {
-            Active => {
-                match view g.rotation {
-                    Refreshing(_, _) => consider(at),
-                    Idle => {
-                        consider(int.saturating_sub(g.access_expires, REFRESH_EARLY_MS))
-                        consider(g.fleet_expires)
-                    },
-                }
-            },
-            _ => {},
-        }
-        if g.revoke_pending {
-            consider(g.retry_at)
-        }
-    }
-    if let Some(b) = view binding {
-        match view b.phase {
-            Planned => consider(b.next_attempt),
-            Issued => consider(b.next_attempt),
-            Bound => consider(b.next_attempt)
-            Retiring => consider(b.next_attempt),
-            Deleting => consider(b.next_attempt),
-            _ => {},
-        }
-    }
-    best
+fn steps_author(caller: store.Caller) -> bool {
+    caller.issuer == 0 && caller.subject == b"fleet.steps"
 }
 
-// The due index is derived from grant and binding state after every change.
-fn reschedule(mut tx: store.Tx, t: berths.Private, user: String) -> Result[(), Fault] {
-    let at = now(mut tx)
-    let mut stale: List[berths.Due] = list.new()
-    {
-        let mut rows = store.range(tx, t.due, Unbounded, Unbounded) ?=> |_| Storage
-        while let Some((key, _)) = store.next_in(tx, mut rows) ?=> |_| Storage {
-            if key.user == user {
-                list.push(mut stale, clone(key))
-            }
+// The identity the Place gives a firing trigger. No session can present it.
+pub fn steps_caller() -> store.Caller {
+    store.Caller(issuer: 0, subject: b"fleet.steps")
+}
+
+pub fn step_entries() -> runner.triggers.Entries {
+    let mut entries = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut entries, result.unwrap(runner.triggers.transact(
+        code.describe(wake)))))
+    entries
+}
+
+// Starts the chain's next link: a new serial, no ready row, and one trigger.
+// It runs in the transaction of the state change that calls for the step.
+fn arm(mut tx: store.Tx, tables: berths.Tables, user: String, lane: u8,
+    take when: runner.triggers.Due, tries: u64, leased: bool) -> Result[u64, Fault] {
+    let t = view tables.account
+    let slot = berths.Slot(user: clone(user), lane)
+    let serial = match store.fetch(tx, t.chains, slot) ?=> |_| Storage {
+        Some(chain) => chain.serial + 1,
+        None => 1,
+    }
+    store.put(mut tx, t.chains, slot, berths.Chain(serial, tries, leased)) ?=> |_| Storage
+    let _ = store.delete(mut tx, t.ready, slot) ?=> |_| Storage
+    let target = runner.triggers.transact(code.describe(wake)) ?=> |_| Storage
+    let mut entries = runner.triggers.empty_entries()
+    runner.triggers.allow(mut entries, target) ?=> |_| Storage
+    let _ = runner.triggers.write(mut tx, tables.triggers, entries, target, Wake(user: clone(user),
+        lane, serial), take when) ?=> |_| Storage
+    Ok(serial)
+}
+
+// Ends the chain: its pending trigger and ready row no longer name a step.
+fn quiet(mut tx: store.Tx, tables: berths.Tables, user: String, lane: u8) -> Result[(), Fault] {
+    let t = view tables.account
+    let slot = berths.Slot(user: clone(user), lane)
+    if let Some(chain) = store.fetch(tx, t.chains, slot) ?=> |_| Storage {
+        store.put(mut tx, t.chains, slot, berths.Chain(serial: chain.serial + 1, tries: 0,
+            leased: false)) ?=> |_| Storage
+    }
+    let _ = store.delete(mut tx, t.ready, slot) ?=> |_| Storage
+    Ok(())
+}
+
+// The provider revoke follows the binding's cleanup.
+fn settle(mut tx: store.Tx, tables: berths.Tables, user: String) -> Result[(), Fault] {
+    let t = view tables.account
+    let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+        return Ok(())
+    }
+    if !grant.revoke_pending {
+        return Ok(())
+    }
+    if let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
+        if bphase(binding.phase) != 5 {
+            return Ok(())
         }
     }
-    for key in stale {
-        let _ = store.delete(mut tx, t.due, key) ?=> |_| Storage
+    let _ = arm(mut tx, tables, user, REVOKE, AfterCommit, 0, false)?
+    Ok(())
+}
+
+fn backoff(lane: u8, tries: u64) -> u64 {
+    if lane == REVOKE {
+        return order.min(3600000u64, 30000u64 * order.max(tries, 1u64))
     }
-    let grant = store.fetch(tx, t.grants, user) ?=> |_| Storage
-    let binding = store.fetch(tx, t.bindings, user) ?=> |_| Storage
-    if let Some(when) = next_due(grant, binding, at) {
-        store.put(mut tx, t.due, berths.Due(at: when, user: clone(user)), true) ?=> |_| Storage
+    match tries {
+        0 => 500,
+        1 => 500,
+        2 => 1000,
+        3 => 2000,
+        _ => 5000,
+    }
+}
+
+// A chain's trigger. A superseded serial does nothing. Expiry and the create
+// replay horizon are pure Store steps and finish here; a step that needs the
+// provider becomes a ready row for the gateway.
+pub fn wake(mut tx: store.Tx, tables: berths.Tables, caller: store.Caller, take w: Wake) -> Result[
+    (), Fault] {
+    if !steps_author(caller) {
+        return Error(Forbidden)
+    }
+    let t = view tables.account
+    let at = now(mut tx)
+    let slot = berths.Slot(user: clone(w.user), lane: w.lane)
+    let Some(chain) = store.fetch(tx, t.chains, slot) ?=> |_| Storage else {
+        return Ok(())
+    }
+    if chain.serial != w.serial {
+        return Ok(())
+    }
+    let grant = store.fetch(tx, t.grants, w.user) ?=> |_| Storage
+    if w.lane == EXPIRY {
+        let Some(g) = view grant else {
+            return Ok(())
+        }
+        if standing(g.standing) != 0 {
+            return Ok(())
+        }
+        if at < g.fleet_expires {
+            // A touch moved the expiry without writing a trigger.
+            let _ = arm(mut tx, tables, w.user, EXPIRY, At(g.fleet_expires), 0, false)?
+            return Ok(())
+        }
+        return fence_all(mut tx, tables, w.user)
+    }
+    if w.lane == REFRESH {
+        let Some(g) = view grant else {
+            return Ok(())
+        }
+        if standing(g.standing) == 1 {
+            return Ok(())
+        }
+    } else if w.lane == REVOKE {
+        let Some(g) = view grant else {
+            return Ok(())
+        }
+        if !g.revoke_pending {
+            return Ok(())
+        }
+    } else if w.lane == BIND {
+        let Some(take found) = store.fetch(tx, t.bindings, w.user) ?=> |_| Storage else {
+            return Ok(())
+        }
+        let mut binding = take found
+        let phase = bphase(binding.phase)
+        if phase == 5 {
+            return Ok(())
+        }
+        if phase == 1 && at >= binding.deadline {
+            binding.phase = Unresolved(string.from("create replay horizon passed"))
+            store.put(mut tx, t.bindings, w.user, binding) ?=> |_| Storage
+            quiet(mut tx, tables, w.user, BIND)?
+            return settle(mut tx, tables, w.user)
+        }
+    } else {
+        return Ok(())
+    }
+    store.put(mut tx, t.chains, slot, berths.Chain(serial: chain.serial, tries: chain.tries,
+        leased: false)) ?=> |_| Storage
+    store.put(mut tx, t.ready, slot, chain.serial) ?=> |_| Storage
+    let count = match store.cell_fetch(tx, t.posted) ?=> |_| Storage {
+        Some(n) => n + 1,
+        None => 1,
+    }
+    store.cell_set(mut tx, t.posted, count) ?=> |_| Storage
+    Ok(())
+}
+
+// The gateway's step runners subscribe to this counter; it moves when a ready row is posted.
+pub fn posted(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take arg: ()) -> Result[
+    runner.Answer[u64], Capacity] {
+    let mut value = 0u64
+    if berths.gateway(caller) {
+        if let Ok(Some(n)) = store.cell_fetch(tx, tables.account.posted) {
+            value = n
+        }
+    }
+    Ok(runner.Answer(value, covers: runner.covers()))
+}
+
+// A Boat captain's seat opened: the committed generation row schedules the capture step.
+pub fn seat_opened(mut tx: store.Tx, tables: berths.Tables, owner: Bytes) -> Result[(), Fault] {
+    let t = view tables.account
+    let Some(user) = store.fetch(tx, t.owners, owner) ?=> |_| Storage else {
+        return Ok(())
+    }
+    let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+        return Ok(())
+    }
+    let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage else {
+        return Ok(())
+    }
+    if standing(grant.standing) == 0 && bphase(binding.phase) == 2 {
+        let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
     }
     Ok(())
 }
@@ -379,7 +534,8 @@ fn retire_publication(mut tx: store.Tx, t: berths.Private, ship: u32) -> Result[
     Ok(())
 }
 
-fn fence_all(mut tx: store.Tx, t: berths.Private, user: String, at: u64) -> Result[(), Fault] {
+fn fence_all(mut tx: store.Tx, tables: berths.Tables, user: String) -> Result[(), Fault] {
+    let t = view tables.account
     let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
         return Ok(())
     }
@@ -387,23 +543,26 @@ fn fence_all(mut tx: store.Tx, t: berths.Private, user: String, at: u64) -> Resu
     grant.fence += 1
     grant.standing = Disconnected
     grant.revoke_pending = true
-    grant.retry_at = at
     store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+    quiet(mut tx, tables, user, REFRESH)?
+    quiet(mut tx, tables, user, EXPIRY)?
     if let Some(take found_binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
         let mut binding = take found_binding
         match bphase(binding.phase) {
             0 => {
                 // Never sent: cancel without any provider effect.
                 let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
+                quiet(mut tx, tables, user, BIND)?
             },
             1 => {
                 binding.phase = Unresolved(string.from("create outcome unknown at disconnect"))
                 store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+                quiet(mut tx, tables, user, BIND)?
             },
             2 => {
                 binding.phase = Retiring
-                binding.next_attempt = at
                 store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+                let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
             },
             _ => {},
         }
@@ -420,7 +579,7 @@ fn fence_all(mut tx: store.Tx, t: berths.Private, user: String, at: u64) -> Resu
     for ship in ships {
         retire_publication(mut tx, t, ship)?
     }
-    Ok(())
+    settle(mut tx, tables, user)
 }
 
 fn capture_allowed(grant: berths.Grant, at: u64) -> bool {
@@ -503,7 +662,6 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                     let mut grant = take found
                     grant.fleet_expires = at + INACTIVE_MS
                     store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
-                    reschedule(mut tx, t, user)?
                 }
             }
             Ok(Done)
@@ -603,23 +761,27 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 Some(previous) => (previous.fence, previous.epoch + 1, previous.version + 1),
                 None => (0u64, 1u64, 1u64),
             }
-            // A re-consent after disconnect still owes cleanup; keep that obligation.
-            let (revoke_pending, retry_at) = match store.fetch(tx, t.grants, user) ?=> |_| Storage {
-                Some(previous) => (false, previous.retry_at),
-                None => (false, 0u64),
-            }
             let grant = berths.Grant(endpoints: clone(row.endpoints), scopes: clone(tokens.scopes),
                 epoch, version, access: clone(tokens.access), refresh: clone(tokens.refresh),
                 access_expires: at + tokens.lifetime_ms, fleet_expires: at + INACTIVE_MS,
-                rotation: Idle, standing: Active, revoke_pending, retry_at, fence,
-                revoke_attempts: 0)
+                rotation: Idle, standing: Active, revoke_pending: false, fence)
             store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+            store.put(mut tx, t.owners, subject, clone(user)) ?=> |_| Storage
+            let _ = arm(mut tx, tables, user, EXPIRY, At(grant.fleet_expires), 0, false)?
+            let _ = arm(mut tx, tables, user, REFRESH, At(int.saturating_sub(grant.access_expires,
+                REFRESH_EARLY_MS)), 0, false)?
+            quiet(mut tx, tables, user, REVOKE)?
+            // A binding kept across a disconnect continues under the new grant.
+            if let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
+                if bphase(binding.phase) != 5 {
+                    let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
+                }
+            }
             retire(mut tx, t, row.session)?
             let session_row = fresh_session(mut tx, t, f, subject, device, Some(clone(user)), fence,
                 at, None)?
             row.phase = Finished
             store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
             Ok(Viewed(view_of(tx, tables, session_row)?))
         },
         Disconnect(take c, take f) => {
@@ -627,8 +789,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             retire(mut tx, t, c.id)?
             let mut cleanup: Option[berths.CleanupWatch] = clone(row.cleanup)
             if let Some(user) = view row.user {
-                fence_all(mut tx, t, user, at)?
-                reschedule(mut tx, t, user)?
+                fence_all(mut tx, tables, user)?
                 let target: Option[(String, berths.Provenance)] = match store.fetch(tx, t.bindings,
                     user) ?=> |_| Storage {
                     Some(b) => Some((clone(b.intent), clone(b.provenance))),
@@ -671,9 +832,9 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             let binding = berths.Binding(phase: Bound, intent: string.from(""),
                 provenance: Borrowed, org: take org, environment: None, body: list.new(),
                 key: string.from(""), target: Some(take id), epoch, created_at: at, deadline: 0,
-                operation: None, next_attempt: 0, attempts: 0, error: None)
+                operation: None)
             store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
+            let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
             Ok(Viewed(view_of(tx, tables, row)?))
         },
         Create(take c, take org, take environment, take intent, take key, take body, epoch) => {
@@ -704,36 +865,17 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             let binding = berths.Binding(phase: Planned, intent: take intent, provenance: Owned,
                 org: take org, environment: take environment, body: take body, key: take key,
                 target: None, epoch, created_at: at, deadline: at + CREATE_HORIZON_MS,
-                operation: None, next_attempt: at, attempts: 0, error: None)
+                operation: None)
             store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
+            let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
             Ok(Viewed(view_of(tx, tables, row)?))
-        },
-        Due(limit) => {
-            let mut users: List[String] = list.new()
-            let mut rows = store.range(tx, t.due, Unbounded, Unbounded) ?=> |_| Storage
-            while let Some((key, _)) = store.next_in(tx, mut rows) ?=> |_| Storage {
-                if key.at > at || list.len(users) >= limit {
-                    break
-                }
-                let mut seen = false
-                for u in users {
-                    if u == key.user {
-                        seen = true
-                    }
-                }
-                if !seen {
-                    list.push(mut users, clone(key.user))
-                }
-            }
-            Ok(Users(take users))
         },
         Load(take user) => {
             let grant = store.fetch(tx, t.grants, user) ?=> |_| Storage
             let binding = store.fetch(tx, t.bindings, user) ?=> |_| Storage
             Ok(Loaded(Work(now: at, grant, binding)))
         },
-        RefreshBegin(take user, version) => {
+        RefreshBegin(take user, version, lease) => {
             let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
                 return Error(Missing)
             }
@@ -745,17 +887,32 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             if standing(grant.standing) == 1 {
                 return Error(Expired)
             }
+            let chain = store.fetch(tx, t.chains, berths.Slot(user: clone(user),
+                lane: REFRESH)) ?=> |_| Storage
+            let holder = match (view chain, lease) {
+                (Some(c), Some(serial)) => c.leased && c.serial == serial,
+                _ => false,
+            }
             match refreshing(grant.rotation) {
                 None => {
                     grant.rotation = Refreshing(1, at)
+                    if !holder {
+                        // The refresh chain's lease retries a refresh that never reports.
+                        let _ = arm(mut tx, tables, user, REFRESH, At(at + REFRESH_LEASE_MS), 0,
+                            true)?
+                    }
                 },
                 Some((attempt, first)) => {
+                    // One refresh is in flight at a time; only the chain's holder replays it.
+                    if !holder {
+                        return Error(Busy)
+                    }
                     // Only an identical retry inside the local cutoff may follow.
                     if at < first || at - first >= REPLAY_CUTOFF_MS {
                         grant.rotation = Idle
                         grant.standing = NeedsConsent
                         store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
-                        reschedule(mut tx, t, user)?
+                        quiet(mut tx, tables, user, REFRESH)?
                         return Ok(Refused(Expired))
                     }
                     grant.rotation = Refreshing(attempt + 1, first)
@@ -804,7 +961,12 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 }
             }
             store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
+            if standing(grant.standing) == 0 {
+                let _ = arm(mut tx, tables, user, REFRESH, At(int.saturating_sub(
+                    grant.access_expires, REFRESH_EARLY_MS)), 0, false)?
+            } else {
+                quiet(mut tx, tables, user, REFRESH)?
+            }
             Ok(Rotating(grant))
         },
         Consent(take user, version) => {
@@ -820,22 +982,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 grant.standing = NeedsConsent
             }
             store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
-            Ok(Done)
-        },
-        Expire(take user) => {
-            let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
-                return Error(Missing)
-            }
-            if let Active = view grant.standing {
-                if at < grant.fleet_expires {
-                    return Error(Stale)
-                }
-            }
-            if standing(grant.standing) != 2 {
-                fence_all(mut tx, t, user, at)?
-            }
-            reschedule(mut tx, t, user)?
+            quiet(mut tx, tables, user, REFRESH)?
             Ok(Done)
         },
         Advance(take user, take intent, take step) => {
@@ -867,7 +1014,6 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         return Ok(Done)
                     }
                     binding.phase = Issued
-                    binding.attempts += 1
                 },
                 Created(take id) => {
                     if bphase(binding.phase) != 1 {
@@ -878,23 +1024,25 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         if owner != user {
                             binding.phase = Unresolved(string.from("target claimed elsewhere"))
                             store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
-                            reschedule(mut tx, t, user)?
+                            quiet(mut tx, tables, user, BIND)?
+                            settle(mut tx, tables, user)?
                             return Ok(Refused(Conflict))
                         }
                     }
                     store.put(mut tx, t.targets, key, clone(user)) ?=> |_| Storage
                     binding.target = Some(take id)
                     binding.phase = Bound
-                    binding.error = None
+                    store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+                    // The capture step follows the binding.
+                    let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
+                    return Ok(Done)
                 },
-                Retry(when, take why) => {
-                    binding.next_attempt = when
-                    binding.error = Some(take why)
-                    if bphase(binding.phase) == 1 {
-                        if when >= binding.deadline {
-                            binding.phase = Unresolved(string.from("create replay horizon passed"))
-                        }
+                After(ms) => {
+                    if bphase(binding.phase) == 5 {
+                        return Error(Stale)
                     }
+                    let _ = arm(mut tx, tables, user, BIND, At(at + ms), 0, false)?
+                    return Ok(Done)
                 },
                 Delete => {
                     let phase = bphase(binding.phase)
@@ -908,7 +1056,6 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         return Error(Forbidden)
                     }
                     binding.phase = Deleting
-                    binding.attempts += 1
                 },
                 Accepted(take operation) => {
                     if bphase(binding.phase) != 4 {
@@ -931,10 +1078,11 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                             id)) ?=> |_| Storage
                     }
                     let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
-                    reschedule(mut tx, t, user)?
+                    quiet(mut tx, tables, user, BIND)?
+                    settle(mut tx, tables, user)?
                     return Ok(Done)
                 },
-                PauseCapture(when) => {
+                PauseCapture => {
                     if bphase(binding.phase) != 2 {
                         return Error(Stale)
                     }
@@ -942,18 +1090,20 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         return Error(Missing)
                     }
                     retire_publication(mut tx, t, account.ship)?
-                    binding.next_attempt = when
-                    binding.error = Some(string.from("capture requires provider verification"))
+                    return Ok(Done)
                 },
                 Hold(take reason) => {
                     binding.phase = Unresolved(take reason)
+                    store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+                    quiet(mut tx, tables, user, BIND)?
+                    settle(mut tx, tables, user)?
+                    return Ok(Done)
                 },
             }
             store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
             Ok(Done)
         },
-        Revoked(take user, ok) => {
+        Revoked(take user) => {
             let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
                 return Error(Missing)
             }
@@ -961,17 +1111,73 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             if !grant.revoke_pending {
                 return Ok(Done)
             }
-            if ok {
-                grant.revoke_pending = false
-                grant.access = list.new()
-                grant.refresh = list.new()
-            } else {
-                grant.revoke_attempts += 1
-                let backoff = order.min(3600000u64, 30000u64 * grant.revoke_attempts)
-                grant.retry_at = at + backoff
-            }
+            grant.revoke_pending = false
+            grant.access = list.new()
+            grant.refresh = list.new()
             store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
-            reschedule(mut tx, t, user)?
+            quiet(mut tx, tables, user, REVOKE)?
+            Ok(Done)
+        },
+        Take => {
+            let mut first: Option[berths.Slot] = None
+            {
+                let mut rows = store.range(tx, t.ready, Unbounded, Unbounded) ?=> |_| Storage
+                if let Some((slot, _)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+                    first = Some(clone(slot))
+                }
+            }
+            let Some(slot) = take first else {
+                return Ok(Idle)
+            }
+            let tries = match store.fetch(tx, t.chains, slot) ?=> |_| Storage {
+                Some(chain) => chain.tries,
+                None => 0,
+            }
+            let lease = if slot.lane == REFRESH {
+                REFRESH_LEASE_MS
+            } else {
+                LEASE_MS
+            }
+            // The retry is recorded before the step's first provider call.
+            let serial = arm(mut tx, tables, slot.user, slot.lane, At(at + lease), tries + 1, true)?
+            let grant = store.fetch(tx, t.grants, slot.user) ?=> |_| Storage
+            let binding = store.fetch(tx, t.bindings, slot.user) ?=> |_| Storage
+            Ok(Taken(Task(user: clone(slot.user), lane: slot.lane, serial, work: Work(now: at,
+                grant, binding))))
+        },
+        Retry(take user, lane, serial) => {
+            let slot = berths.Slot(user: clone(user), lane)
+            if let Some(chain) = store.fetch(tx, t.chains, slot) ?=> |_| Storage {
+                if chain.serial == serial && chain.leased {
+                    let _ = arm(mut tx, tables, user, lane, At(at + backoff(lane, chain.tries)),
+                        chain.tries, false)?
+                }
+            }
+            Ok(Done)
+        },
+        Rest(take user, lane, serial) => {
+            let slot = berths.Slot(user: clone(user), lane)
+            if let Some(chain) = store.fetch(tx, t.chains, slot) ?=> |_| Storage {
+                if chain.serial == serial {
+                    quiet(mut tx, tables, user, lane)?
+                }
+            }
+            Ok(Done)
+        },
+        Recover => {
+            // A new gateway process holds none of the leases its predecessor took.
+            let mut held: List[(berths.Slot, u64)] = list.new()
+            {
+                let mut rows = store.range(tx, t.chains, Unbounded, Unbounded) ?=> |_| Storage
+                while let Some((slot, chain)) = store.next_in(tx, mut rows) ?=> |_| Storage {
+                    if chain.leased {
+                        list.push(mut held, (clone(slot), chain.tries))
+                    }
+                }
+            }
+            for (slot, tries) in held {
+                let _ = arm(mut tx, tables, slot.user, slot.lane, AfterCommit, tries, false)?
+            }
             Ok(Done)
         },
         GetCapture(take user) => {

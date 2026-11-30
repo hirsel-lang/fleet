@@ -1,15 +1,11 @@
 // The gateway's Boat account machinery. One ledger task owns the Runner client
-// for private account transactions; one worker task owns the Boat provider
-// client, so provider tokens never leave this process unwrapped.
-const SWEEP_MS: u64 = 1000
-
+// for private account transactions. The worker task answers browser requests;
+// step runners take the account steps the Place's triggers post. Each owns a
+// Boat provider client, so provider tokens never leave this process unwrapped.
 const REFRESH_EARLY_MS: u64 = 120000
 
-const CREATE_RETRY_MS: u64 = 3000
-
-const DELETE_POLL_MS: u64 = 2000
-
-const TRANSPORT_RETRY_MS: u64 = 5000
+// A captain whose provider never answers holds one runner; the others keep working.
+pub const STEP_RUNNERS: u64 = 3
 
 type LedgerCall: send {
     op: ocean.accounts.Op,
@@ -53,7 +49,8 @@ fn serve_ledger(take job: LedgerTask) waits {
                 let ready = runner.client.client_at(ports.tasks, runner.client.worker_cost(
                     SocketWorkers), ports.net, ports.clock, ports.random, ports.keys,
                     std.wsock.defaults(std.http_origin.native_origin()), ports.address,
-                    ocean.ocean_route.authority(ports.address), runner.credential.shared(credential), None, 3000)
+                    ocean.ocean_route.authority(ports.address), runner.credential.shared(
+                    credential), None, 3000)
                 match take ready {
                     Ok(take client) => take client,
                     Error(_) => {
@@ -134,7 +131,6 @@ type WorkerCall: send = Start(ocean.accounts.Credential, String, Sender[Result[S
     Sender[Result[ocean.accounts.View, u16]]) | Options(String, Option[String], Sender[Result[
     Places, u16]]) | AuthorizePlace(String, String, Sender[Result[(), u16]]) | Choose(
     ocean.accounts.Credential, String, String, String, Sender[Result[ocean.accounts.View, u16]])
-    | Wake
 
 type Worker: send {
     net: Net,
@@ -146,7 +142,6 @@ type Worker: send {
     wrapping_key: Secret,
     mock: Option[(String, Bytes)],
     ledger: Sender[LedgerCall],
-    calls: Receiver[WorkerCall],
     errors: Stderr,
     origin: String,
     capture_ca: Option[String],
@@ -155,6 +150,29 @@ type Worker: send {
     boats: Sender[BoatCall],
     verify: Sender[BoatVerify],
 }
+
+fn share_worker(w: Worker) -> Worker {
+    Worker(net: w.net, clock: w.clock, tasks: w.tasks, random: w.random, vars: w.vars,
+        client_secret: secret.share(w.client_secret), wrapping_key: secret.share(w.wrapping_key),
+        mock: clone(w.mock), ledger: channel.sender(w.ledger), errors: w.errors, origin: clone(
+        w.origin), capture_ca: clone(w.capture_ca), helper: clone(w.helper),
+        requests: channel.sender(w.requests), boats: channel.sender(w.boats),
+        verify: channel.sender(w.verify))
+}
+
+type Desk: send {
+    worker: Worker,
+    calls: Receiver[WorkerCall],
+}
+
+type StepRunner: send {
+    worker: Worker,
+    wakes: Receiver[()],
+}
+
+// What a step leaves for its chain: the next trigger is already committed,
+// the step is retried after a backoff, or nothing is due until a row changes.
+type Outcome = Settled | Again | Idle
 
 fn note(errors: Stderr, text: String) waits {
     let mut line = string.from("boat: ")
@@ -266,20 +284,31 @@ fn load(w: Worker, user: String) -> Result[ocean.accounts.Work, u16] waits {
 // Returns a usable wrapped access token, rotating it first when it is near expiry.
 fn access(p: boat_api.oauth.Provider, w: Worker, user: String) -> Result[(Bytes,
     ocean.berths.Grant), u16] waits {
-    let work = load(w, user)?
-    let Some(grant) = view work.grant else {
-        return Error(401)
+    let mut waited = 0u64
+    loop {
+        let work = load(w, user)?
+        let Some(grant) = view work.grant else {
+            return Error(401)
+        }
+        if work.now + REFRESH_EARLY_MS < grant.access_expires && list.len(grant.access) != 0 {
+            return Ok((clone(grant.access), clone(grant)))
+        }
+        match rotate(p, w, user, grant.version, None) {
+            Ok(take rotated) => return Ok((clone(rotated.access), take rotated)),
+            // Another task's refresh is in flight; its result is the token to use.
+            Error(409) if waited < 10 => {
+                waited += 1
+                std.clock.sleep_ns(w.clock, 200000000)
+            },
+            Error(status) => return Error(status),
+        }
     }
-    if work.now + REFRESH_EARLY_MS < grant.access_expires && list.len(grant.access) != 0 {
-        return Ok((clone(grant.access), clone(grant)))
-    }
-    let rotated = rotate(p, w, user, grant.version)?
-    Ok((clone(rotated.access), take rotated))
 }
 
-fn rotate(p: boat_api.oauth.Provider, w: Worker, user: String, version: u64) -> Result[
-    ocean.berths.Grant, u16] waits {
-    let grant = match ledger(w.ledger, RefreshBegin(clone(user), version))? {
+// `lease` is the refresh chain's serial when its step replays an unfinished refresh.
+fn rotate(p: boat_api.oauth.Provider, w: Worker, user: String, version: u64, lease: Option[u64]) ->
+    Result[ocean.berths.Grant, u16] waits {
+    let grant = match ledger(w.ledger, RefreshBegin(clone(user), version, lease))? {
         Rotating(take g) => take g,
         _ => return Error(503),
     }
@@ -386,68 +415,70 @@ fn hold_reason(take e: boat_api.oauth.Error) -> String {
     }
 }
 
-fn create_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
-    binding: ocean.berths.Binding) -> Result[(), u16] waits {
-    if now < binding.next_attempt {
-        return Ok(())
-    }
+fn create_step(p: boat_api.oauth.Provider, w: Worker, user: String,
+    binding: ocean.berths.Binding) -> Result[Outcome, u16] waits {
     let (token, _) = access(p, w, user)?
     advance(w, user, binding.intent, Issued)?
     let outcome = boat_api.oauth.create(p, token, binding.org, binding.key, binding.body)
     match take outcome {
-        Ok(Ready(id)) => advance(w, user, binding.intent, Created(clone(id))),
-        Ok(InProgress) => advance(w, user, binding.intent, Retry(now + CREATE_RETRY_MS, string.from(
-            "idempotency_in_progress"))),
-        Ok(Later(ms)) => advance(w, user, binding.intent, Retry(now + ms, string.from(
-            "rate limited"))),
-        Error(Transport(_)) => advance(w, user, binding.intent, Retry(now + TRANSPORT_RETRY_MS,
-            string.from("transport"))),
-        Error(Refused(code_, _)) if code_ >= 500 => advance(w, user, binding.intent, Retry(now +
-            TRANSPORT_RETRY_MS, string.from("provider unavailable"))),
-        Error(take e) => advance(w, user, binding.intent, Hold(hold_reason(take e))),
+        Ok(Ready(id)) => {
+            advance(w, user, binding.intent, Created(clone(id)))?
+            Ok(Settled)
+        },
+        Ok(InProgress) => Ok(Again),
+        Ok(Later(ms)) => {
+            advance(w, user, binding.intent, After(ms))?
+            Ok(Settled)
+        },
+        Error(Transport(_)) => Ok(Again),
+        Error(Refused(code_, _)) if code_ >= 500 => Ok(Again),
+        Error(take e) => {
+            advance(w, user, binding.intent, Hold(hold_reason(take e)))?
+            Ok(Settled)
+        },
     }
 }
 
-fn retire_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
-    binding: ocean.berths.Binding) -> Result[(), u16] waits {
-    if now < binding.next_attempt {
-        return Ok(())
-    }
+fn retire_step(p: boat_api.oauth.Provider, w: Worker, user: String,
+    binding: ocean.berths.Binding) -> Result[Outcome, u16] waits {
     let owned = if let Owned = view binding.provenance {
         true
     } else {
         false
     }
-    if !owned {
-        return advance(w, user, binding.intent, Released)
-    }
     let Some(target) = view binding.target else {
-        return advance(w, user, binding.intent, Released)
+        advance(w, user, binding.intent, Released)?
+        return Ok(Settled)
+    }
+    if !owned {
+        advance(w, user, binding.intent, Released)?
+        return Ok(Settled)
     }
     if let Retiring = view binding.phase {
         advance(w, user, binding.intent, Delete)?
     }
     let (token, _) = access(p, w, user)?
-    let pending = match view binding.operation {
+    let failed = match view binding.operation {
         Some(op) => match boat_api.oauth.operation(p, token, binding.org, op, target) {
-            Ok(Completed) => return advance(w, user, binding.intent, Released),
-            Ok(Pending) => true,
-            Error(Transport(_)) => true,
-            Error(take e) => return advance(w, user, binding.intent, Hold(hold_reason(take e))),
+            Ok(Completed) => {
+                advance(w, user, binding.intent, Released)?
+                return Ok(Settled)
+            },
+            Ok(Pending) => return Ok(Again),
+            Error(Transport(_)) => return Ok(Again),
+            Error(take e) => take e,
         },
         None => match boat_api.oauth.delete(p, token, binding.org, target) {
             Ok(Deleting(op)) => {
                 advance(w, user, binding.intent, Accepted(clone(op)))?
-                true
+                return Ok(Again)
             },
-            Error(Transport(_)) => true,
-            Error(take e) => return advance(w, user, binding.intent, Hold(hold_reason(take e))),
+            Error(Transport(_)) => return Ok(Again),
+            Error(take e) => take e,
         },
     }
-    if pending {
-        advance(w, user, binding.intent, Retry(now + DELETE_POLL_MS, string.from("deleting")))?
-    }
-    Ok(())
+    advance(w, user, binding.intent, Hold(hold_reason(take failed)))?
+    Ok(Settled)
 }
 
 fn subject_text(user: String) -> String {
@@ -467,55 +498,51 @@ fn waits_on(w: Worker, user: String, why: String) waits {
 }
 
 fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
-    binding: ocean.berths.Binding, grant: ocean.berths.Grant) -> Result[(), u16] waits {
-    if now < binding.next_attempt || !has_scope(grant.scopes, "sandbox.read") || !has_scope(
-        grant.scopes, "desktop") || !has_scope(grant.scopes, "exec") {
-        return Ok(())
+    binding: ocean.berths.Binding, grant: ocean.berths.Grant) -> Result[Outcome, u16] waits {
+    // Without the scopes, the helper or HTTPS there is no step until a re-consent or a new seat.
+    if !has_scope(grant.scopes, "sandbox.read") || !has_scope(grant.scopes, "desktop") ||
+        !has_scope(grant.scopes, "exec") || !string.starts_with(w.origin, "https://") {
+        return Ok(Idle)
     }
     let Some(artifact) = view w.helper else {
-        return advance(w, user, binding.intent, Retry(now + 60000, string.from(
-            "capture unavailable")))
+        return Ok(Idle)
     }
-    if !string.starts_with(w.origin, "https://") {
-        return advance(w, user, binding.intent, Retry(now + 60000, string.from(
-            "capture requires HTTPS")))
-    }
-    // Record the next attempt before outbound I/O so a busy or unavailable guest cannot starve the sweep.
-    advance(w, user, binding.intent, Retry(now + TRANSPORT_RETRY_MS, string.from(
-        "starting capture")))?
     let Some(target) = view binding.target else {
-        return Error(409)
+        return Ok(Idle)
     }
     let Target(take subject, _, _) = ledger(w.ledger, GetCapture(clone(user)))? else {
         return Error(503)
     }
     let principal = ocean.agents.Principal(token: list.new(), captain: take subject,
         requests: channel.sender(w.requests))
-    // A captain who is not sailing has nothing to pair with; the sandbox is left alone.
     if let Error(problem) = ocean.agents.submit(principal, Observe(None)) {
-        waits_on(w, user, match problem {
-            Stale => "captain has no open seat",
+        let why = match problem {
+            // A captain who is not sailing has nothing to pair with. The seat
+            // opening is a committed row, and that row schedules the next step.
+            Stale => return Ok(Idle),
             Forbidden => "captain seat lookup was forbidden",
             Occupied => "captain seat lookup was busy",
             ConnectUnavailable => "captain seat lookup could not connect",
             _ => "captain seat lookup failed",
-        })
-        return Ok(())
+        }
+        waits_on(w, user, why)
+        return Ok(Again)
     }
     let (token, current) = access(p, w, user)?
     if current.epoch != grant.epoch {
         note(w.errors, "capture grant changed before provider verification")
-        return Error(409)
+        return Ok(Again)
     }
     match boat_api.oauth.desktop_ready(p, token, binding.org, target) {
         Ok(true) => {},
         Ok(false) => {
             waits_on(w, user, "sandbox desktop is still starting")
-            return Ok(())
+            return Ok(Again)
         },
         Error(_) => {
             waits_on(w, user, "sandbox desktop check failed")
-            return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS))
+            advance(w, user, binding.intent, PauseCapture)?
+            return Ok(Again)
         },
     }
     let Some(command) = boat_bootstrap(w.origin, artifact, "", w.capture_ca, None) else {
@@ -524,7 +551,8 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     let Ok(take ready) = boat_api.oauth.capture_digest(p, token, binding.org, target, command,
         artifact) else {
         waits_on(w, user, "capture helper did not start in the sandbox")
-        return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS))
+        advance(w, user, binding.intent, PauseCapture)?
+        return Ok(Again)
     }
     let mut digest = take ready
     // The sandbox is ready. Read the stored row and the seat last, so the
@@ -536,7 +564,7 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
         Ok(take snapshot) => take snapshot,
         Error(_) => {
             waits_on(w, user, "captain left while the sandbox was prepared")
-            return Ok(())
+            return Ok(Idle)
         },
     }
     if image.generation != owner.generation {
@@ -545,7 +573,7 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
         string.push(mut why, " differs from seat generation ")
         string.push_u64(mut why, image.generation)
         waits_on(w, user, take why)
-        return Ok(())
+        return Ok(Again)
     }
     if let Some(publication) = view previous {
         if publication.expires_at <= now + 60000 || publication.ship_generation !=
@@ -566,104 +594,166 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     let Some(hash) = boat_digest(digest) else {
         return Error(503)
     }
-    let Publication(pair) = ledger(w.ledger, Pair(clone(user), clone(binding.intent), take hash,
-        image.generation)) ?=> |status| {
-        note(w.errors, "capture publication transaction refused")
-        status
-    } else {
-        return Error(503)
+    let pair = match ledger(w.ledger, Pair(clone(user), clone(binding.intent), take hash,
+        image.generation)) {
+        Ok(Publication(take pair)) => take pair,
+        _ => {
+            note(w.errors, "capture publication transaction refused")
+            return Ok(Again)
+        },
     }
     let remaining = int.saturating_sub(pair.publication.expires_at, host.wall_ms(w.clock))
-    boat_pair(w.boats, BoatPair(binding: BoatBinding(owner: BoatMember(ship: image.ship,
-        generation: image.generation), org: clone(binding.org), target: clone(target),
-        intent: clone(binding.intent), grant_epoch: pair.publication.grant_epoch,
+    if let Error(_) = boat_pair(w.boats, BoatPair(binding: BoatBinding(owner: BoatMember(
+        ship: image.ship, generation: image.generation), org: clone(binding.org), target: clone(
+        target), intent: clone(binding.intent), grant_epoch: pair.publication.grant_epoch,
         publish_epoch: pair.publication.publish_epoch), principal: take principal,
         digest: take digest, expires_at: host.mono_ns(w.clock) + remaining * 1000000,
-        verify: channel.sender(w.verify))) ?=> |status| {
+        verify: channel.sender(w.verify))) {
         note(w.errors, "capture media pairing refused")
-        status
+        return Ok(Again)
     }
-    advance(w, user, binding.intent, Retry(now + order.min(remaining, 60000), string.from(
-        "capture paired")))
+    // The publication is renewed before it expires, while the captain keeps the seat.
+    advance(w, user, binding.intent, After(order.min(remaining, 60000)))?
+    Ok(Settled)
 }
 
-fn settle_user(p: boat_api.oauth.Provider, w: Worker, user: String) -> Result[(), u16] waits {
-    let work = load(w, user)?
-    let Some(grant) = view work.grant else {
-        return Ok(())
+// One taken step. The Place armed the chain's lease trigger when it handed the step out.
+fn run_step(p: boat_api.oauth.Provider, w: Worker, task: ocean.accounts.Task) -> Result[Outcome,
+    u16] waits {
+    let Some(grant) = view task.work.grant else {
+        return Ok(Idle)
     }
-    let now = work.now
-    let active = if let Active = view grant.standing {
-        true
-    } else {
-        false
+    if task.lane == ocean.accounts.REFRESH {
+        let _ = rotate(p, w, task.user, grant.version, Some(task.serial))?
+        return Ok(Settled)
     }
-    if active && now >= grant.fleet_expires {
-        return done(ledger(w.ledger, Expire(clone(user))))
-    }
-    let rotating = if let Refreshing(_, _) = view grant.rotation {
-        true
-    } else {
-        false
-    }
-    if active && (rotating || now + REFRESH_EARLY_MS >= grant.access_expires) {
-        let _ = rotate(p, w, user, grant.version)?
-        return Ok(())
-    }
-    let mut settled = true
-    if let Some(binding) = view work.binding {
-        match view binding.phase {
-            Planned => {
-                settled = false
-                create_step(p, w, user, now, binding)?
-            },
-            Issued => {
-                settled = false
-                create_step(p, w, user, now, binding)?
-            },
-            Retiring => {
-                settled = false
-                retire_step(p, w, user, now, binding)?
-            },
-            Deleting => {
-                settled = false
-                retire_step(p, w, user, now, binding)?
-            },
-            Bound => {
-                if active {
-                    capture_step(p, w, user, now, binding, grant)?
-                }
-                settled = active
-            },
-            Unresolved(_) => {},
+    if task.lane == ocean.accounts.REVOKE {
+        if !grant.revoke_pending {
+            return Ok(Idle)
         }
-    }
-    if settled && grant.revoke_pending && now >= grant.retry_at {
-        let revoked = boat_api.oauth.revoke(p, to_provider(grant.endpoints), grant.refresh)
-        let ok = if let Ok(_) = revoked {
-            true
-        } else {
-            false
+        if let Error(_) = boat_api.oauth.revoke(p, to_provider(grant.endpoints), grant.refresh) {
+            return Ok(Again)
         }
-        done(ledger(w.ledger, Revoked(clone(user), ok)))?
+        done(ledger(w.ledger, Revoked(clone(task.user))))?
+        return Ok(Settled)
     }
-    Ok(())
+    if task.lane != ocean.accounts.BIND {
+        return Ok(Idle)
+    }
+    let Some(binding) = view task.work.binding else {
+        return Ok(Idle)
+    }
+    match view binding.phase {
+        Planned => create_step(p, w, task.user, binding),
+        Issued => create_step(p, w, task.user, binding),
+        Retiring => retire_step(p, w, task.user, binding),
+        Deleting => retire_step(p, w, task.user, binding),
+        Bound => {
+            if let Active = view grant.standing {
+                capture_step(p, w, task.user, task.work.now, binding, grant)
+            } else {
+                Ok(Idle)
+            }
+        },
+        Unresolved(_) => Ok(Idle),
+    }
 }
 
-fn sweep(p: boat_api.oauth.Provider, w: Worker) waits {
-    let users = match ledger(w.ledger, Due(16)) {
-        Ok(Users(take u)) => take u,
-        _ => return,
-    }
-    for user in users {
-        if let Error(code) = settle_user(p, w, user) {
+// Commits what the step leaves for its chain. If this commit is lost, the lease trigger retries.
+fn run_task(p: boat_api.oauth.Provider, w: Worker, task: ocean.accounts.Task) waits {
+    let again = match run_step(p, w, task) {
+        Ok(Settled) => return,
+        Ok(Again) => true,
+        Ok(Idle) => false,
+        Error(status) => {
             let mut text = string.from("account step for ")
-            string.push(mut text, subject_text(user))
+            string.push(mut text, subject_text(task.user))
             string.push(mut text, " deferred ")
-            string.push_u64(mut text, int.widen(code))
+            string.push_u64(mut text, int.widen(status))
             note(w.errors, take text)
+            // A refused grant or scope has no step until the captain consents again.
+            status != 401 && status != 403
+        },
+    }
+    let _ = ledger(w.ledger, if again {
+        Retry(clone(task.user), task.lane, task.serial)
+    } else {
+        Rest(clone(task.user), task.lane, task.serial)
+    })
+}
+
+fn run_steps(take job: StepRunner) waits {
+    let StepRunner(worker: take w, wakes: take wakes) = take job
+    let secret_copy = secret.share(w.client_secret)
+    let wrap_copy = secret.share(w.wrapping_key)
+    let mock: Option[(String, Bytes)] = clone(w.mock)
+    let Ok(p) = boat_api.oauth.connect(w.net, w.clock, w.tasks, w.vars, take secret_copy,
+        take wrap_copy, take mock) else {
+        while let Ok(_) = channel.receive(wakes) {}
+        return
+    }
+    while let Ok(_) = channel.receive(wakes) {
+        while let Ok(Taken(take task)) = ledger(w.ledger, Take) {
+            run_task(p, w, task)
         }
     }
+}
+
+type StepWatch: send {
+    ports: ocean.bridge.Ports,
+    token: Bytes,
+    ledger: Sender[LedgerCall],
+    wakes: List[Sender[()]],
+}
+
+// Holds the subscription on the Place's posted-step counter and wakes the
+// runners when it moves, and once on every new connection.
+fn watch_steps(take job: StepWatch) waits {
+    let StepWatch(ports: take ports, token: take token, ledger: take to, wakes: take wakes) =
+        take job
+    let (take credential, take source) = result.unwrap(runner.credential.source(ports.tasks,
+        runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
+        Some(clone(seed))
+    }))
+    let entry = runner.client.query_as_entry(code.describe(ocean.accounts.posted), runner.slots())
+    let mut recovered = false
+    loop {
+        if let Ok(take client) = runner.client.client_at(ports.tasks, runner.client.worker_cost(
+            SocketWorkers), ports.net, ports.clock, ports.random, ports.keys, std.wsock.defaults(
+            std.http_origin.native_origin()), ports.address, ocean.ocean_route.authority(
+            ports.address), runner.credential.shared(credential), None, 3000) {
+            let mut link = take client
+            // This process holds none of the leases its predecessor took.
+            if !recovered {
+                if let Ok(_) = ledger(to, Recover) {
+                    recovered = true
+                }
+            }
+            if let Ok(sub) = runner.client.subscribe(mut link, entry, (), 5000) {
+                let mut version = 0u64
+                let mut last: Option[u64] = None
+                loop {
+                    match runner.client.seen_at(mut link, sub, version, 3600000) {
+                        Ok(seen) => {
+                            version = seen.version + 1
+                            if last != Some(seen.value) {
+                                last = Some(seen.value)
+                                for wake in wakes {
+                                    let _ = channel.try_send(wake, ())
+                                }
+                            }
+                        },
+                        Error(Deadline(_)) => {},
+                        Error(_) => break,
+                    }
+                }
+            }
+            runner.client.close(take link)
+        }
+        // The Place is away; dial again shortly.
+        std.clock.sleep_ns(ports.clock, 1000000000)
+    }
+    let _ = std.task.cancel_join(take source)
 }
 
 fn handle(p: boat_api.oauth.Provider, w: Worker, take call: WorkerCall) waits {
@@ -684,12 +774,11 @@ fn handle(p: boat_api.oauth.Provider, w: Worker, take call: WorkerCall) waits {
         Choose(take c, take user, take org, take id, take to) => {
             let _ = channel.try_send(to, choose(p, w, take c, user, org, id))
         },
-        Wake => {},
     }
 }
 
-fn refuse_all(w: Worker) waits {
-    while let Ok(take call) = channel.receive(w.calls) {
+fn refuse_all(calls: Receiver[WorkerCall]) waits {
+    while let Ok(take call) = channel.receive(calls) {
         match take call {
             Start(_, _, take to) => {
                 let _ = channel.try_send(to, Error(503))
@@ -706,12 +795,12 @@ fn refuse_all(w: Worker) waits {
             Choose(_, _, _, _, take to) => {
                 let _ = channel.try_send(to, Error(503))
             },
-            Wake => {},
         }
     }
 }
 
-fn serve_worker(take w: Worker) waits {
+fn serve_worker(take desk: Desk) waits {
+    let Desk(worker: take w, calls: take calls) = take desk
     let secret_copy = secret.share(w.client_secret)
     let wrap_copy = secret.share(w.wrapping_key)
     let mock: Option[(String, Bytes)] = clone(w.mock)
@@ -720,18 +809,12 @@ fn serve_worker(take w: Worker) waits {
         Ok(take p) => take p,
         Error(_) => {
             note(w.errors, string.from("provider configuration refused"))
-            refuse_all(w)
+            refuse_all(calls)
             return
         },
     }
-    loop {
-        let deadline = host.mono_ns(w.clock) + SWEEP_MS * 1000000
-        match channel.receive_until(w.calls, At(w.clock, deadline)) {
-            Ok(take call) => handle(p, w, take call),
-            Error(Closed) => return,
-            Error(Empty) => {},
-        }
-        sweep(p, w)
+    while let Ok(take call) = channel.receive(calls) {
+        handle(p, w, take call)
     }
 }
 
