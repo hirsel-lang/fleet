@@ -604,8 +604,8 @@ def capture_suite(args, evidence):
             north.js("return sailSamples(args[0])", [own_ship]), indent=2))
         # The owner's own view is the near tier by distance. A sail asks for the near
         # layer only when it fills the screen or is focused.
-        # The sender's bandwidth estimate needs motion to grow, so the desktop animates
-        # while the top layer starts; a still 1 Hz desktop stays on the lower layers.
+        # The desktop animates while the top layer starts; a still 1 Hz desktop gives
+        # the sender's bandwidth estimate nothing to grow on.
         focus = f"(window.viewer?.view.focusSail({own_ship}), true)"
         t0, trace = time.monotonic(), []
         probe = (f"const v = window.viewer, w = v?.watches.get({own_ship}); "
@@ -616,10 +616,12 @@ def capture_suite(args, evidence):
                           "load1": os.getloadavg()[0]})
             (evidence / "near-layer.json").write_text(json.dumps(trace, indent=1))
             if time.monotonic() - t0 > 120:
-                raise Failed("timed out: 640 px near layer")
+                break
             for _ in range(10):
                 paint("white" if int(time.monotonic() * 10) % 2 else "green")
                 time.sleep(.1)
+        law(results, "near tier reaches the 640 px layer", trace == [] or
+            owner.js("return sailPixels()?.width") == 640, trace[-3:])
         paint("green")
         owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
                     "(sailPixels())", 10, "green near frame")
