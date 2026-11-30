@@ -640,8 +640,11 @@ def capture_suite(args, evidence):
         law(results, "near tier reaches the 640 px layer", trace == [] or
             owner.js("return sailPixels()?.width") == 640, trace[-3:])
         paint("green")
-        owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
-                    "(sailPixels())", 30, "green near frame")
+        try:  # The letterbox law below judges the frame; a slow one must not end the suite.
+            owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
+                        "(sailPixels())", 30, "green near frame")
+        except Failed:
+            pass
         pixels = owner.js("return sailPixels()")
         owner.js("window.viewer?.view.focusSail(null)")
         law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
@@ -847,7 +850,10 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
 def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     """Five guest sources against a viewer whose measured decoder cap is four."""
     host, viewer = browsers["stranger"], browsers["north"]
-    viewer.js("window.viewer?.view.focusSail(null)")  # Distance alone picks the tier from here.
+    # The layer is the lowest of the distance tier, the ceiling and the viewer's on-screen
+    # request. Requesting the top layer for every sail leaves distance alone to pick the tier.
+    viewer.js("window.viewer?.view.focusSail(null); "
+              "window.viewer.view.requestedSailLayer = () => 2; return true")
     colors = list(DESK_RGB)
     devices = [secrets.token_hex(32) for _ in range(len(colors) + 1)]
     host.js("window.owners = []; return true")
@@ -893,8 +899,12 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     four = ships[:SAIL_CAP]
     # The layer is the lower of the distance tier and the on-screen request, so the
     # tier laws check the server tier and that tier's width ceiling.
-    viewer.until(f"sailSamples({json.dumps(four)}).every(s => s.lod === 'near' && s.color)",
-                 180, "four near sails decoded")
+    try:
+        viewer.until(f"sailSamples({json.dumps(four)}).every(s => s.lod === 'near' && s.color)",
+                     180, "four near sails decoded")
+    except Failed:
+        samples("four-near-timeout")
+        raise
     rows = samples("four-near")
     law(results, "four guest sources decode at the near tier in their own colours",
         own_colors(rows[:SAIL_CAP]) and all(r["color"] for r in rows[:SAIL_CAP]), rows[:SAIL_CAP])
