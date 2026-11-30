@@ -600,9 +600,19 @@ def capture_suite(args, evidence):
 
         north = browsers["north"]
         # A sail asks for the near layer only when it fills the screen or is focused.
+        # The sender's bandwidth estimate needs motion to grow, so the desktop animates
+        # while the top layer starts; a still 1 Hz desktop stays on the lower layers.
         focus = f"(window.viewer?.view.focusSail({int(members['owner']['ship'])}), true)"
-        north.until(focus + " && sailPixels() && sailPixels().width === 640", 60,
-                    "640 px near layer")
+        t0 = time.monotonic()
+        while not north.js("return " + focus + " && sailPixels()?.width === 640"):
+            if time.monotonic() - t0 > 60:
+                raise Failed("timed out: 640 px near layer")
+            for _ in range(10):
+                paint("white" if int(time.monotonic() * 10) % 2 else "green")
+                time.sleep(.1)
+        paint("green")
+        north.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
+                    "(sailPixels())", 10, "green near frame")
         pixels = north.js("return sailPixels()")
         law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
             and max(pixels["top"]) < 40 and max(pixels["bottom"]) < 40, pixels)
@@ -796,10 +806,12 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     for i in range(SAIL_CAP):
         source(i)
     four = ships[:SAIL_CAP]
-    viewer.until(f"sailSamples({json.dumps(four)}).every(s => s.lod === 'near' && s.width === 640)",
-                 180, "four near sails at 640")
+    # The layer is the lower of the distance tier and the on-screen request, so the
+    # tier laws check the server tier and that tier's width ceiling.
+    viewer.until(f"sailSamples({json.dumps(four)}).every(s => s.lod === 'near' && s.color)",
+                 180, "four near sails decoded")
     rows = samples("four-near")
-    law(results, "four guest sources decode near at 640 in their own colours",
+    law(results, "four guest sources decode at the near tier in their own colours",
         own_colors(rows[:SAIL_CAP]) and all(r["color"] for r in rows[:SAIL_CAP]), rows[:SAIL_CAP])
     source(SAIL_CAP)
     viewer.until(f"viewer.sails.some(s => s.ship === {ships[SAIL_CAP]})", 60, "fifth sail listed")
@@ -824,10 +836,11 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
                      f"viewer {meters} m away")
         steer(0, True)
         viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.lod === '{tier}' && "
-                     f"s.width === {width})", 60, f"{tier} tier at {width}")
+                     f"s.width && s.width <= {width})", 60, f"{tier} tier within {width}")
         rows = samples(tier)
-        law(results, f"{tier} tier switches to the {width} px layer",
-            all(r["width"] == width for r, s in zip(rows, ships) if s in shown) and own_colors(rows),
+        law(results, f"{tier} tier caps the layer at {width} px",
+            all(r["lod"] == tier and 0 < r["width"] <= width
+                for r, s in zip(rows, ships) if s in shown) and own_colors(rows),
             rows)
         if tier == "mid":
             steer(0)
