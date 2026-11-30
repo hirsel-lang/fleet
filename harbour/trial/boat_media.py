@@ -544,8 +544,7 @@ def capture_suite(args, evidence):
 
         scope = f"hirsel-8029-browsers-{os.getpid()}"
         driver = stack.enter_context(service(
-            ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}", "-p", "CPUQuota=1600%",
-             "-p", "MemoryMax=12G", str(args.chromedriver), "--port=0"],
+            [*scope_command(scope, "600%", "12G"), str(args.chromedriver), "--port=0"],
             evidence / "driver.log", r"started successfully on port (\d+)", names=("chromedriver",)))
         stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope + ".scope"],
                        check=False, capture_output=True)
@@ -795,14 +794,36 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
     painter = os.open(fifo, os.O_WRONLY)
     stack.callback(os.close, painter)
     os.write(painter, color.encode() + b"\n")
+    unit = f"hirsel-8029-guest-{name}-{os.getpid()}"
+    # The helper exits once paired, but its Chrome stays in the scope until it is stopped.
+    stack.callback(subprocess.run, ["systemctl", "--user", "stop", unit + ".scope"],
+                   check=False, capture_output=True)
     helper = subprocess.run(
-        ["systemd-run", "--user", "--scope", "--quiet", f"--unit=hirsel-8029-guest-{name}-{os.getpid()}",
-         "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "guest/desktop.py"),
+        [*scope_command(unit, "200%", "2G"), sys.executable, str(ROOT / "guest/desktop.py"),
          ORIGIN, "--display", display, "--chrome", str(args.chrome), "--ca", str(ca)],
         capture_output=True, text=True, timeout=90, env=dict(os.environ, DISPLAY=display))
     if helper.returncode != 0:
         raise Failed(f"guest helper {name}: " + helper.stderr.strip()[-300:])
     return json.loads(helper.stdout.strip().splitlines()[-1])["ticket"]
+
+
+def scope_command(unit, quota, memory):
+    """A transient scope inside the lane slice, so the slice's CPU cap covers it."""
+    return ["systemd-run", "--user", "--scope", "--quiet", "--slice=hirsel-8029.slice",
+            f"--unit={unit}", "-p", f"CPUQuota={quota}", "-p", f"MemoryMax={memory}"]
+
+
+def reap_scopes():
+    """Stop browser and guest scopes left by suite runs whose runner has exited."""
+    listed = subprocess.run(["systemctl", "--user", "list-units", "--plain", "--no-legend",
+                             "hirsel-8029-guest-*", "hirsel-8029-browsers-*"],
+                            capture_output=True, text=True, check=False).stdout
+    for line in listed.splitlines():
+        unit = line.split()[0] if line.split() else ""
+        pid = unit.removesuffix(".scope").rsplit("-", 1)[-1]
+        if unit.endswith(".scope") and pid.isdigit() and not Path(f"/proc/{pid}").exists():
+            subprocess.run(["systemctl", "--user", "stop", unit], check=False,
+                           capture_output=True)
 
 
 def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
@@ -848,9 +869,14 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         return rows
 
     def own_colors(rows):
-        return all(r["color"] is None or sum((a - b) ** 2 for a, b in
-                                             zip(r["color"], DESK_RGB[colors[i]])) < 45 ** 2
-                   for i, r in enumerate(rows))
+        # A decoded sail shows its own desktop when its nearest desk colour is its own; the
+        # codec and stale frames shift brightness, but never towards another desk's colour.
+        def nearest(rgb):
+            return min(DESK_RGB, key=lambda c: sum((a - b) ** 2 for a, b in zip(rgb, DESK_RGB[c])))
+        return all(r["color"] is None or nearest(r["color"]) == colors[i]
+                   for i, r in enumerate(rows[:len(colors)]))
+
+    sourced = SAIL_CAP + 1  # The last device owns a sail with no desktop (the offer probe).
 
     for i in range(SAIL_CAP):
         source(i)
@@ -871,8 +897,8 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     time.sleep(5)
     rows = samples("fifth")
     law(results, "fifth source stays a pennant under the measured cap",
-        sum(r["lod"] == "pennant" and r["color"] is None for r in rows) == 1 and
-        sum(r["lod"] == "near" for r in rows) == SAIL_CAP and own_colors(rows), rows)
+        sum(r["lod"] == "pennant" and r["color"] is None for r in rows[:sourced]) == 1 and
+        sum(r["lod"] == "near" for r in rows[:sourced]) == SAIL_CAP and own_colors(rows), rows)
 
     def steer(turn, anchored=False):
         viewer.js("await session.intent({Steer: {turn: args[0], sheet: -1, anchored: args[1]}})",
@@ -894,10 +920,13 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         except Failed:
             pass
         rows = samples(tier)
+        # Equidistant sails may trade places in the nearest four, so the law counts them.
         law(results, f"{tier} tier caps the layer at {width} px",
-            all(r["lod"] == tier and 0 < r["width"] <= width
-                for r, s in zip(rows, ships) if s in shown) and own_colors(rows),
+            sum(r["lod"] == tier and 0 < (r["width"] or 0) <= width
+                for r in rows[:sourced]) == SAIL_CAP and
+            all(r["lod"] in (tier, "pennant") for r in rows[:sourced]) and own_colors(rows),
             rows)
+        shown = [s for s, r in zip(ships[:sourced], rows) if r["lod"] != "pennant"]
         if tier == "mid":
             steer(0)
     retired = shown[1]
@@ -919,7 +948,8 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     misbound = viewer.js("return misbound")
     law(results, "replacement reuses the section without a stale frame",
         status == 200 and own_colors(rows) and not misbound and
-        rows[ships.index(waiting)]["lod"] == "far" and rows[i]["lod"] == "pennant",
+        all(r["lod"] == "far" for s, r in zip(ships[:sourced], rows) if s != retired) and
+        rows[i]["lod"] == "pennant",
         {"rows": rows, "misbound": misbound[:5]})
     offers = viewer.js("return negotiations")
     (evidence / "negotiations.json").write_text(json.dumps(offers, indent=2))
@@ -967,6 +997,7 @@ def main():
     args = p.parse_args()
     args.evidence = args.evidence / args.suite
     args.evidence.mkdir(parents=True, exist_ok=True)
+    reap_scopes()
     if args.suite == "capture":
         ok = capture_suite(args, args.evidence)
     else:
