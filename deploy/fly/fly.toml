@@ -9,7 +9,7 @@ kill_timeout = 30
   PUBLIC_IPV4 = "37.16.18.194"
 
 [mounts]
-  source = "fleet_store_v21"
+  source = "fleet_store_v24"
   destination = "/srv/fleet/ocean-volume"
 
 [http_service]
