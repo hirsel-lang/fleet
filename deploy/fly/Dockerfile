@@ -18,6 +18,7 @@ COPY source/harbour/ocean/ harbour/ocean/
 COPY source/harbour/sfu/ harbour/sfu/
 COPY source/harbour/trial/main.hirsel source/harbour/trial/hirsel.hcfg harbour/trial/
 COPY source/harbour/trial/boat_ui/main.hirsel source/harbour/trial/boat_ui/hirsel.hcfg harbour/trial/boat_ui/
+COPY source/guest/ guest/
 COPY source/launcher/ launcher/
 COPY source/sim/ sim/
 COPY source/web/ web/

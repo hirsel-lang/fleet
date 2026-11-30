@@ -37,7 +37,7 @@ def gateway_fixture(destination, *, capture=False):
     destination.mkdir()
     for name in ("hirsel.hcfg", "hirsel.lock"):
         shutil.copy2(ROOT / name, destination)
-    for name in ("harbour", "sim", "launcher"):
+    for name in ("harbour", "sim", "launcher", "guest"):
         shutil.copytree(ROOT / name, destination / name,
                         ignore=shutil.ignore_patterns("*.py", "__pycache__", ".hirsel-core", ".hirsel-dev"))
     manifest = destination / "harbour/hirsel.hcfg"
