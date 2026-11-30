@@ -39,6 +39,36 @@ OCEAN_WIRE = 18006
 KEY_A = 38
 
 
+# The play page imports the packed unkernel module even when sailing a Boat
+# desktop. The suites never boot the in-browser VM, so the release directory
+# holds a module with the same exports that refuses to start a kernel.
+VM_STUB = """export class MemoryFs { constructor() { throw Error('no VM in the media suite'); } }
+export async function checkSupport() { return {ok: false, reason: 'media suite'}; }
+export async function createKernel() { throw Error('no VM in the media suite'); }
+export function domCodeToLinux() { return undefined; }
+export function domButtonToLinux() { return undefined; }
+"""
+
+
+def vm_release(work):
+    path = work / "vm-release"
+    path.mkdir()
+    (path / "web.mjs").write_text(VM_STUB)
+    return path
+
+
+def harbour_command(vm):
+    return [HIRSEL, "run", "harbour", "--locked", "--entry", "hirsel.ai/fleet/harbour@1/main/trial",
+            "--dir", "web", "--dir", str(vm), "--dir", ".local/captain/ocean-volume/harbour-private",
+            "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
+            "--grant", "Stderr", "--grant",
+            "Net=Listen 127.0.0.1/32 1024-65535;Connect 127.0.0.1/32 18004-18005",
+            "--set", "build.root_limit=536870912", "--", "0", "0"]
+
+
+HARBOUR_READY = r"^LISTEN 127\.0\.0\.1:(\d+) TRIAL 127\.0\.0\.1:(\d+)$"
+
+
 class Failed(AssertionError):
     pass
 
@@ -388,15 +418,9 @@ def capture_suite(args, evidence):
         stack.enter_context(service([HIRSEL, "dev", ".", "--fresh"], evidence / "dev.log",
                                     r"hirsel dev harbour/sfu: (Activated)", env=env,
                                     names=("hirsel",)))
-        ports = stack.enter_context(service(
-            [HIRSEL, "run", "harbour", "--locked", "--entry", "hirsel.ai/fleet/harbour@1/main/trial",
-             "--dir", "web", "--dir", ".local/captain/ocean-volume/harbour-private",
-             "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
-             "--grant", "Stderr", "--grant",
-             "Net=Listen 127.0.0.1/32 1024-65535;Connect 127.0.0.1/32 18004-18005",
-             "--set", "build.root_limit=536870912", "--", "0", "0"],
-            evidence / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+) TRIAL 127\.0\.0\.1:(\d+)$",
-            env=env, names=("hirsel", "program")))
+        ports = stack.enter_context(service(harbour_command(vm_release(work)),
+                                            evidence / "harbour.log", HARBOUR_READY, env=env,
+                                            names=("hirsel", "program")))
         edge = Edge(cert, key, int(ports[0]))
         edge.start()
         stack.callback(edge.close)

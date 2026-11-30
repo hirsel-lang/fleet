@@ -145,15 +145,9 @@ def run(args, evidence):
         stack.enter_context(m.service([m.HIRSEL, "dev", ".", "--fresh"], evidence / "dev.log",
                                       r"hirsel dev harbour/sfu: (Activated)", env=env,
                                       names=("hirsel",)))
-        ports = stack.enter_context(m.service(
-            [m.HIRSEL, "run", "harbour", "--locked", "--entry",
-             "hirsel.ai/fleet/harbour@1/main/trial", "--dir", "web", "--dir",
-             ".local/captain/ocean-volume/harbour-private", "--grant", "Clock", "--grant", "Tasks",
-             "--grant", "Random", "--grant", "Stdout", "--grant", "Stderr", "--grant",
-             "Net=Listen 127.0.0.1/32 1024-65535;Connect 127.0.0.1/32 18004-18005",
-             "--set", "build.root_limit=536870912", "--", "0", "0"],
-            evidence / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+) TRIAL 127\.0\.0\.1:(\d+)$",
-            env=env, names=("hirsel", "program")))
+        ports = stack.enter_context(m.service(m.harbour_command(m.vm_release(work)),
+                                              evidence / "harbour.log", m.HARBOUR_READY, env=env,
+                                              names=("hirsel", "program")))
         edge = m.Edge(cert, key, int(ports[0]), bind="0.0.0.0", helper=m.ROOT / "guest/desktop.py")
         edge.start()
         stack.callback(edge.close)
