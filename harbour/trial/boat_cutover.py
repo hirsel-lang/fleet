@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qualify the Fleet cutover without following a real Boat authorization URL."""
 import argparse
+import base64
 from collections import Counter
 from contextlib import ExitStack
 import hashlib
@@ -214,7 +215,11 @@ def install(args):
                        root, root / "ocean-volume/harbour-private")
         procs.build(media=True)
         os.environ["BOAT_OAUTH_HIRSEL"] = procs.hirsel
-        install_inner(root)
+        try:
+            install_inner(root)
+        finally:
+            if evidence := os.environ.get("FLEET_CUTOVER_EVIDENCE"):
+                shutil.copytree(root / "logs", evidence, dirs_exist_ok=True)
 
 
 PIXEL_PROBE = """
@@ -228,7 +233,8 @@ const sampleContext = sample.getContext('2d');
 window.desktopPixel = () => {
   const video = decoded.findLast(v => v.srcObject && v.videoWidth);
   if (!video) return null;
-  sampleContext.drawImage(video, video.videoWidth >> 1, video.videoHeight >> 1, 1, 1, 0, 0, 1, 1);
+  // The publisher draws the X pointer, which rests at the screen centre; sample beside it.
+  sampleContext.drawImage(video, video.videoWidth >> 2, video.videoHeight >> 1, 1, 1, 0, 0, 1, 1);
   return Array.from(sampleContext.getImageData(0, 0, 1, 1).data).slice(0, 3);
 };
 """
@@ -256,8 +262,10 @@ class Capture:
         private = root / "ocean-volume/harbour-private"
         private_file(private / "mock-capture-origin", GUEST_ORIGIN.encode())
         private_file(private / "mock-capture-ca", str(self.ca).encode())
+        self.framebuffer = work / "fb"
+        self.framebuffer.mkdir()
         stack.enter_context(service(["/usr/bin/Xvfb", self.display, "-screen", "0",
-            "1280x720x24", "-nolisten", "tcp"], root / "logs/xvfb.log", names=("Xvfb",)))
+            "1280x720x24", "-nolisten", "tcp", "-fbdir", str(self.framebuffer)], root / "logs/xvfb.log", names=("Xvfb",)))
         socket = Path("/tmp/.X11-unix") / ("X" + self.display[1:])
         wait_for(socket.exists, "capture display socket not available", timeout=20)
         fifo = work / "paint"
@@ -296,7 +304,36 @@ class Capture:
         return {"exitCode": result.returncode, "stdout": result.stdout}
 
 
+PAGE_STATE = """return {status: document.querySelector('#status')?.textContent,
+    media: document.querySelector('#media-state')?.textContent,
+    phase: document.querySelector('#phase')?.textContent,
+    decoded: (window.decoded || []).map(v => [v.videoWidth, v.videoHeight, !!v.srcObject, v.readyState]),
+    pixel: window.desktopPixel ? desktopPixel() : null,
+    frame: (() => { const v = (window.decoded || []).findLast(v => v.srcObject && v.videoWidth);
+      if (!v) return null; const c = document.createElement('canvas');
+      c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
+      return {time: v.currentTime, png: c.toDataURL('image/png')}; })()}"""
+
+
 def watch_pixels(browser, color):
+    try:
+        return wait_pixels(browser, color)
+    except RuntimeError:
+        try:
+            state = browser.evaluate(PAGE_STATE)
+            if frame := state.pop("frame", None):
+                state["frame_time"] = frame["time"]
+                if evidence := os.environ.get("FLEET_CUTOVER_EVIDENCE"):
+                    shot = Path(evidence) / f"pixel-wait-{color}-{os.urandom(2).hex()}.png"
+                    shot.write_bytes(base64.b64decode(frame["png"].split(",", 1)[1]))
+                    state["frame_png"] = shot.name
+            print("pixel wait page state " + json.dumps(state), flush=True)
+        except RuntimeError as error:
+            print(f"pixel wait page state unavailable: {error}", flush=True)
+        raise
+
+
+def wait_pixels(browser, color):
     rgb = browser.wait_js(f"""(() => {{ const p = desktopPixel();
         if (!p) return false;
         const [r, g, b] = p;
@@ -443,6 +480,8 @@ def install_inner(root):
                 pixels(account)
             except (AssertionError, RuntimeError) as error:
                 pixel_error = error
+                if evidence := os.environ.get("FLEET_CUTOVER_EVIDENCE"):
+                    shutil.copy(capture.framebuffer / "Xvfb_screen0", Path(evidence) / "desk-screen.xwd")
                 print(f"FAIL integrated desktop pixels or control: {error}", flush=True)
 
         lifecycle(root, started=recovered, signed_in=signed_in,
