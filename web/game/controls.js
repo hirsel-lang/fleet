@@ -35,6 +35,8 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
   const captain = el('span', { class: 'hv-captain' });
   const status = el('span', { class: 'hv-status', 'aria-live': 'polite' });
   const helmBtn = el('button', { class: 'hv-btn hv-helm', type: 'button', html: 'Helm<kbd>⇧ ⇧</kbd>' });
+  // The page puts who holds the desktop's input, and the owner's grant/take-back buttons, here.
+  const extra = el('span', { class: 'hv-extra' });
   const screen = el('canvas', { class: 'hv-screen', tabindex: '0', role: 'application' });
   const empty = el('div', { class: 'hv-empty', hidden: '' });
   const stage = el('div', { class: 'hv-stage' }, [screen, empty]);
@@ -51,7 +53,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     palBtns.push([b, code, key]);
     keys.append(b);
   }
-  const focusBox = el('div', { class: 'hv-focus', hidden: '' }, [el('div', { class: 'hv-bar' }, [captain, status, helmBtn]), stage, keys]);
+  const focusBox = el('div', { class: 'hv-focus', hidden: '' }, [el('div', { class: 'hv-bar' }, [captain, status, extra, helmBtn]), stage, keys]);
 
   // Touch helm.
   const trim = el('input', { type: 'range', min: '0', max: '1', step: '0.01', value: '0.5', 'aria-label': 'Sail trim' });
@@ -94,13 +96,15 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
   const latched = new Set();
   let stickyCarry = null;
   let lastShift = -1e9;
+  // Seeing a desktop grants no input: keys and pointer leave only while the page allows it.
+  let canType = false;
 
   function setLatched(code, on) {
     if (on) latched.add(code); else latched.delete(code);
     modBtns.get(code)?.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
   function guestKey(code, key, down) {
-    if (focusId == null) return;
+    if (focusId == null || (down && !canType)) return;
     if (down) pressed.add(code); else pressed.delete(code);
     emit({ kind: 'sail-key', shipId: focusId, code, key, down });
   }
@@ -147,8 +151,12 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
   // Each frame: copy the live source at native resolution into the focus screen.
   function drawFocus(info) {
     if (focusId == null || !info) return;
+    const access = info.access || {};
+    if (canType && !access.canType) releaseAll('control-lost');
+    canType = !!access.canType;
     captain.innerHTML = '';
-    captain.append('Active captain: ', el('b', { text: info.isSelf ? 'you' : info.owner }));
+    captain.append(info.isSelf ? 'Your desktop' : 'Desktop of ', ...(info.isSelf ? [] : [el('b', { text: info.owner })]));
+    screen.classList.toggle('view-only', !canType);
     const src = info.source;
     const w = src ? src.videoWidth || src.width : 640, h = src ? src.videoHeight || src.height : 480;
     if (screen.width !== w || screen.height !== h) { screen.width = w; screen.height = h; }
@@ -158,7 +166,8 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     screen.style.width = `${Math.round(w * s)}px`;
     screen.style.height = `${Math.round(h * s)}px`;
     screen.classList.toggle('pixel', s >= 2);
-    screen.setAttribute('aria-label', `Sail screen of ${info.isSelf ? 'your ship' : info.owner}. Keys go to the program. Press Shift twice or use Helm to return.`);
+    screen.setAttribute('aria-label', `Desktop of ${info.isSelf ? 'your ship' : info.owner}. ${canType ?
+      'Keys and pointer go to the desktop.' : 'View only: you do not hold its input.'} Press Shift twice or use Helm to return.`);
     if (src && info.ready) {
       empty.hidden = true;
       sctx.drawImage(src, 0, 0, w, h);
@@ -166,11 +175,11 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
       sctx.fillStyle = '#0E1630';
       sctx.fillRect(0, 0, w, h);
       empty.hidden = false;
-      empty.textContent = src ? 'Waiting for the first frame…' : 'No program on this sail. It is showing sailcloth.';
+      empty.textContent = src ? 'Waiting for the first frame…' : (access.empty || 'No desktop on this sail. It is flying its pennant.');
     }
     stage.classList.toggle('stale', !!info.stale);
     status.classList.toggle('stale', !!info.stale);
-    status.textContent = info.stale ? `◐ Stale frame · ${Math.round(info.ageMs / 1000)} s old` : src ? '● Live' : '○ No program';
+    status.textContent = info.stale ? `◐ Stale frame · ${Math.round(info.ageMs / 1000)} s old` : src ? '● Live' : '○ No desktop';
   }
 
   // ---- keyboard ----
@@ -208,7 +217,8 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     e.stopPropagation();
     if (e.repeat) return;
     if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-      const now = performance.now();
+      // Time the gesture by when the keys were pressed, not when this busy page got to them.
+      const now = e.timeStamp;
       if (now - lastShift < 380) {
         lastShift = -1e9;
         view.exitFocus('double-shift');
@@ -229,7 +239,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
   // ---- focus screen pointer → normalized tablet coordinates ----
   function screenPointer(type) {
     return (e) => {
-      if (focusId == null) return;
+      if (focusId == null || !canType) return;
       const r = screen.getBoundingClientRect();
       const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
       const y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
@@ -369,6 +379,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     relaxOrbit(k) { if (!down && !orbiting) { orbitYaw *= k; orbitPitch *= k; } },
     reducedMotion,
     update: pollPad,
+    focusExtra: extra,
     showFocus,
     hideFocus,
     drawFocus,

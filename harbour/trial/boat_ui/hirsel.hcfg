@@ -1,0 +1,9 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fleet/boat_ui_trial",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    program: Some(Program(grants: Some([Dir("web"), Clock, Tasks, Stdout, Stderr,
+        Net(Listen(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535))]))),
+)

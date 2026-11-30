@@ -1,0 +1,37 @@
+// Serves the shipped web/ modules for the ocean UI trial. The trial's mock adapter sits in
+// front of this listener and answers only the account, Boat, Room and media contracts.
+type Site: send {
+    files: Arc[std.assets.Manifest],
+}
+
+fn asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, state: Site) ->
+    Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.assets.respond(req, state.files)?
+    std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
+    Ok(Reply(take reply))
+}
+
+pub fn main(net: Net, clock: Clock, tasks: Tasks, out: Stdout, web: Dir, errors: Stderr) -> Result[
+    (), Exit] waits {
+    let files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
+    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port: 0),
+        64))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[Site] = std.router.builder()
+    for method in["GET", "HEAD"] {
+        result.unwrap(std.router.add(mut routes, method, "/{path...}", std.router.raw(asset)))
+    }
+    let routing = result.unwrap(std.router.build(take routes))
+    let mut line = string.from("LISTEN 127.0.0.1:")
+    string.push_u64(mut line, int.widen(address.port))
+    string.push_char(mut line, '\n')
+    result.unwrap(stdout.write(out, line))
+    let make: scoped[view] fn() -> Site = fn() -> Site {
+        Site(files: arc.share(files))
+    }
+    let served = std.http.serve_with_factory(take listeners, clock, tasks, errors,
+        std.http.defaults(), take routing, 64, make, None)
+    served ?=> |_| Exit(status: 1)
+    Ok(())
+}
