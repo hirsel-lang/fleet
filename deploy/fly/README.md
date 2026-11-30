@@ -17,7 +17,11 @@ Generate the Exec policy with four extra executable paths and set
 ```
 
 Captain builds the image and deploys it with this directory's `fly.toml`
-from the same Fleet commit. Only Fly receives the token through its Env grant.
+from the same Fleet commit. The image build compiles Ocean, the SFU and the
+gateway with their packages' grants. The runtime image holds only those
+executables, the web assets, nginx, Python and the `hirsel` CLI, whose
+`launcher run` starts the gateway with the DNS broker its boat.dev Resolve
+grant needs. A start compiles nothing. Only Fly receives the token through its Env grant.
 On the existing volume, Fly stops the old Machine process before starting
 the new image. Ocean first checks Runner's ordinary open. An identity
 refusal runs `bin/ocean --hirsel-install` once, waits for it to close the
@@ -40,7 +44,7 @@ external effects before enabling new creates.
 The Machine provisions three private loopback credentials and keeps the
 32-byte Boat wrapping key and Ed25519 signing key on the private volume.
 Only the gateway receives the staged Boat client ID and client secret. The
-Hirsel launcher grants the client secret for TLS to boat.dev. The gateway
+gateway's built grants allow the client secret only for TLS to boat.dev. The gateway
 and SFU use https://fleet.hirsel.ai as the browser origin.
 
 The public Ocean admits device-backed guests. A consenting Boat user may

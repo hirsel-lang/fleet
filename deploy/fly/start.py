@@ -61,14 +61,8 @@ def start_ocean(start, remove, stopping):
     return open_ocean()
 
 
-def gateway(command):
-    return ["/opt/hirsel/hirsel", command, "harbour", "--locked"]
-
-
 def main():
     os.umask(0o077)
-    if sys.argv[1:] == ["--build-gateway"]:
-        return subprocess.run([*gateway("build"), "-o", "bin/harbour"], check=False).returncode
     if sys.argv[1:]:
         sys.exit("usage: start.py")
     host = os.environ.get("PUBLIC_HOST", "")
@@ -115,7 +109,6 @@ def main():
             env = {"PATH": os.defpath}
             if gateway_only:
                 env.update({name: os.environ[name] for name in ("BOAT_CLIENT_ID", "BOAT_CLIENT_SECRET")})
-                env.update(PATH="/opt/hirsel:" + os.defpath, HOME=fleet.pw_dir, HIRSEL_JOBS="2")
             process = subprocess.Popen(
                 command, env=env,
                 user=fleet.pw_uid if native_user else None,
@@ -152,7 +145,8 @@ def main():
                 print(f"{ocean.args[0]} exited with status {status}", file=sys.stderr)
                 return 1
             start(["bin/sfu", "--origin", origin, *media], native_user=True)
-            start([*gateway("run"), "--", "8082"], native_user=True, gateway_only=True)
+            start(["/opt/hirsel/hirsel", "launcher", "run", "bin/harbour", "--", "8082"],
+                  native_user=True, gateway_only=True)
             start(["/usr/sbin/nginx", "-c", "/etc/nginx/fleet.conf", "-g", "daemon off;"])
             exited = watch.select()
             if not stopping:
