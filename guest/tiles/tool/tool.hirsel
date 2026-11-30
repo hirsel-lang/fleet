@@ -1,5 +1,6 @@
 // `tool fixtures`: writes the wire fixtures in guest/tiles/fixtures/.
-// `tool measure`: encode time and bytes for a 960 × 540 screen.
+// `tool measure`: encode time and bytes per tier for a 960 × 540 screen: typing, scroll, redraw,
+// a full photo-like frame, and a 320 × 180 video region that changes every frame.
 fn put_u32(mut out: Bytes, n: u64) {
     list.put_word_le(mut out, (int.narrow(n) : u32))
 }
@@ -65,13 +66,50 @@ fn scroll(mut px: Bytes, rw: u64, rh: u64, k: u64) {
     list.fill_slice(mut px, (rh - k) * rw * 4, k * rw * 4, 250)
 }
 
+// Photo-like: smooth colour from a random lattice of `cell` pixels, bilinear
+// between lattice points, with grain, as in a video frame. `phase` slides the
+// picture so each frame of a clip differs everywhere.
+fn photo(mut px: Bytes, rw: u64, r: tiles.Rect, lattice: Bytes, lw: u64, cell: u64, phase: u64,
+    mut rng: std.rand.Pcg) {
+    for row in 0u64 .. r.h {
+        let py = row + phase
+        let ly = py / cell % (list.len(lattice) / 3 / lw - 1)
+        let fy = py % cell
+        for col in 0u64 .. r.w {
+            let px_x = col + phase * 2
+            let lx = px_x / cell % (lw - 1)
+            let fx = px_x % cell
+            let at = ((r.y + row) * rw + r.x + col) * 4
+            for c in 0u64 .. 3 {
+                let a: u64 = int.widen(lattice[(ly * lw + lx) * 3 + c])
+                let b: u64 = int.widen(lattice[(ly * lw + lx + 1) * 3 + c])
+                let d: u64 = int.widen(lattice[((ly + 1) * lw + lx) * 3 + c])
+                let e: u64 = int.widen(lattice[((ly + 1) * lw + lx + 1) * 3 + c])
+                let top = a * (cell - fx) + b * fx
+                let bottom = d * (cell - fx) + e * fx
+                let v = (top * (cell - fy) + bottom * fy) / (cell * cell)
+                let grain = std.rand.below(mut rng, 13)
+                px[at + c] = int.narrow(order.min(255, order.max(v + grain, 6) - 6))
+            }
+            px[at + 3] = 255
+        }
+    }
+}
+
+fn random_lattice(lw: u64, lh: u64, mut rng: std.rand.Pcg) -> Bytes {
+    let mut out: Bytes = list.with_capacity(lw * lh * 3)
+    for _ in 0u64 .. lw * lh * 3 {
+        list.push(mut out, int.truncate(std.rand.next(mut rng)))
+    }
+    take out
+}
+
 type Fixture {
     rw: u64,
     rh: u64,
     frames: List[Bytes],
     streams: List[Bytes],
-    counts: List[u64],
-    finals: List[Bytes]
+    counts: List[u64]
 }
 
 // Each frame's damage is sent until the tier is idle, then the next frame.
@@ -79,7 +117,6 @@ fn run_fixture(take frames: List[Bytes], rw: u64, rh: u64, damage: List[List[til
     cursor: Bytes) -> Fixture {
     let mut streams: List[Bytes] = list.new()
     let mut counts: List[u64] = list.new()
-    let mut finals: List[Bytes] = list.new()
     for t in 0u64 .. 3 {
         let tier: u8 = int.narrow(t)
         let mut s = tiles.sender(rw, rh, tier, tiles.budget(tier))
@@ -110,14 +147,10 @@ fn run_fixture(take frames: List[Bytes], rw: u64, rh: u64, damage: List[List[til
                 }
             }
         }
-        let mut image: Bytes = list.new()
-        list.append(mut image, tiles.image(rx))
         list.push(mut streams, take stream)
         list.push(mut counts, n)
-        list.push(mut finals, take image)
     }
-    Fixture(rw, rh, frames: take frames, streams: take streams, counts: take counts,
-        finals: take finals)
+    Fixture(rw, rh, frames: take frames, streams: take streams, counts: take counts)
 }
 
 fn write_fixture(files: Dir, name: String, f: Fixture) -> Result[(), String] waits {
@@ -139,7 +172,6 @@ fn write_fixture(files: Dir, name: String, f: Fixture) -> Result[(), String] wai
     }
     for t in 0u64 .. 3 {
         std.file.write(files, "\(name)/tier\(t).stream", f.streams[t]) ?=> |_| "write stream"
-        std.file.write(files, "\(name)/tier\(t)-final.rgba", f.finals[t]) ?=> |_| "write final"
     }
     Ok(())
 }
@@ -226,6 +258,26 @@ fn fixtures(files: Dir) -> Result[(), String] waits {
     list.push(mut wframes, take w0)
     list.push(mut wframes, take w1)
     write_fixture(files, "wide", run_fixture(take wframes, ww, wh, wdamage, list.new()))?
+    // photo: a text desktop with a 128 × 72 video playing in it, five frames.
+    let (pw, ph) = (256u64, 144u64)
+    let video = tiles.Rect(x: 64, y: 36, w: 128, h: 72)
+    let clip = random_lattice(16, 16, mut rng)
+    let mut page: Bytes = list.new()
+    desktop(mut page, pw, ph, mut rng)
+    let mut pframes: List[Bytes] = list.new()
+    let mut pdamage: List[List[tiles.Rect]] = list.new()
+    for k in 0u64 .. 5 {
+        let mut f: Bytes = list.new()
+        list.append(mut f, page)
+        photo(mut f, pw, video, clip, 16, 14, k * 3, mut rng)
+        list.push(mut pframes, take f)
+        list.push(mut pdamage, one_rect(if k == 0 {
+            tiles.Rect(x: 0, y: 0, w: pw, h: ph)
+        } else {
+            video
+        }))
+    }
+    write_fixture(files, "photo", run_fixture(take pframes, pw, ph, pdamage, list.new()))?
     Ok(())
 }
 
@@ -288,9 +340,21 @@ fn measure(c: Clock, out: Stdout) -> Result[(), String] waits {
     let mut other: Bytes = list.new()
     desktop(mut other, rw, rh, mut rng)
     let all = tiles.Rect(x: 0, y: 0, w: rw, h: rh)
+    // A whole photo-like frame, and two frames of a 320 × 180 video on the page.
+    let clip = random_lattice(80, 48, mut rng)
+    let mut film: Bytes = list.new()
+    list.append(mut film, page)
+    photo(mut film, rw, all, clip, 80, 14, 0, mut rng)
+    let video = tiles.Rect(x: 320, y: 180, w: 320, h: 180)
+    let mut played: Bytes = list.new()
+    list.append(mut played, page)
+    photo(mut played, rw, video, clip, 80, 14, 0, mut rng)
+    let mut playing: Bytes = list.new()
+    list.append(mut playing, page)
+    photo(mut playing, rw, video, clip, 80, 14, 3, mut rng)
     let mut report = "case tier median_us bytes messages\n"
-    let names: Inline[String, 3] =["typing", "scroll", "redraw"]
-    for k in 0u64 .. 3 {
+    let names: Inline[String, 5] =["typing", "scroll", "redraw", "photo", "video"]
+    for k in 0u64 .. 5 {
         for t in 0u64 .. 3 {
             let tier: u8 = int.narrow(t)
             let mut times: List[u64] = list.new()
@@ -300,8 +364,12 @@ fn measure(c: Clock, out: Stdout) -> Result[(), String] waits {
                     encode_frame(c, page, typed, tiles.Rect(x: 200, y: 296, w: 84, h: 16), tier)
                 } else if k == 1 {
                     encode_frame(c, page, scrolled, all, tier)
-                } else {
+                } else if k == 2 {
                     encode_frame(c, page, other, all, tier)
+                } else if k == 3 {
+                    encode_frame(c, page, film, all, tier)
+                } else {
+                    encode_frame(c, played, playing, video, tier)
                 }
                 list.push(mut times, last.ns)
             }

@@ -3,7 +3,11 @@ pkg_v1.Package(
     version: "1.0.0",
     charge: ChargeV1,
     sources: [("wire.hirsel", "tiles"), ("send.hirsel", "tiles")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    dependencies: [("image_core", Published(package: "hirsel.ai/image_core", major: 1,
+        root: "sha256:03ad1ee66bfe6ae9bc9e9a90b92cc3bce4a0e0838e994f5a4cb9996198256932",
+        locator: Git(url: "https://github.com/hirsel-lang/codecs",
+        rev: "0c9f88d0e082e167124362f2ed40e68b86a665d6", reference: None, dir: Some("image_core")),
+        authority: [])), ("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(sources: [("tiles_law.hirsel", "tiles_law")], root_limit: Some(1073741824),
         grants: [], runs: [])),
 )

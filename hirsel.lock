@@ -88,7 +88,7 @@ edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/turn@1", "hirsel.ai/webrtc_sfu@1"
 id = "hirsel.ai/fleet/tiles@1"
 version = "1.0.0"
 source = "member:guest/tiles"
-edges = ["std@1"]
+edges = ["hirsel.ai/image_core@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/tiles_tool@1"
@@ -107,6 +107,13 @@ id = "hirsel.ai/fleet/x11_probe@1"
 version = "1.0.0"
 source = "member:guest/x11/probe"
 edges = ["hirsel.ai/fleet/x11@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/image_core@1"
+version = "1.0.1"
+root = "sha256:03ad1ee66bfe6ae9bc9e9a90b92cc3bce4a0e0838e994f5a4cb9996198256932"
+source = "git:https://github.com/hirsel-lang/codecs#0c9f88d0e082e167124362f2ed40e68b86a665d6/image_core"
+edges = ["media_bits@1", "media_container@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/media_bits@1"
@@ -194,6 +201,16 @@ edges = ["std@1", "store@1"]
 id = "mcp@1"
 source = "toolchain"
 edges = ["std@1"]
+
+[[package]]
+id = "media_bits@1"
+source = "toolchain"
+edges = ["std@1"]
+
+[[package]]
+id = "media_container@1"
+source = "toolchain"
+edges = ["media_bits@1", "std@1"]
 
 [[package]]
 id = "runner@1"

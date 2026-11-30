@@ -1,4 +1,4 @@
-// One tier's sender (GUEST-SPEC §1.3, §1.5, §1.8, §3.2–3.3, §4.2–4.4):
+// One tier's sender (GUEST-SPEC §1.3, §1.5, §1.8, §3.2–3.3, §4.2–4.5):
 // damage and owed tiles in, `Tiles` messages out, inside a byte budget.
 // Time is passed in as monotonic nanoseconds; nothing here waits.
 /// Frame tick, 15 Hz.
@@ -23,14 +23,22 @@ const NS: u64 = 1000000000
 
 const BUDGETS: Inline[u64, 3] =[250000, 100000, 40000]
 
+const QUALITIES: Inline[u8, 3] =[40, 40, 60]
+
 /// The default budget of tier `t` in bytes per second (§0.2).
 pub fn budget(t: u8) -> u64 {
     BUDGETS[int.widen(t)]
 }
 
+/// The JPEG quality of tier `t` (§4.5).
+pub fn jpeg_quality(t: u8) -> u8 {
+    QUALITIES[int.widen(t)]
+}
+
 type Encoded {
     rect: Rect,
     tiles: u64,
+    codec: u8,
     payload: Bytes
 }
 
@@ -38,8 +46,8 @@ pub opaque type Sender {
     g: Geometry,
     budget: u64,
     demand: u64,
-    // The tier image as last put into a frame.
-    shadow: Bytes,
+    // The tier image as last put into a frame, `W × H` RGBA.
+    shadow: image_core.image.Raster,
     pending: List[bool],
     owed: List[bool],
     // Tiles of the frame in flight not yet sent.
@@ -67,11 +75,11 @@ pub opaque type Sender {
 /// second (`send.budget(t)` by default) and no demand.
 pub fn sender(rw: u64, rh: u64, t: u8, rate: u64) -> Sender {
     let g = geometry(rw, rh, t)
-    let mut s = Sender(g, budget: rate, demand: 0, shadow: list.new(), pending: list.new(),
-        owed: list.new(), queued: list.new(), queue: list.new(), head: 0, staged: list.new(),
-        staged_head: 0, staged_tiles: 0, tokens: BURST * NS, at_ns: None, frame: 0, next_frame: 0,
-        index: 0, sweep_at: None, sweep_next: 0, refreshed_at: None, cursor_owed: false,
-        scratch: list.new())
+    let mut s = Sender(g, budget: rate, demand: 0, shadow: image_core.image.Raster(width: 0,
+        height: 0, rgba: list.new()), pending: list.new(), owed: list.new(), queued: list.new(),
+        queue: list.new(), head: 0, staged: list.new(), staged_head: 0, staged_tiles: 0,
+        tokens: BURST * NS, at_ns: None, frame: 0, next_frame: 0, index: 0, sweep_at: None,
+        sweep_next: 0, refreshed_at: None, cursor_owed: false, scratch: list.new())
     reset_image(mut s)
     take s
 }
@@ -82,8 +90,10 @@ pub fn tier_geometry(s: Sender) -> Geometry {
 
 fn reset_image(mut s: Sender) {
     let n = tile_count(s.g)
-    list.clear(mut s.shadow)
-    list.fill(mut s.shadow, s.g.w * s.g.h * 4, 0)
+    s.shadow.width = int.narrow(s.g.w)
+    s.shadow.height = int.narrow(s.g.h)
+    list.clear(mut s.shadow.rgba)
+    list.fill(mut s.shadow.rgba, s.g.w * s.g.h * 4, 0)
     list.clear(mut s.pending)
     list.fill(mut s.pending, n, false)
     list.clear(mut s.owed)
@@ -300,9 +310,9 @@ fn start_frame(mut s: Sender, screen: Bytes) {
             let r = tile_rect(s.g, i)
             list.clear(mut s.scratch)
             downscale(s.g, screen, r, mut s.scratch)
-            if s.owed[i] || differs(s.shadow, w, r, s.scratch) {
+            if s.owed[i] || differs(s.shadow.rgba, w, r, s.scratch) {
                 for row in 0u64 .. r.h {
-                    list.copy_from_slice(mut s.shadow, ((r.y + row) * w + r.x) * 4, list.slice(
+                    list.copy_from_slice(mut s.shadow.rgba, ((r.y + row) * w + r.x) * 4, list.slice(
                         s.scratch, row * r.w * 4, (row + 1) * r.w * 4))
                 }
                 list.push(mut s.queue, i)
@@ -319,25 +329,49 @@ fn start_frame(mut s: Sender, screen: Bytes) {
     }
 }
 
-// Encodes `n` tiles from queue position `p` as records, splitting a run
-// whose payload alone would overflow a message at ceil(n/2) (§1.3).
+// Encodes `n` tiles from queue position `p` as records. A run whose raw
+// DEFLATE payload exceeds a third of its raw size is JPEG instead (§4.5);
+// either way, a run whose payload alone would overflow a message is split
+// at ceil(n/2) and each half is a run again (§1.3). DEFLATE stops as soon
+// as it passes a third, so a JPEG run costs only that much DEFLATE.
 fn encode_run(mut s: Sender, p: u64, n: u64) {
     let first = tile_rect(s.g, s.queue[p])
     let last = tile_rect(s.g, s.queue[p + n - 1])
     let rect = Rect(x: first.x, y: first.y, w: last.x + last.w - first.x, h: first.h)
+    let raw = rect.w * rect.h * 4
     list.clear(mut s.scratch)
-    gather(s.shadow, s.g.w, rect, mut s.scratch)
-    match deflate_within(s.scratch, PAYLOAD_MAX) {
-        Some(payload) => list.push(mut s.staged, Encoded(rect, tiles: n, payload)),
-        None => {
-            if n == 1 {
-                fail("tiles: one tile over the message bound")
+    gather(s.shadow.rgba, s.g.w, rect, mut s.scratch)
+    match deflate_within(s.scratch, raw / 3) {
+        Some(payload) => {
+            if list.len(payload) <= PAYLOAD_MAX {
+                list.push(mut s.staged, Encoded(rect, tiles: n, codec: CODEC_DEFLATE, payload))
+                return
             }
-            let left = (n + 1) / 2
-            encode_run(mut s, p, left)
-            encode_run(mut s, p + left, n - left)
+        },
+        None => {
+            let mut payload: Bytes = list.new()
+            let area = image_core.image.Rect(x: int.narrow(rect.x), y: int.narrow(rect.y),
+                width: int.narrow(rect.w), height: int.narrow(rect.h))
+            let limits = image_core.image.Limits(max_bytes: PAYLOAD_MAX,
+                max_header_bytes: PAYLOAD_MAX, max_pixels: rect.w * rect.h, max_frames: 1,
+                max_steps: ~0u64)
+            match image_core.image.encode_jpeg(mut payload, s.shadow, area, jpeg_quality(s.g.t),
+                limits) {
+                Ok(()) => {
+                    list.push(mut s.staged, Encoded(rect, tiles: n, codec: CODEC_JPEG, payload))
+                    return
+                },
+                Error(ByteLimit) => (),
+                Error(_) => fail("tiles: JPEG of \(rect.w) x \(rect.h) refused"),
+            }
         },
     }
+    if n == 1 {
+        fail("tiles: one tile over the message bound")
+    }
+    let left = (n + 1) / 2
+    encode_run(mut s, p, left)
+    encode_run(mut s, p + left, n - left)
 }
 
 // Stages the records of the next run after what is staged. False when the
@@ -421,7 +455,7 @@ pub fn tick(mut s: Sender, screen: Bytes, now_ns: u64, credits: u64, cursor: Byt
         let mut msg: Bytes = list.with_capacity(size)
         open_tiles(mut msg, last, s.index, s.frame, s.g)
         for k in s.staged_head .. s.staged_head + records {
-            put_record(mut msg, s.staged[k].rect, CODEC_DEFLATE, s.staged[k].payload)
+            put_record(mut msg, s.staged[k].rect, s.staged[k].codec, s.staged[k].payload)
         }
         close_tiles(mut msg, int.narrow(records))
         for p in s.head .. s.head + tiles {
