@@ -1,6 +1,4 @@
-import { BrowserStorage } from './sdk/client/durable-browser.js';
-import { Client } from './sdk/client/live.js';
-import { bind, identity, kind, want } from './sdk/ocean/entries.js';
+import { openPlace } from './sdk/ocean/place.js';
 import { loadPrediction } from './prediction.js';
 
 const encoder = new TextEncoder();
@@ -87,21 +85,15 @@ export class HarbourSession {
     const signal = link.controller.signal;
     try {
       link.token = await this.credential();
-      const url = new URL('/ocean/wire', location.href);
-      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const client = await Client.open({
-        url: url.href, storage: new BrowserStorage('hirsel:' + url.href + ':' + identity.n_place),
-        crashDurable: true, wants: want, kinds: kind, identity,
+      const place = await openPlace('/ocean/wire', {
+        profile: location.protocol === 'http:' ? 'dev' : undefined,
         credential: async () => encoder.encode(link.token),
-        socket: (address, protocol) => {
-          const socket = new WebSocket(address, protocol);
-          socket.addEventListener('close', event => {
-            if (event.code === 1013) this.refuse(link, new Refused(undefined, 'WebSocket close 1013'));
-          });
-          return socket;
-        },
-        onState: state => {
-          if (['ConnectDenied', 'Fenced', 'Unbound', 'Incompatible', 'StorageUnavailable'].includes(state)) {
+        socket: (address, protocol) => new WebSocket(address, protocol),
+        onState: (state, closeCode) => {
+          if (state === 'Backoff') {
+            this.refuse(link, new Refused(undefined,
+              closeCode === undefined ? 'Connection lost' : `WebSocket close ${closeCode}`));
+          } else if (['ConnectDenied', 'Fenced', 'Unbound', 'Incompatible', 'StorageUnavailable'].includes(state)) {
             this.refuse(link, new Refused(undefined, state));
           }
         },
@@ -113,12 +105,11 @@ export class HarbourSession {
         },
       });
       if (signal.aborted) {
-        await client.close();
+        await place.close();
         signal.throwIfAborted();
       }
-      link.place = client;
+      link.place = place;
       if (link.refusal) throw link.refusal;
-      const place = bind(client);
       let ticket;
       while (!signal.aborted) {
         const result = await place.call.main.open(this.name == null ? { tag: 'None' } :
@@ -158,7 +149,7 @@ export class HarbourSession {
         onFull: () => this.refuse(link, new Refused(undefined, 'Full')),
         onLost: () => link.pending?.reject(new Refused(undefined, 'Room messages lost')),
       });
-      link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 200_000 });
+      link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 250_000 });
       if (this.readRoom(link)) opening.resolve();
       await opening.promise;
       if (link.refusal) throw link.refusal;
