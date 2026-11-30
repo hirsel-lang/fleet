@@ -397,16 +397,18 @@ fn start_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
     }
 }
 
+// OAuth redirects carry form-encoded queries (RFC 6749 4.1.2), where `+` is a
+// space; std.http.query_param decodes only percent escapes.
 fn query_text(req: std.http.Request, name: String, max: u64) -> Result[Option[String], u16] {
-    match std.http.query_param(req, name) {
-        Ok(Some(take v)) => {
-            if string.byte_len(v) == 0 || string.byte_len(v) > max {
+    let raw: Bytes = clone(std.http.query(req))
+    match form_field(raw, string.as_bytes(name))? {
+        Some(take v) => {
+            if list.len(v) == 0 || list.len(v) > max {
                 return Error(400)
             }
-            Ok(Some(take v))
+            Ok(Some(string.from_utf8(take v) ?=> |_| 400u16))
         },
-        Ok(None) => Ok(None),
-        Error(_) => Error(400),
+        None => Ok(None),
     }
 }
 

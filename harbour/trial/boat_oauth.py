@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""Boat sign-in and sandbox lifecycle against a loopback TLS mock Boat.
+
+--suite lifecycle runs the Store laws (provided clock, disposable Disk Store,
+Store restarts) and then the real processes: a disposable Ocean Place on
+127.0.0.1:18004 and the Harbour gateway under the Hirsel launcher, driven
+through its HTTP entry. The mock counts provider operations per Boat identity
+and never prints a token; every log and the Store volume are scanned for the
+sentinel tokens at the end.
+"""
+
+import argparse
+import base64
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+FLEET = Path(__file__).resolve().parents[2]
+CLIENT_ID = "fixture-client"
+CLIENT_SECRET = "fixture +&=% client secret"
+ISSUER = "https://boat.dev"
+SCOPES = "account.read sandbox.read desktop exec sandbox.create sandbox.delete-own"
+SENTINEL = "SENTINEL"
+# Fixed ports inside the private network namespace; grants are baked at build time.
+MOCK_PORT = 18443
+HARBOUR_PORT = 18080
+
+
+class Fail(Exception):
+    pass
+
+
+def check(condition, message):
+    if not condition:
+        raise Fail(message)
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+class Boat:
+    """Provider state shared by the mock's handler threads."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.counts = {}
+        self.codes = {}
+        self.access = {}
+        self.refresh = {}
+        self.spent_refresh = set()
+        self.users = {}
+        self.sandboxes = {}
+        self.idempotency = {}
+        self.operations = {}
+        self.modes = {}
+        self.next_user = None
+        self.authorizations = []
+        self.hold_create = threading.Event()
+        self.hold_create.set()
+        self.serial = 0
+        self.paths = []
+
+    def count(self, user, op):
+        with self.lock:
+            self.counts.setdefault(user, {}).setdefault(op, 0)
+            self.counts[user][op] += 1
+
+    def n(self, user, op):
+        with self.lock:
+            return self.counts.get(user, {}).get(op, 0)
+
+    def once(self, mode):
+        with self.lock:
+            left = self.modes.get(mode, 0)
+            if left:
+                self.modes[mode] = left - 1
+                return True
+            return False
+
+    def arm(self, mode, times=1):
+        with self.lock:
+            self.modes[mode] = times
+
+    def token(self, kind, user):
+        with self.lock:
+            self.serial += 1
+            # Access tokens are RFC 6750 b64token; refresh tokens are opaque and
+            # carry form-reserved characters.
+            tail = "" if kind == "access" else " +&=%"
+            return f"{SENTINEL}_{kind}_{user}_{self.serial}{tail}"
+
+    def issue(self, user, scopes, lifetime):
+        access = self.token("access", user)
+        refresh = self.token("refresh", user)
+        with self.lock:
+            self.access[access] = user
+            self.refresh[refresh] = user
+        return {"access_token": access, "refresh_token": refresh, "scope": scopes,
+                "token_type": "Bearer", "expires_in": lifetime}
+
+
+class MockServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Dropped replies and aborted TLS sessions are staged faults, not mock bugs.
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError)):
+            return
+        super().handle_error(request, client_address)
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        pass
+
+    @property
+    def boat(self):
+        return self.server.boat
+
+    def reply(self, status, data=None, *, location=None):
+        raw = b"" if data is None else json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        if location is not None:
+            self.send_header("Location", location)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def fail(self, status, code):
+        # Boat's documented error envelope (docs.boat.dev/api/v1.md#error-model).
+        return self.reply(status, {"ok": False, "type": "sandbox.error", "status": status,
+                                   "code": code, "message": code,
+                                   "error": {"code": code, "message": code, "status": status}})
+
+    def drop(self):
+        # The provider acted but its reply is lost.
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def bearer(self):
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            return None
+        with self.boat.lock:
+            return self.boat.access.get(header[7:])
+
+    def body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(length) if length else b""
+
+    def do_GET(self):
+        self.boat.paths.append("GET " + self.path.split("?")[0])
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+        origin = self.server.origin
+        if url.path == "/.well-known/oauth-authorization-server":
+            base = origin + "/api/box/oauth2/"
+            return self.reply(200, {"issuer": ISSUER, "authorization_endpoint": base + "authorize",
+                                    "token_endpoint": base + "token",
+                                    "revocation_endpoint": base + "revoke"})
+        if url.path == "/api/box/oauth2/authorize":
+            one = {k: v[0] for k, v in query.items() if len(v) == 1}
+            check(len(one) == len(query), "authorize repeated a parameter")
+            check(one.get("client_id") == CLIENT_ID, "authorize client id")
+            check(one.get("response_type") == "code", "authorize response type")
+            check(one.get("code_challenge_method") == "S256", "authorize without S256 PKCE")
+            check(one.get("scope") == SCOPES, "authorize scope")
+            check(len(one.get("state", "")) >= 22, "authorize state too short")
+            user = self.boat.next_user
+            code = f"c o+d&e=% {secrets.token_hex(8)}"
+            with self.boat.lock:
+                self.boat.codes[code] = {"user": user, "challenge": one["code_challenge"],
+                                         "redirect": one["redirect_uri"], "used": False}
+                self.boat.authorizations.append(one)
+            target = one["redirect_uri"] + "?" + urllib.parse.urlencode(
+                {"code": code, "state": one["state"], "iss": ISSUER})
+            return self.reply(302, location=target)
+        user = self.bearer()
+        if user is None:
+            return self.fail(401, "unauthorized")
+        if url.path == "/api/v1/me":
+            self.boat.count(user, "me")
+            if self.boat.once("me-drop"):
+                return self.drop()
+            profile = self.boat.users[user]
+            if self.boat.once("me-missing-id"):
+                return self.reply(200, {"user": {"login": profile["login"]}})
+            return self.reply(200, {"user": {"id": user, "login": profile["login"],
+                                             "displayName": profile["display"]}})
+        if url.path == "/api/v1/sandboxes":
+            self.boat.count(user, "list")
+            org = query.get("org", [""])[0]
+            rows = [s for s in self.boat.sandboxes.values()
+                    if s["org"] == org and user in s["visible"] and s["state"] != "deleted"]
+            return self.reply(200, {"sandboxes": [
+                {"id": s["id"], "name": s["name"], "state": s["state"], "labels": s["labels"]}
+                for s in rows], "pageInfo": {"nextCursor": None}})
+        match = re.fullmatch(r"/api/v1/deletion-operations/(bdop_\w+)", url.path)
+        if match:
+            self.boat.count(user, "poll")
+            op = self.boat.operations.get(match.group(1))
+            if op is None or op["user"] != user:
+                return self.fail(404, "not_found")
+            op["polls"] += 1
+            status = "completed" if op["polls"] >= 2 else "processing"
+            if status == "completed":
+                self.boat.sandboxes[op["sandbox"]]["state"] = "deleted"
+            return self.reply(200, {"operation": {"id": op["id"], "status": status}})
+        return self.fail(404, "not_found")
+
+    def do_POST(self):
+        self.boat.paths.append("POST " + self.path.split("?")[0])
+        url = urllib.parse.urlsplit(self.path)
+        raw = self.body()
+        if url.path.startswith("/api/box/oauth2/"):
+            check(self.headers.get("Content-Type") == "application/x-www-form-urlencoded",
+                  "token form content type")
+            form = urllib.parse.parse_qs(raw.decode("ascii"), strict_parsing=True,
+                                         keep_blank_values=True)
+            check(all(len(v) == 1 for v in form.values()), "token form repeated a field")
+            form = {k: v[0] for k, v in form.items()}
+            if url.path.endswith("/revoke"):
+                with self.boat.lock:
+                    user = self.boat.refresh.get(form.get("token")) or "unknown"
+                self.boat.count(user, "revoke")
+                with self.boat.lock:
+                    self.boat.refresh.pop(form.get("token"), None)
+                return self.reply(200, {})
+            if form.get("client_id") != CLIENT_ID or form.get("client_secret") != CLIENT_SECRET:
+                self.boat.paths.append("refused:client")
+                return self.reply(401, {"error": "invalid_client"})
+            if form.get("grant_type") == "authorization_code":
+                with self.boat.lock:
+                    grant = self.boat.codes.get(form.get("code"))
+                    fresh = grant is not None and not grant["used"]
+                    if grant is not None:
+                        grant["used"] = True
+                user = grant["user"] if grant else "unknown"
+                self.boat.count(user, "exchange")
+                if not fresh or form.get("redirect_uri") != grant["redirect"]:
+                    self.boat.paths.append(f"refused:code fresh={fresh} keys={sorted(form)}")
+                    return self.reply(400, {"error": "invalid_grant"})
+                challenge = b64url(hashlib.sha256(form.get("code_verifier", "").encode()).digest())
+                if challenge != grant["challenge"]:
+                    self.boat.paths.append("refused:verifier")
+                    self.boat.count(user, "bad-verifier")
+                    return self.reply(400, {"error": "invalid_grant"})
+                tokens = self.boat.issue(user, self.boat.users[user]["scopes"],
+                                         self.boat.users[user]["lifetime"])
+                if self.boat.once("exchange-drop"):
+                    return self.drop()
+                return self.reply(200, tokens)
+            if form.get("grant_type") == "refresh_token":
+                presented = form.get("refresh_token")
+                with self.boat.lock:
+                    user = self.boat.refresh.pop(presented, None)
+                    reused = presented in self.boat.spent_refresh
+                    self.boat.spent_refresh.add(presented)
+                if user is None:
+                    self.boat.count("unknown", "refresh-reuse" if reused else "refresh-unknown")
+                    return self.reply(400, {"error": "invalid_grant"})
+                self.boat.count(user, "refresh")
+                profile = self.boat.users[user]
+                return self.reply(200, self.boat.issue(user, profile["scopes"], profile["lifetime"]))
+            return self.reply(400, {"error": "unsupported_grant_type"})
+        user = self.bearer()
+        if user is None:
+            return self.fail(401, "unauthorized")
+        if url.path == "/api/v1/sandboxes":
+            org = urllib.parse.parse_qs(url.query).get("org", [""])[0]
+            key = self.headers.get("Idempotency-Key", "")
+            check(len(key) >= 32, "create without an idempotency key")
+            self.boat.count(user, "create-request")
+            body = json.loads(raw)
+            if self.boat.once("create-in-progress"):
+                return self.fail(409, "idempotency_in_progress")
+            with self.boat.lock:
+                prior = self.boat.idempotency.get((user, org, key))
+            if prior is not None:
+                if prior["body"] != raw:
+                    return self.fail(409, "idempotency_key_reused")
+                sandbox = self.boat.sandboxes[prior["id"]]
+            else:
+                self.boat.count(user, "charged")
+                with self.boat.lock:
+                    self.boat.serial += 1
+                    sid = f"sbx_{self.boat.serial}"
+                    sandbox = {"id": sid, "name": body["name"], "state": "running", "org": org,
+                               "labels": body.get("labels", {}), "visible": {user}, "owner": user}
+                    self.boat.sandboxes[sid] = sandbox
+                    self.boat.idempotency[(user, org, key)] = {"id": sid, "body": raw}
+            self.boat.hold_create.wait(60)
+            if self.boat.once("create-drop"):
+                return self.drop()
+            return self.reply(202, {"sandbox": {"id": sandbox["id"], "name": sandbox["name"],
+                                                "state": "starting", "labels": sandbox["labels"]}})
+        return self.fail(404, "not_found")
+
+    def do_DELETE(self):
+        self.boat.paths.append("DELETE " + self.path.split("?")[0])
+        url = urllib.parse.urlsplit(self.path)
+        user = self.bearer()
+        if user is None:
+            return self.fail(401, "unauthorized")
+        match = re.fullmatch(r"/api/v1/sandboxes/([\w-]+)", url.path)
+        if not match:
+            return self.fail(404, "not_found")
+        sid = match.group(1)
+        self.boat.count(user, "delete")
+        sandbox = self.boat.sandboxes.get(sid)
+        if sandbox is None or user not in sandbox["visible"] or sandbox["state"] == "deleted":
+            return self.fail(404, "not_found")
+        if self.headers.get("X-Ascii-Confirm-Delete") != sid:
+            return self.fail(400, "confirmation_required")
+        if sandbox["owner"] != user:
+            return self.fail(403, "forbidden")
+        with self.boat.lock:
+            op = next((o for o in self.boat.operations.values() if o["sandbox"] == sid), None)
+            if op is None:
+                self.boat.serial += 1
+                op = {"id": f"bdop_{self.boat.serial}", "sandbox": sid, "user": user, "polls": 0}
+                self.boat.operations[op["id"]] = op
+        if self.boat.once("delete-drop"):
+            return self.drop()
+        return self.reply(202, {"operation": {"id": op["id"], "status": "pending"}})
+
+
+class Browser:
+    """One browser profile against the gateway: a cookie jar and fetch metadata."""
+
+    def __init__(self, origin, port):
+        self.origin = origin
+        self.port = port
+        self.cookies = {}
+
+    def request(self, method, path, *, body=None, headers=None, same_origin=True):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        h = {"Host": f"127.0.0.1:{self.port}"}
+        if same_origin:
+            h["Origin"] = self.origin
+            h["Sec-Fetch-Site"] = "same-origin"
+        if self.cookies:
+            h["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        h.update(headers or {})
+        if body is not None and "Content-Type" not in h:
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        conn.request(method, path, body=body, headers=h)
+        response = conn.getresponse()
+        data = response.read()
+        set_cookies = response.headers.get_all("Set-Cookie") or []
+        for line in set_cookies:
+            name, _, rest = line.partition("=")
+            value = rest.split(";", 1)[0]
+            self.cookies[name.strip()] = value
+        conn.close()
+        return response.status, response.headers, data, set_cookies
+
+    def session(self):
+        status, _, data, _ = self.request("GET", "/auth/session")
+        check(status == 200, f"session status {status}")
+        return json.loads(data)
+
+    def start(self):
+        csrf = self.session()["csrf"]
+        status, headers, _, _ = self.request("POST", "/auth/boat/start",
+                                             body=urllib.parse.urlencode({"csrf": csrf}))
+        check(status == 303, f"start status {status}")
+        return headers["Location"]
+
+    def callback(self, url):
+        parts = urllib.parse.urlsplit(url)
+        status, headers, _, set_cookies = self.request("GET", parts.path + "?" + parts.query,
+                                                       same_origin=False)
+        check(status == 303, f"callback status {status}")
+        return headers["Location"], set_cookies
+
+    def json(self, method, path, payload):
+        csrf = self.session()["csrf"]
+        status, _, data, _ = self.request(method, path, body=json.dumps(payload).encode(),
+                                          headers={"Content-Type": "application/json",
+                                                   "X-Fleet-Csrf": csrf})
+        return status, (json.loads(data) if data else None)
+
+
+def authorize(boat, context, url, user):
+    """The provider's consent page: returns the callback URL Boat redirects to."""
+    boat.next_user = user
+    parts = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPSConnection("localhost", parts.port, context=context, timeout=30)
+    conn.request("GET", parts.path + "?" + parts.query)
+    response = conn.getresponse()
+    response.read()
+    conn.close()
+    check(response.status == 302, f"authorize status {response.status}")
+    return response.headers["Location"]
+
+
+def wait_for(predicate, message, timeout=40):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.25)
+    raise Fail(message)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def private_file(path, data):
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+
+
+class Processes:
+    def __init__(self, hirsel, root, mock_port, harbour_port, digest):
+        self.hirsel = hirsel
+        self.root = root
+        self.mock_port = mock_port
+        self.port = harbour_port
+        self.digest = digest
+        self.ocean = None
+        self.harbour = None
+        self.logs = root / "logs"
+        self.logs.mkdir(exist_ok=True)
+        self.env = {"PATH": os.environ.get("PATH", os.defpath),
+                    "TMPDIR": os.environ.get("TMPDIR", str(root)),
+                    "HIRSEL_JOBS": os.environ.get("HIRSEL_JOBS", "4")}
+
+    def build(self):
+        subprocess.run([self.hirsel, "build", str(FLEET / "harbour/ocean"), "-o",
+                        str(self.root / "bin/ocean")], check=True, env=self.env, cwd=FLEET,
+                       stdout=subprocess.DEVNULL)
+        subprocess.run(self.harbour_build(), check=True, env=self.env, cwd=FLEET,
+                       stdout=subprocess.DEVNULL)
+
+    def start_ocean(self):
+        for attempt in range(2):
+            log = open(self.logs / "ocean.log", "ab")
+            self.ocean = subprocess.Popen([str(self.root / "bin/ocean")], cwd=self.root,
+                                          env=self.env, stdout=log, stderr=log)
+            deadline = time.monotonic() + 60
+            while self.ocean.poll() is None and time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", 18004), timeout=0.2):
+                        return
+                except OSError:
+                    time.sleep(0.1)
+            status = self.ocean.poll()
+            if status == 78 and attempt == 0:
+                subprocess.run([str(self.root / "bin/ocean"), "--hirsel-install"], cwd=self.root,
+                               env=self.env, check=True, stdout=log, stderr=log)
+                continue
+            raise Fail(f"ocean did not listen (status {status})")
+
+    def harbour_build(self):
+        net = (f"Net=Listen 127.0.0.1/32 {self.port}-{self.port};"
+               f"Connect 127.0.0.1/32 18004-18005;Resolve localhost;"
+               f"Connect 127.0.0.1/32 {self.mock_port}-{self.mock_port};"
+               f"Tls localhost {self.mock_port}-{self.mock_port} Roots=sha256:{self.digest}")
+        return [self.hirsel, "build", str(FLEET / "harbour"), "-o", str(self.root / "bin/harbour"),
+                "--dir", str(self.root / "web"), "--dir", str(self.root / "vm/dist"),
+                "--dir", str(self.root / "ocean-volume/harbour-private"),
+                "--grant", net, "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
+                "--grant", "Stdout", "--grant", "Stderr", "--grant", "Env=BOAT_CLIENT_ID",
+                "--grant", "Secret:client_secret=env:BOAT_CLIENT_SECRET to localhost",
+                "--grant", f"Secret:wrapping_key=file:{self.root / 'boat-wrap.key'} wrap"]
+
+    def start_harbour(self):
+        env = dict(self.env, BOAT_CLIENT_ID=CLIENT_ID, BOAT_CLIENT_SECRET=CLIENT_SECRET)
+        log = open(self.logs / "harbour.log", "ab")
+        # Native DNS needs the launcher, so Harbour starts under hirsel run.
+        command = self.harbour_build()
+        command[1] = "run"
+        command += ["--", str(self.port), "--boat-mock", f"https://localhost:{self.mock_port}"]
+        self.harbour = subprocess.Popen(command, cwd=self.root, env=env,
+                                        stdout=log, stderr=log)
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            if self.harbour.poll() is not None:
+                raise Fail(f"harbour exited {self.harbour.returncode}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.2)
+        raise Fail("harbour did not listen")
+
+    @staticmethod
+    def stop(process, name):
+        if process is None or process.poll() is not None:
+            return
+        comm = subprocess.run(["ps", "-o", "comm=", "-p", str(process.pid)], capture_output=True,
+                              text=True).stdout.strip()
+        check(comm in (name, "hirsel", "harbour", "ocean"), f"unexpected process {comm}")
+        process.kill()
+        process.wait()
+
+    def kill_harbour(self):
+        # The launcher runs the program as a child; kill the whole group it started.
+        self.stop_tree(self.harbour)
+        self.harbour = None
+
+    def stop_tree(self, process):
+        if process is None or process.poll() is not None:
+            return
+        children = subprocess.run(["pgrep", "-P", str(process.pid)], capture_output=True,
+                                  text=True).stdout.split()
+        for child in children:
+            comm = subprocess.run(["ps", "-o", "comm=", "-p", child], capture_output=True,
+                                  text=True).stdout.strip()
+            if comm in ("harbour", "place", "ocean"):
+                os.kill(int(child), 9)
+        process.kill()
+        process.wait()
+
+    def kill_ocean(self):
+        self.stop_tree(self.ocean)
+        self.ocean = None
+
+    def close(self):
+        self.kill_harbour()
+        self.kill_ocean()
+
+
+def provision(root, origin, pem):
+    for d in ("ocean-config", "ocean-volume/harbour-private", "web", "vm/dist", "bin", "keys"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    for d in ("ocean-config", "ocean-volume", "ocean-volume/harbour-private"):
+        (root / d).chmod(0o700)
+    config = root / "ocean-config"
+    private = root / "ocean-volume/harbour-private"
+    gateway = secrets.token_bytes(32)
+    private_file(config / "world.token", secrets.token_bytes(32))
+    private_file(config / "sfu.token", secrets.token_bytes(32))
+    private_file(config / "gateway.token", gateway)
+    private_file(config / "origin", origin.encode())
+    private_file(private / "gateway.token", gateway)
+    private_file(private / "origin", origin.encode())
+    private_file(private / "boat-mock.pem", pem)
+    private_file(root / "boat-wrap.key", secrets.token_bytes(32))
+    # The gateway signs Place credentials; Ocean holds only the public key.
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER", "-out",
+                    str(root / "keys/place.der")], check=True, stdout=subprocess.DEVNULL)
+    der = (root / "keys/place.der").read_bytes()
+    public = subprocess.run(["openssl", "pkey", "-inform", "DER", "-in", str(root / "keys/place.der"),
+                             "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+    private_file(private / "place.key", der)
+    private_file(config / "place.pub", public[-32:])
+    (root / "keys/place.der").unlink()
+
+
+def mock_tls(root):
+    (root / "tls").mkdir()
+    (root / "tls/extensions").write_text(
+        "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
+        "subjectAltName=DNS:localhost\n")
+    for command in (
+        ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days",
+         "1", "-subj", "/CN=Fleet Disposable Boat CA", "-addext",
+         "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem"],
+        ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj",
+         "/CN=localhost", "-keyout", "tls.key", "-out", "tls.csr"],
+        ["x509", "-req", "-in", "tls.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+         "-days", "1", "-extfile", "extensions", "-out", "tls.pem"],
+    ):
+        subprocess.run(["openssl", *command], cwd=root / "tls", check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (root / "tls/ca.pem").read_bytes()
+
+
+def tls_contexts(root):
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.set_alpn_protocols(["http/1.1"])
+    server.load_cert_chain(root / "tls/tls.pem", root / "tls/tls.key")
+    client = ssl.create_default_context(cafile=str(root / "tls/ca.pem"))
+    return server, client, (root / "tls/ca.pem").read_bytes()
+
+
+def store_laws(hirsel):
+    outcome = subprocess.run([hirsel, "test", str(FLEET / "harbour/ocean")], cwd=FLEET,
+                             capture_output=True, text=True)
+    summary = [line for line in outcome.stdout.splitlines() + outcome.stderr.splitlines()
+               if line.startswith(("pass ", "fail ", "test result"))]
+    for line in summary:
+        print("  " + line)
+    check(outcome.returncode == 0, "Store account laws failed")
+
+
+def prepare(hirsel):
+    print("store laws (provided clock, disposable Disk Store, Store restart)", flush=True)
+    store_laws(hirsel)
+    root = Path(tempfile.mkdtemp(prefix="boat-oauth-", dir=os.environ.get("TMPDIR")))
+    pem = mock_tls(root)
+    provision(root, f"http://127.0.0.1:{HARBOUR_PORT}", pem)
+    print("building ocean and harbour", flush=True)
+    Processes(hirsel, root, MOCK_PORT, HARBOUR_PORT, hashlib.sha256(pem).hexdigest()).build()
+    return root
+
+
+def lifecycle(root):
+    boat = Boat()
+    boat.users = {
+        "u-alice": {"login": "alice", "display": "Émeline", "scopes": SCOPES, "lifetime": 3600},
+        "u-bob": {"login": "bob", "display": "ÉMELINE", "scopes": SCOPES, "lifetime": 3600},
+        "u-carol": {"login": "carol", "display": "Carol", "scopes": SCOPES, "lifetime": 3600},
+        "u-dave": {"login": "dave", "display": "Dave", "scopes": SCOPES, "lifetime": 121},
+        "u-erin": {"login": "erin", "display": "Erin", "scopes": SCOPES, "lifetime": 3600},
+    }
+    server_tls, client_tls, pem = tls_contexts(root)
+    httpd = MockServer(("127.0.0.1", MOCK_PORT), Provider)
+    httpd.daemon_threads = True
+    httpd.boat = boat
+    httpd.origin = f"https://localhost:{httpd.server_port}"
+    httpd.socket = server_tls.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    port = HARBOUR_PORT
+    origin = f"http://127.0.0.1:{port}"
+    procs = Processes(os.environ["BOAT_OAUTH_HIRSEL"], root, httpd.server_port,
+                      port, hashlib.sha256(pem).hexdigest())
+    passed = []
+
+    def law(name):
+        passed.append(name)
+        print(f"  pass {name}", flush=True)
+
+    def sign_in(user, browser=None):
+        b = browser or Browser(origin, port)
+        location, cookies = b.callback(authorize(boat, client_tls, b.start(), user))
+        check(location == "/" and cookies, f"sign-in for {user} landed on {location}")
+        return b
+
+    try:
+        procs.start_ocean()
+        procs.start_harbour()
+        print("lifecycle", flush=True)
+
+        # Sign-in with reserved characters in the code, secret and tokens.
+        alice = sign_in("u-alice")
+        view = alice.session()
+        check(view["signed_in"] and view["ship"] is not None, "alice is not signed in")
+        check(boat.n("u-alice", "exchange") == 1 and boat.n("u-alice", "me") == 1,
+              "alice's ceremony made unexpected provider calls")
+        law("ceremony with PKCE and reserved form characters signs in once")
+
+        # Duplicate and raced callbacks never mint a second session.
+        b = Browser(origin, port)
+        url = authorize(boat, client_tls, b.start(), "u-erin")
+        results = []
+        racers = [threading.Thread(target=lambda: results.append(b.callback(url)))
+                  for _ in range(3)]
+        for t in racers:
+            t.start()
+        for t in racers:
+            t.join()
+        landed = [r for r in results if r[0] == "/"]
+        check(len(landed) == 1, f"raced callbacks landed {len(landed)} times")
+        check(boat.n("u-erin", "exchange") == 1, "a raced callback exchanged the code twice")
+        location, cookies = b.callback(url)
+        check(location != "/" and not cookies, "a replayed callback minted a session")
+        law("duplicate and raced callbacks mint one session")
+
+        # Swapped browsers: the victim's callback delivered to another browser.
+        victim = Browser(origin, port)
+        attacker = Browser(origin, port)
+        attacker.session()
+        url = authorize(boat, client_tls, victim.start(), "u-carol")
+        location, cookies = attacker.callback(url)
+        check(location != "/" and not cookies, "a swapped browser was signed in")
+        location, cookies = victim.callback(url)
+        check(location != "/" and not cookies, "a state spent by a swapped browser was reused")
+        check(boat.n("u-carol", "exchange") == 0, "a swapped callback reached the token endpoint")
+        law("swapped browser spends the state without an exchange")
+
+        # Bad issuer, denied consent and an unknown state.
+        b = Browser(origin, port)
+        url = authorize(boat, client_tls, b.start(), "u-carol")
+        bad = url.replace("iss=https%3A%2F%2Fboat.dev", "iss=https%3A%2F%2Fevil.example")
+        check(bad != url, "callback carried no iss")
+        location, _ = b.callback(bad)
+        check(location != "/", "bad issuer accepted")
+        location, _ = b.callback(url)
+        check(location != "/", "state reused after a bad issuer")
+        url = authorize(boat, client_tls, b.start(), "u-carol")
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+        location, _ = b.callback(f"/auth/boat/callback?error=access_denied&state={state}")
+        check(location == "/?boat=denied", f"denied consent landed on {location}")
+        location, _ = b.callback(url)
+        check(location != "/", "state reused after denial")
+        location, _ = b.callback("/auth/boat/callback?code=x&state=" + "A" * 43)
+        check(location != "/", "unknown state accepted")
+        check(boat.n("u-carol", "exchange") == 0, "refused callbacks reached the token endpoint")
+        law("bad issuer, denial and unknown state never exchange")
+
+        # A lost code reply requires a new ceremony.
+        boat.arm("exchange-drop")
+        b = Browser(origin, port)
+        url = authorize(boat, client_tls, b.start(), "u-carol")
+        location, cookies = b.callback(url)
+        check(location != "/" and not cookies, "a lost exchange reply signed in")
+        location, _ = b.callback(url)
+        check(location != "/", "a lost exchange reply's state was reused")
+        check(boat.n("u-carol", "exchange") == 1, "a lost code reply was retried")
+        sign_in("u-carol", b)
+        law("lost code reply needs a new ceremony")
+
+        # A /me reply without user.id cannot claim a captain.
+        boat.arm("me-missing-id")
+        b = Browser(origin, port)
+        location, cookies = b.callback(authorize(boat, client_tls, b.start(), "u-alice"))
+        check(location != "/" and not cookies, "a reply without user.id signed in")
+        check(not b.session()["signed_in"], "a reply without user.id produced a session")
+        law("missing user.id claims nothing")
+
+        # Same Boat user on another browser: same captain. A Unicode-colliding name gets its own.
+        phone = sign_in("u-alice")
+        check(phone.session()["ship"] == view["ship"], "one Boat user got two captains")
+        bob = sign_in("u-bob")
+        bob_view = bob.session()
+        check(bob_view["ship"] != view["ship"] and bob_view["name"] != view["name"],
+              "a colliding display name took an existing captain")
+        law("one captain per Boat user; colliding names stay distinct")
+
+        # Place credential: owner-only, CSRF-fenced.
+        status, _, _, _ = alice.request("POST", "/auth/place-credential", body=b"")
+        check(status == 403, f"place credential without CSRF gave {status}")
+        status, _, _, _ = Browser(origin, port).request(
+            "POST", "/auth/place-credential", body=b"", headers={"X-Fleet-Csrf": "AAAA"})
+        check(status in (401, 403), f"anonymous place credential gave {status}")
+        status, body = alice.json("POST", "/auth/place-credential", {})
+        check(status == 200 and body["credential"].count(".") == 2, "place credential refused")
+        status, _, _, _ = alice.request("POST", "/boat/create", body=b'{"org":"personal"}',
+                                        headers={"Content-Type": "application/json",
+                                                 "Origin": "https://evil.example",
+                                                 "X-Fleet-Csrf": alice.session()["csrf"]})
+        check(status == 403, f"cross-origin create gave {status}")
+        law("credential and paid actions need origin and CSRF")
+
+        # Two tabs, two orgs, a lost 202 and a 409 in progress: one charged sandbox.
+        boat.arm("create-drop")
+        boat.arm("create-in-progress")
+        results = []
+        tabs = [threading.Thread(target=lambda org=org: results.append(
+            alice.json("POST", "/boat/create", {"org": org}))) for org in ("personal", "team")]
+        for t in tabs:
+            t.start()
+        for t in tabs:
+            t.join()
+        check(all(s == 202 for s, _ in results), f"create replies {[s for s, _ in results]}")
+        bound = wait_for(lambda: (lambda v: v if v.get("phase") == "bound" else None)(
+            alice.session()), "alice's sandbox never bound", timeout=60)
+        check(boat.n("u-alice", "charged") == 1, "two tabs charged two sandboxes")
+        check(boat.n("u-alice", "create-request") >= 3, "the lost 202 and 409 were not retried")
+        keys = {k for (u, _, k) in boat.idempotency if u == "u-alice"}
+        check(len(keys) == 1, "the create retried with a new idempotency key")
+        check(bound["org"] in ("personal", "team"), "bound to an unknown org")
+        alice_target = bound["target"]
+        law("two tabs, two orgs, lost 202 and 409 in progress charge one sandbox")
+
+        # Gateway crash while a create is outstanding, then an Ocean restart.
+        erin = sign_in("u-erin")
+        boat.hold_create.clear()
+        status, _ = erin.json("POST", "/boat/create", {"org": "personal"})
+        check(status == 202, f"erin create gave {status}")
+        wait_for(lambda: boat.n("u-erin", "charged") == 1, "erin's create never reached Boat")
+        procs.kill_harbour()
+        boat.hold_create.set()
+        procs.kill_ocean()
+        procs.start_ocean()
+        procs.start_harbour()
+        bound = wait_for(lambda: (lambda v: v if v.get("phase") == "bound" else None)(
+            erin.session()), "erin's create did not recover after restarts", timeout=60)
+        check(boat.n("u-erin", "charged") == 1, "a crash charged a second sandbox")
+        check(alice.session()["target"] == alice_target, "a restart lost alice's binding")
+        law("gateway crash mid-create and Store restart replay one frozen create")
+
+        # Borrowed target survives disconnect; owned target is deleted once, forged labels ignored.
+        boat.sandboxes["sbx_lent"] = {"id": "sbx_lent", "name": "lent", "state": "running",
+                                      "org": "personal", "labels": {}, "visible": {"u-carol"},
+                                      "owner": "u-carol"}
+        boat.sandboxes["sbx_forged"] = {
+            "id": "sbx_forged", "name": "forged", "state": "running", "org": bound["org"],
+            "labels": {"fleet.intent": "forged"}, "visible": {"u-erin"}, "owner": "u-erin"}
+        carol = sign_in("u-carol")
+        status, body = carol.json("POST", "/boat/attach", {"org": "personal", "id": "sbx_nope"})
+        check(status == 403, f"attaching an invisible sandbox gave {status}")
+        status, body = carol.json("POST", "/boat/attach", {"org": "personal", "id": "sbx_lent"})
+        check(status == 200 and body["provenance"] == "borrowed", f"attach gave {status}")
+        boat.arm("delete-drop")
+        for who, b in (("u-carol", carol), ("u-erin", erin)):
+            status, body = b.json("POST", "/auth/boat/disconnect", {})
+            check(status == 200 and not body["signed_in"], f"{who} disconnect gave {status}")
+        wait_for(lambda: boat.n("u-erin", "revoke") == 1 and boat.n("u-carol", "revoke") == 1,
+                 "disconnect cleanup never revoked", timeout=60)
+        check(boat.sandboxes["sbx_lent"]["state"] == "running", "a borrowed sandbox was deleted")
+        check(boat.sandboxes["sbx_forged"]["state"] == "running", "a forged label was deleted")
+        check(boat.sandboxes[bound["target"]]["state"] == "deleted", "the owned sandbox remains")
+        check(boat.n("u-carol", "delete") == 0, "a borrowed target received a delete")
+        check(boat.n("u-erin", "charged") == 1, "cleanup created a sandbox")
+        status, _ = erin.json("POST", "/boat/create", {"org": "personal"})
+        check(status == 401, f"create after disconnect gave {status}")
+        law("disconnect deletes only the owned sandbox, then revokes")
+
+        # Near-expiry tokens rotate once; a reduced scope stops paid actions.
+        dave = sign_in("u-dave")
+        boat.users["u-dave"]["scopes"] = "account.read sandbox.read desktop exec"
+        wait_for(lambda: boat.n("u-dave", "refresh") >= 1, "dave's token never rotated")
+        time.sleep(2)
+        check(boat.n("unknown", "refresh-reuse") == 0, "a spent refresh token was reused")
+        view = wait_for(lambda: (lambda v: v if not v["create"] else None)(dave.session()),
+                        "reduced scope still allows create")
+        status, _ = dave.json("POST", "/boat/create", {"org": "personal"})
+        check(status in (403, 409), f"create without scope gave {status}")
+        check(boat.n("u-dave", "create-request") == 0, "a paid action followed scope loss")
+        law("rotation is single-use and scope loss stops paid actions")
+    except Fail:
+        print("  provider paths: " + " ".join(boat.paths[-12:]), flush=True)
+        raise
+    finally:
+        procs.close()
+        httpd.shutdown()
+        sentinels = [CLIENT_SECRET.encode(), SENTINEL.encode()]
+        for b_list in (boat.access, boat.refresh):
+            sentinels += [t.encode() for t in b_list]
+        leaked = []
+        for path in root.rglob("*"):
+            if path.is_file() and "tls" not in path.parts and path.name != "boat-wrap.key":
+                data = path.read_bytes()
+                if any(s in data for s in sentinels):
+                    leaked.append(str(path.relative_to(root)))
+        if leaked:
+            print(f"  FAIL sentinel tokens leaked into {leaked}", flush=True)
+        if os.environ.get("BOAT_OAUTH_KEEP"):
+            print(f"  kept {root}")
+        if leaked:
+            raise Fail("token sentinel leaked")
+    print(f"lifecycle: {len(passed)} laws passed; per-identity provider operations:")
+    for user in sorted(boat.counts):
+        print(f"  {user}: " + ", ".join(f"{k}={v}" for k, v in sorted(boat.counts[user].items())))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=["lifecycle"], required=True)
+    parser.add_argument("--hirsel", default="hirsel")
+    args = parser.parse_args()
+    hirsel = shutil.which(args.hirsel)
+    if not hirsel:
+        parser.error("pinned Hirsel CLI not found")
+    os.umask(0o077)
+    inner = os.environ.get("BOAT_OAUTH_ROOT")
+    if inner:
+        try:
+            lifecycle(Path(inner))
+        except Fail as error:
+            print(f"FAIL {error}", flush=True)
+            return 1
+        return 0
+    try:
+        root = prepare(str(Path(hirsel).resolve()))
+    except Fail as error:
+        print(f"FAIL {error}", flush=True)
+        return 1
+    # Ocean's route is fixed at 127.0.0.1:18004; a private network namespace
+    # keeps the disposable Place off any other Ocean on this host.
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        parser.error("bwrap is required for an isolated loopback")
+    env = dict(os.environ, BOAT_OAUTH_ROOT=str(root), BOAT_OAUTH_HIRSEL=str(Path(hirsel).resolve()))
+    status = subprocess.run([bwrap, "--dev-bind", "/", "/", "--unshare-net",
+                             "--die-with-parent", sys.executable, __file__,
+                             *sys.argv[1:]], env=env).returncode
+    if not os.environ.get("BOAT_OAUTH_KEEP"):
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS lifecycle" if status == 0 else "FAIL lifecycle", flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

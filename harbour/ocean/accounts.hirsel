@@ -227,13 +227,13 @@ fn view_of(tx: store.Tx, tables: berths.Tables, row: berths.Session) -> Result[V
         if let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage {
             out.scopes = clone(grant.scopes)
             out.standing = Some(clone(grant.standing))
-            out.org = clone(grant.org)
             out.epoch = grant.epoch
         }
         if let Some(binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
             out.phase = Some(clone(binding.phase))
             out.provenance = Some(clone(binding.provenance))
             out.target = clone(binding.target)
+            out.org = Some(clone(binding.org))
             out.cleanup = match view binding.phase {
                 Unresolved(reason) => Some(clone(reason)),
                 Retiring => Some(string.from("pending")),
@@ -486,7 +486,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 None => (false, 0u64),
             }
             let grant = berths.Grant(endpoints: clone(row.endpoints), scopes: clone(tokens.scopes),
-                org: None, environment: None, epoch, version, access: clone(tokens.access),
+                epoch, version, access: clone(tokens.access),
                 refresh: clone(tokens.refresh), access_expires: at + tokens.lifetime_ms,
                 fleet_expires: at + INACTIVE_MS, rotation: Idle, standing: Active, revoke_pending,
                 retry_at, fence, revoke_attempts: 0)

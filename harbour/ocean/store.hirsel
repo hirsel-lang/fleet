@@ -87,8 +87,6 @@ pub type Standing: codec + send = Active | NeedsConsent | Disconnected
 pub type Grant: codec + send {
     endpoints: Endpoints,
     scopes: List[String],
-    org: Option[String],
-    environment: Option[String],
     epoch: u64,
     version: u64,
     access: Bytes,
