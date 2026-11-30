@@ -11,9 +11,6 @@ import subprocess
 import sys
 import tempfile
 
-import multi_sail
-import signaling
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start
@@ -297,8 +294,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for exe in ("harbour", "ocean", "sfu", "chromedriver", "chrome"):
         p.add_argument("--" + exe, required=True)
-    p.add_argument("--route", choices=("direct", "tcp", "both", "multi", "signaling-direct",
-                                       "signaling-tcp", "signaling"), default="both")
+    p.add_argument("--route", choices=("direct", "tcp", "both"), default="both")
     p.add_argument("--chrome-arg", action="append", default=[])
     p.add_argument("--ocean-dir", type=Path, required=True)
     p.add_argument("--evidence", type=Path, required=True)
@@ -313,7 +309,7 @@ def main():
         path = Path(scratch)
         driver = services.enter_context(start([args.chromedriver, "--port=0"], args.evidence / "driver.log",
                                               r"started successfully on port (\d+)"))
-        routes = {"both": ("direct", "tcp"), "signaling": ("signaling-direct", "signaling-tcp")}
+        routes = {"both": ("direct", "tcp")}
         for route in routes.get(args.route, (args.route,)):
             # Separate durable oceans give both voyages the same real spawn positions.
             with tempfile.TemporaryDirectory(dir=scratch) as home, ExitStack() as voyage:
@@ -331,12 +327,7 @@ def main():
                     r"^turn listening (\d+)$", cwd=home))
                 browsers = []
                 try:
-                    if route.startswith("signaling-"):
-                        signaling.voyage(args, driver, origin, voyage, path, route, browsers)
-                    elif route == "multi":
-                        multi_sail.voyage(args, driver, origin, voyage, path, route, browsers, wait)
-                    else:
-                        run(args, driver, origin, voyage, path, route, browsers)
+                    run(args, driver, origin, voyage, path, route, browsers)
                 except BaseException:
                     for c, evidence in browsers:
                         state = c.evaluate("""return {page:location.pathname,

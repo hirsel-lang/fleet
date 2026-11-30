@@ -1,8 +1,8 @@
 const layers = ['far', 'mid', 'near'];
 const encoding = [
-  { rid: 'q', scaleResolutionDownTo: { maxWidth: 160, maxHeight: 120 }, maxBitrate: 75000, maxFramerate: 5 },
-  { rid: 'h', scaleResolutionDownTo: { maxWidth: 320, maxHeight: 240 }, maxBitrate: 300000, maxFramerate: 10 },
-  { rid: 'f', scaleResolutionDownTo: { maxWidth: 640, maxHeight: 480 }, maxBitrate: 1000000, maxFramerate: 15 },
+  { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 75000, maxFramerate: 5 },
+  { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 300000, maxFramerate: 10 },
+  { rid: 'f', scaleResolutionDownBy: 1, maxBitrate: 1000000, maxFramerate: 15 },
 ];
 
 export function deviceClass() {
@@ -13,6 +13,12 @@ export function deviceClass() {
 export function sameSail(a, b) {
   return a && b && a.ship === b.ship && a.generation === b.generation &&
     a.admission === b.admission && a.publication === b.publication;
+}
+
+function sameBinding(a, b) {
+  return a === b || Boolean(a && b && a.mid === b.mid && a.epoch === b.epoch &&
+    a.source.primary === b.source.primary && a.source.rtx === b.source.rtx &&
+    a.source.version === b.source.version);
 }
 
 function vp8(transceiver) {
@@ -64,6 +70,7 @@ export class SailMedia {
     this.admission = state.admission;
     this.sails = state.sails;
     this.own = state.own;
+    this.demand = state.demand;
     for (const {publication, stop} of state.releases) {
       for (const w of this.watches.values()) {
         if (w.sail.publication !== publication) continue;
@@ -88,9 +95,14 @@ export class SailMedia {
         this.watches.set(row.sail.ship, watch);
       }
       watch.tier = layers[row.tier];
-      watch.binding = row.binding;
+      if (!sameBinding(watch.binding, row.binding)) {
+        this.detach(watch);
+        watch.binding = row.binding;
+        watch.decodedAtBinding = null;
+      }
     }
     this.limit = this.publisherOnly ? 0 : state.limit;
+    await this.applyDemand();
     this.update(this);
     return state;
   }
@@ -105,6 +117,7 @@ export class SailMedia {
       const [version, sdp] = state.result.Accepted;
       if (version !== this.pending?.version) throw Error('Unexpected SFU answer version');
       await pc.setRemoteDescription({ type: 'answer', sdp });
+      await this.applyDemand();
       this.slots = this.pending.slots;
       this.pending = null;
       this.glare = null;
@@ -138,23 +151,43 @@ export class SailMedia {
     await this.exchange({ Offer: [version, pc.localDescription.sdp] });
   }
 
+  async applyDemand() {
+    if (!this.sender || !this.pc.currentRemoteDescription || this.appliedDemand === this.demand) return;
+    const parameters = this.sender.getParameters();
+    if (parameters.encodings.length !== encoding.length ||
+        parameters.encodings.some((layer, i) => layer.rid !== encoding[i].rid)) {
+      throw Error('SFU did not negotiate q/h/f VP8 simulcast');
+    }
+    for (let i = 0; i < encoding.length; i++) {
+      parameters.encodings[i].active = Boolean(this.demand & (1 << i));
+    }
+    await this.sender.setParameters(parameters);
+    this.appliedDemand = this.demand;
+    this.onDemand?.(this.demand, this.capture.getVideoTracks()[0]);
+  }
+
   async bindReadyWatches() {
     const version = originVersion(this.pc.currentRemoteDescription);
     for (const w of this.watches.values()) {
       if (!w.binding || w.video || version < BigInt(w.binding.source.version)) continue;
-      const receiver = this.pc.getTransceivers().find(t => t.mid === w.binding.mid)?.receiver;
+      const binding = w.binding;
+      const receiver = this.pc.getTransceivers().find(t => t.mid === binding.mid)?.receiver;
       if (!receiver) throw Error('SFU admitted an unknown video section');
-      // A reused receiver can still hold decoded frames from the retired SSRC.
       const stats = await receiver.getStats();
       const inbound = Array.from(stats.values()).find(s =>
-        s.type === 'inbound-rtp' && s.ssrc === w.binding.source.primary);
-      if (inbound?.framesDecoded > 0 && this.watches.get(w.sail.ship) === w) this.bind(w, receiver);
+        s.type === 'inbound-rtp' && s.ssrc === binding.source.primary);
+      if (this.watches.get(w.sail.ship) !== w || w.binding !== binding) continue;
+      const frames = inbound?.framesDecoded ?? 0;
+      if (w.decodedAtBinding == null) w.decodedAtBinding = frames;
+      else if (frames > w.decodedAtBinding) this.bind(w, receiver, binding);
     }
   }
 
-  async start(canvas, tcpOnly, {publisherOnly = false, measure = false} = {}) {
+  async start(canvas, tcpOnly, {publisherOnly = false, measure = false, onDemand} = {}) {
     return this.serial(async () => {
+      if (Boolean(canvas) !== publisherOnly) throw Error('Only the guest can publish');
       this.publisherOnly = publisherOnly;
+      this.onDemand = onDemand;
       const until = performance.now() + 15000;
       const device = measure ? 'Measurement' : deviceClass() === 'phone' ? 'Phone' : 'Desktop';
       let state = await this.exchange({ Join: [Boolean(canvas), device] });
@@ -182,11 +215,14 @@ export class SailMedia {
         if (pc.connectionState === 'failed') this.close('SFU connection failed');
       });
       if (canvas) {
-        this.capture = canvas.captureStream(15);
+        this.capture = canvas.captureStream(0);
         const track = this.capture.getVideoTracks()[0];
         track.contentHint = 'detail';
-        vp8(pc.addTransceiver(track,
-          { direction: 'sendonly', sendEncodings: encoding }));
+        const transceiver = pc.addTransceiver(track, {
+          direction: 'sendonly', sendEncodings: encoding,
+        });
+        vp8(transceiver);
+        this.sender = transceiver.sender;
       }
       if (canvas || state.needed) {
         await this.negotiate(state);
@@ -226,7 +262,7 @@ export class SailMedia {
       c.ship === sail.ship && c.attached && c.generation === sail.generation);
   }
 
-  bind(w, receiver) {
+  bind(w, receiver, binding) {
     const video = document.createElement('video');
     video.autoplay = true;
     video.muted = true;
@@ -236,7 +272,8 @@ export class SailMedia {
     w.canvas = document.createElement('canvas');
     const ctx = w.canvas.getContext('2d', { alpha: false });
     const decoded = now => {
-      if (this.watches.get(w.sail.ship) !== w || w.video !== video) return;
+      if (this.watches.get(w.sail.ship) !== w || w.video !== video ||
+          w.binding !== binding || receiver.track !== video.srcObject?.getVideoTracks()[0]) return;
       if (!this.currentCaptain(w.sail)) {
         this.clear(w);
         this.update(this);
@@ -303,6 +340,7 @@ export class SailMedia {
     clearTimeout(this.timer);
     clearTimeout(this.lease);
     for (const w of this.watches.values()) this.clear(w);
+    this.onDemand?.(0);
     this.capture?.getTracks().forEach(t => t.stop());
     this.pc?.close();
     this.sails = [];

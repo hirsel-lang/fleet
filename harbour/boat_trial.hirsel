@@ -1,0 +1,381 @@
+// Test-only harbour entry for the guest media suites. It composes the shipping
+// guest, media and boat services and adds a second loopback listener that
+// stands in for the account worker's private pair, retire and session checks.
+// The shipping entry (`main`) never reaches this file.
+type TrialCall: send = Register(BoatViewer, Sender[()]) | Expire(Bytes, Sender[()]) | Unbind(
+    BoatBinding, Sender[()]) | Lookup(Bytes, Sender[Option[BoatViewer]])
+
+type TrialVerifier: send {
+    clock: Clock,
+    checks: Receiver[BoatVerify],
+    calls: Receiver[TrialCall],
+}
+
+type TrialState: send {
+    clock: Clock,
+    requests: Sender[ocean.agents.Call],
+    boats: Sender[BoatCall],
+    verify: Sender[BoatVerify],
+    calls: Sender[TrialCall],
+}
+
+type TrialListener: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+    requests: Sender[ocean.agents.Call],
+    boats: Sender[BoatCall],
+    verify: Sender[BoatVerify],
+    calls: Sender[TrialCall],
+}
+
+type TrialPair: codec + send {
+    owner: String,
+    session: String,
+    digest: String,
+    publish_epoch: u64,
+    ttl_ms: u64,
+}
+
+type TrialSession: codec + send {
+    device: String,
+    session: String,
+}
+
+type TrialOwner: codec + send {
+    owner: String,
+    publish_epoch: u64,
+}
+
+type TrialBootstrap: codec + send {
+    origin: String,
+    helper_sha256: String,
+    display: String,
+    ca: Option[String],
+}
+
+type TrialCommand: codec + send {
+    command: String,
+}
+
+fn trial_bootstrap(mut out: std.http.Responder) -> Result[TrialCommand, u16] waits {
+    let body: TrialBootstrap = trial_body(mut out)?
+    let Some(command) = boat_bootstrap(body.origin, body.helper_sha256, body.display,
+        body.ca) else {
+        return Error(422)
+    }
+    Ok(TrialCommand(command: take command))
+}
+
+type TrialBound: codec + send {
+    ship: u32,
+    generation: u64,
+}
+
+fn trial_verify(take verifier: TrialVerifier) waits {
+    let mut sessions: List[BoatViewer] = list.new()
+    let mut unbound: List[BoatBinding] = list.new()
+    loop {
+        let mut idle = true
+        match channel.try_receive(verifier.calls) {
+            Ok(Register(take viewer, take reply)) => {
+                idle = false
+                let mut i = list.len(sessions)
+                while i > 0 {
+                    i -= 1
+                    if sessions[i].session == viewer.session {
+                        let _ = list.remove(mut sessions, i)
+                    }
+                }
+                list.push(mut sessions, take viewer)
+                let _ = channel.try_send(reply, ())
+            },
+            Ok(Expire(session, take reply)) => {
+                idle = false
+                let mut i = list.len(sessions)
+                while i > 0 {
+                    i -= 1
+                    if sessions[i].session == session {
+                        let _ = list.remove(mut sessions, i)
+                    }
+                }
+                let _ = channel.try_send(reply, ())
+            },
+            Ok(Unbind(take binding, take reply)) => {
+                idle = false
+                list.push(mut unbound, take binding)
+                let _ = channel.try_send(reply, ())
+            },
+            Ok(Lookup(session, take reply)) => {
+                idle = false
+                let mut found: Option[BoatViewer] = None
+                for viewer in sessions {
+                    if viewer.session == session {
+                        found = Some(clone(viewer))
+                    }
+                }
+                let _ = channel.try_send(reply, take found)
+            },
+            Error(Closed) => return,
+            Error(Empty) => {},
+        }
+        match channel.try_receive(verifier.checks) {
+            Ok(Current(binding, viewer, take reply)) => {
+                idle = false
+                let mut current = !list.contains(unbound, binding)
+                if let Some(v) = view viewer {
+                    current = current && list.contains(sessions, v)
+                }
+                let _ = channel.try_send(reply, current)
+            },
+            Ok(Controller(member, take reply)) => {
+                idle = false
+                let mut found: Option[BoatViewer] = None
+                for viewer in sessions {
+                    if viewer.member == member {
+                        found = Some(clone(viewer))
+                    }
+                }
+                let _ = channel.try_send(reply, take found)
+            },
+            Error(Closed) => return,
+            Error(Empty) => {},
+        }
+        if idle {
+            std.clock.sleep_ns(verifier.clock, 2000000)
+        }
+    }
+}
+
+fn trial_call[T: send](to: Sender[TrialCall], make: scoped[view] fn(take Sender[T]) -> TrialCall) ->
+    Result[T, u16] waits {
+    let (reply, from): (Sender[T], Receiver[T]) = channel.new(1)
+    channel.try_send(to, make(take reply)) ?=> |_| 503u16
+    Ok(channel.receive(from) ?=> |_| 503u16)
+}
+
+fn trial_body[T: codec](mut out: std.http.Responder) -> Result[T, u16] waits {
+    let data = std.http.read_body(mut out) ?=> |problem| problem.status
+    let wire: std.json.Format[T] = result.unwrap(std.json.typed())
+    Ok(std.json.decode_typed(wire, take data, 4096) ?=> |_| 400u16)
+}
+
+fn trial_principal(state: TrialState, device: String) -> Result[(ocean.agents.Principal,
+    BoatMember), u16] waits {
+    let credential = string.as_bytes(device)
+    let Some(who) = ocean.berths.device(credential) else {
+        return Error(401)
+    }
+    let principal = ocean.agents.Principal(token: clone(credential), captain: clone(who.subject),
+        requests: channel.sender(state.requests))
+    let image = ocean.agents.submit(principal, Observe(None)) ?=> |_| 409u16
+    Ok((take principal, BoatMember(ship: image.ship, generation: image.generation)))
+}
+
+fn trial_binding(owner: BoatMember, publish_epoch: u64) -> BoatBinding {
+    BoatBinding(owner, org: "fixture", target: "fixture-desktop", intent: 1, grant_epoch: 1,
+        publish_epoch)
+}
+
+fn trial_register(state: TrialState, device: String, session: String) -> Result[(
+    ocean.agents.Principal, BoatMember), u16] waits {
+    let (take principal, member) = trial_principal(state, device)?
+    let viewer = BoatViewer(member, session: clone(string.as_bytes(session)), subject: clone(
+        principal.captain), grant_epoch: 1)
+    trial_call(state.calls, fn(take reply: Sender[()]) -> TrialCall {
+        Register(clone(viewer), take reply)
+    })?
+    Ok((take principal, member))
+}
+
+fn trial_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: TrialState) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let segments = std.http.segments(req)
+    let path = if list.len(segments) == 2 {
+        segments[1]
+    } else if list.len(segments) == 3 && segments[1] == "control" {
+        segments[2]
+    } else {
+        return Ok(Reply(std.http.response(404, b"", false)?))
+    }
+    let answer: Result[TrialBound, u16] = match path {
+        "pair" => trial_pair(mut out, state),
+        "session" => trial_session(mut out, state),
+        "expire" => trial_expire(mut out, state),
+        "retire" => trial_retire(mut out, state, false),
+        "unbind" => trial_retire(mut out, state, true),
+        "bootstrap" => return boat_reply(trial_bootstrap(mut out)),
+        "grant" => return trial_control(req, mut out, state, ControlGrant),
+        "revoke" => return trial_control(req, mut out, state, ControlRevoke),
+        "input" => return trial_control(req, mut out, state, ControlInput),
+        _ => Error(404),
+    }
+    boat_reply(take answer)
+}
+
+fn trial_pair(mut out: std.http.Responder, state: TrialState) -> Result[TrialBound, u16] waits {
+    let body: TrialPair = trial_body(mut out)?
+    let (take principal, member) = trial_register(state, body.owner, body.session)?
+    let pair = BoatPair(binding: trial_binding(member, body.publish_epoch),
+        principal: take principal, digest: clone(body.digest), expires_at: host.mono_ns(
+        state.clock) + body.ttl_ms * 1000000, verify: channel.sender(state.verify))
+    boat_pair(state.boats, take pair)?
+    Ok(TrialBound(ship: member.ship, generation: member.generation))
+}
+
+fn trial_session(mut out: std.http.Responder, state: TrialState) -> Result[TrialBound, u16] waits {
+    let body: TrialSession = trial_body(mut out)?
+    let (_, member) = trial_register(state, body.device, body.session)?
+    Ok(TrialBound(ship: member.ship, generation: member.generation))
+}
+
+fn trial_expire(mut out: std.http.Responder, state: TrialState) -> Result[TrialBound, u16] waits {
+    let body: TrialSession = trial_body(mut out)?
+    let session: Bytes = clone(string.as_bytes(body.session))
+    trial_call(state.calls, fn(take reply: Sender[()]) -> TrialCall {
+        Expire(clone(session), take reply)
+    })?
+    Ok(TrialBound(ship: 0, generation: 0))
+}
+
+fn trial_retire(mut out: std.http.Responder, state: TrialState, grant_lost: bool) -> Result[
+    TrialBound, u16] waits {
+    let body: TrialOwner = trial_body(mut out)?
+    let (_, member) = trial_principal(state, body.owner)?
+    let binding = trial_binding(member, body.publish_epoch)
+    if grant_lost {
+        // The verifier refuses the binding; the next guest exchange retires it.
+        trial_call(state.calls, fn(take reply: Sender[()]) -> TrialCall {
+            Unbind(clone(binding), take reply)
+        })?
+    } else {
+        boat_retire(state.boats, take binding)?
+    }
+    Ok(TrialBound(ship: member.ship, generation: member.generation))
+}
+
+fn trial_control(req: std.http.Request, mut out: std.http.Responder, state: TrialState,
+    route: BoatControlRoute) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let session: Bytes = match std.http.field(req, b"fleet-trial-session") {
+        Some(value) => clone(value),
+        None => return Ok(Reply(std.http.response(401, b"", false)?)),
+    }
+    let found = trial_call(state.calls, fn(take reply: Sender[Option[BoatViewer]]) -> TrialCall {
+        Lookup(clone(session), take reply)
+    })
+    match take found {
+        Ok(Some(take viewer)) => boat_control_request(mut out, state.boats, take viewer, route),
+        Ok(None) => Ok(Reply(std.http.response(401, b"", false)?)),
+        Error(status) => Ok(Reply(std.http.response(status, b"", false)?)),
+    }
+}
+
+fn trial_listen(take fixture: TrialListener) waits {
+    let mut routes: std.router.Builder[TrialState] = std.router.builder()
+    for path in["/trial/{name}", "/trial/control/{name}"] {
+        result.unwrap(std.router.add(mut routes, "POST", path, std.router.Route(
+            handler: trial_route, body_max: Some(8192), upgrade_bytes: None, stream_bytes: None,
+            steps: None)))
+    }
+    let routing = result.unwrap(std.router.build(take routes))
+    let mut listeners: List[Listener] = list.new()
+    let TrialListener(listener: take listener, clock, tasks, errors, requests: take requests,
+        boats: take boats, verify: take verify, calls: take calls) = take fixture
+    list.push(mut listeners, take listener)
+    let make: scoped[view] fn() -> TrialState = fn() -> TrialState {
+        TrialState(clock, requests: channel.sender(requests), boats: channel.sender(boats),
+            verify: channel.sender(verify), calls: channel.sender(calls))
+    }
+    let _ = std.http.serve_with_factory(take listeners, clock, tasks, errors, std.http.defaults(),
+        take routing, 16384, make, None)
+}
+
+fn trial_port(argv: Args, index: u64) -> Result[u16, Exit] {
+    let Some(text) = args.get(argv, index) else {
+        return Error(Exit(status: 2))
+    }
+    let parsed: Result[u16, ParseError] = int.parse(text)
+    Ok(parsed ?=> |_| Exit(status: 2))
+}
+
+fn trial_listener(net: Net, port: u16) -> Result[(Listener, u16), Exit] waits {
+    let (listener, address) = host.listen(net, Addr(ip: V4(0x7f000001u32), port), 128) ?=> |_| Exit(
+        status: 1)
+    Ok((take listener, address.port))
+}
+
+pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args,
+    web: Dir, vm: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
+    if args.len(argv) != 2 {
+        return Error(Exit(status: 2))
+    }
+    let (harbour_listener, harbour_port) = trial_listener(net, trial_port(argv, 0)?)?
+    let (fixture_listener, fixture_port) = trial_listener(net, trial_port(argv, 1)?)?
+    let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
+    let mut mount: List[String] = list.new()
+    list.push(mut mount, "vm")
+    list.push(mut mount, "assets")
+    list.push(mut mount, string.from(VERSION))
+    let release_files = arc.new(result.unwrap(std.assets.from_dir(vm, take mount)))
+    let origin = std.file.read_string_bounded(private_dir, "origin", 512) ?=> |_| Exit(status: 1)
+    let token = std.file.read_bounded(private_dir, "gateway.token", 32) ?=> |_| Exit(status: 1)
+    let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
+        runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
+        Some(clone(seed))
+    }))
+    let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
+        keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))), net,
+        clock, tasks, random, errors)
+    let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
+        16)
+    let hub = task.spawn(tasks, bytes 8388608, ocean.agents.Hub(ports: take ports,
+        credential: runner.credential.shared(credential), requests: take receive),
+        ocean.agents.serve)
+    let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
+        channel.new(16)
+    let media_worker = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
+        random, errors, credential: take credential, calls: take media_calls), media.seats.serve)
+    let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
+    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
+        media_to), calls: take boat_calls), serve_boats)
+    let (verify, checks): (Sender[BoatVerify], Receiver[BoatVerify]) = channel.new(16)
+    let (calls, trial_calls): (Sender[TrialCall], Receiver[TrialCall]) = channel.new(16)
+    let verifier = task.spawn(tasks, bytes 4194304, TrialVerifier(clock, checks: take checks,
+        calls: take trial_calls), trial_verify)
+    let fixture = task.spawn(tasks, bytes 16777216, TrialListener(listener: take fixture_listener,
+        clock, tasks, errors, requests: channel.sender(requests), boats: channel.sender(boats),
+        verify: channel.sender(verify), calls: channel.sender(calls)), trial_listen)
+    let mut routes: std.router.Builder[Harbour] = std.router.builder()
+    mount_routes(mut routes)
+    mount_media(mut routes)
+    mount_boats(mut routes)
+    let routing = result.unwrap(std.router.build(take routes))
+    let mut cfg = std.http.defaults()
+    cfg.streams_max = STREAMS_MAX
+    cfg.heartbeat_ms = 1000
+    let mut line = string.from("LISTEN 127.0.0.1:")
+    string.push_u64(mut line, int.widen(harbour_port))
+    string.push(mut line, " TRIAL 127.0.0.1:")
+    string.push_u64(mut line, int.widen(fixture_port))
+    string.push_char(mut line, '\n')
+    result.unwrap(stdout.write(out, line))
+    let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
+        Harbour(web_files: arc.share(web_files), release_files: arc.share(release_files),
+            browser: Some(BrowserSite(private_dir, random, requests: channel.sender(requests),
+            origin: clone(origin), media: channel.sender(media_to), boats: channel.sender(boats))),
+            agent: None)
+    }
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take harbour_listener)
+    let served = std.http.serve_with_factory(take listeners, clock, tasks, errors, take cfg,
+        take routing, 65536, make, None)
+    let _ = std.task.cancel_join(take fixture)
+    let _ = std.task.cancel_join(take verifier)
+    let _ = std.task.cancel_join(take guests)
+    let _ = std.task.cancel_join(take media_worker)
+    let _ = std.task.cancel_join(take hub)
+    let _ = std.task.cancel_join(take source)
+    served ?=> |_| Exit(status: 1)
+    Ok(())
+}

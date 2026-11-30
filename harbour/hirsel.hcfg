@@ -4,7 +4,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [("http.hirsel", "main"), ("agent_site.hirsel", "main"), ("media_site.hirsel", "main"),
         ("measure.hirsel", "main"), ("boat_site.hirsel", "main"),
-        ("account.hirsel", "main"), ("auth_site.hirsel", "main")],
+        ("boat_trial.hirsel", "main"), ("account.hirsel", "main"), ("auth_site.hirsel", "main")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])),
         ("mcp", Toolchain(package: "mcp", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),

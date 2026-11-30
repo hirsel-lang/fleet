@@ -1,17 +1,62 @@
-// The guest proves possession of an ephemeral ticket. Only its digest and the
-// authenticated owner's current generation take part in the pairing.
+// The gateway supplies current binding and session checks over a private
+// channel. The guest exchange can only use an already paired digest.
 type BoatMember: key + codec + send {
     ship: u32,
-    generation: u64
+    generation: u64,
+}
+
+type BoatBinding: key + send {
+    owner: BoatMember,
+    org: String,
+    target: String,
+    intent: u64,
+    grant_epoch: u64,
+    publish_epoch: u64,
+}
+
+type BoatViewer: key + send {
+    member: BoatMember,
+    session: Bytes,
+    subject: Bytes,
+    grant_epoch: u64,
+}
+
+type BoatVerify: send = Current(BoatBinding, Option[BoatViewer], Sender[bool]) | Controller(
+    BoatMember, Sender[Option[BoatViewer]])
+
+type BoatPair: send {
+    binding: BoatBinding,
+    principal: ocean.agents.Principal,
+    digest: String,
+    expires_at: u64,
+    verify: Sender[BoatVerify],
 }
 
 type BoatEvent: codec + send = Key(u16, bool) | Pointer(u16, u16, u8) | Release
 
-type BoatOwner: codec + send = Pair(String) | Drive(BoatMember, List[BoatEvent]) | Retire(String)
-    | Status
+type BoatGrant: codec + send {
+    controller: BoatMember,
+}
 
-type BoatOwnerState: codec + send {
-    paired: bool,
+type BoatRevoke: codec + send {
+    input_epoch: u64,
+}
+
+type BoatInput: codec + send {
+    target: BoatMember,
+    publish_epoch: u64,
+    input_epoch: u64,
+    sequence: u64,
+    events: List[BoatEvent],
+}
+
+type BoatControl: send = Grant(BoatGrant) | Revoke(BoatRevoke) | Input(BoatInput)
+
+type BoatControlState: codec + send {
+    publish_epoch: u64,
+    input_epoch: u64,
+    controller: Option[BoatMember],
+    released: bool,
 }
 
 type BoatStroke: codec + send {
@@ -21,35 +66,111 @@ type BoatStroke: codec + send {
 
 type BoatGuest: codec + send {
     admission: u64,
+    epoch: u64,
     ack: u64,
+    lost: bool,
     action: media.seats.Action,
 }
 
 type BoatGuestState: codec + send {
     media: media.seats.State,
-    reset: bool,
-    floor: u64,
+    epoch: u64,
     events: List[BoatStroke],
+}
+
+type BoatLease {
+    viewer: BoatViewer,
+    until: u64,
 }
 
 type BoatTicket {
     digest: Bytes,
-    member: BoatMember,
+    binding: BoatBinding,
     principal: ocean.agents.Principal,
+    verify: Sender[BoatVerify],
     expiry: u64,
     admission: u64,
+    lease: Option[BoatLease],
+    epoch: u64,
+    released: u64,
     sequence: u64,
+    sent: u64,
     input_until: u64,
+    sender: Option[BoatViewer],
     events: List[BoatStroke],
 }
 
-type BoatCall: send = Owner(ocean.agents.Principal, BoatMember, BoatOwner, Sender[Result[
-    BoatOwnerState, u16]]) | Guest(Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]])
+type BoatCall: send = Pair(BoatPair, Sender[Result[(), u16]]) | Retire(BoatBinding, Sender[Result[
+    (), u16]]) | Control(BoatViewer, BoatControl, Sender[Result[BoatControlState, u16]]) | Guest(
+    Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]])
 
 type BoatService: send {
     clock: Clock,
     media: Sender[media.seats.Call],
     calls: Receiver[BoatCall],
+}
+
+const BOAT_TICKET_NS: u64 = 300000000000
+
+const BOAT_LEASE_NS: u64 = 60000000000
+
+const BOAT_INPUT_NS: u64 = 1500000000
+
+fn boat_bootstrap_text(value: String, extra: Bytes) -> bool {
+    for byte in string.as_bytes(value) {
+        if !int.is_ascii_digit(byte) && !(byte >= b'a' && byte <= b'z') && !list.contains(extra,
+            byte) {
+            return false
+        }
+    }
+    true
+}
+
+/// The fixed exec bootstrap for a guest desktop. It fetches the public helper
+/// from the harbour, refuses it unless it has the pinned SHA-256, and execs it on
+/// the target's X display. Only these validated values reach the shell text,
+/// which Boat retains with the command output. `ca` names a test CA file on the
+/// target and is None in production.
+pub fn boat_bootstrap(origin: String, helper_sha256: String, display: String, ca: Option[String]) ->
+    Option[String] {
+    let host = string.slice(origin, 8, string.byte_len(origin))
+    if !string.starts_with(origin, "https://") || host == "" || !boat_bootstrap_text(host,
+        b".-:") || string.byte_len(helper_sha256) != 64 || !boat_bootstrap_text(helper_sha256,
+        b"") || string.byte_len(display) < 2 || string.byte_len(display) > 6 || !string.starts_with(
+        display, ":") {
+        return None
+    }
+    for byte in string.as_bytes(string.slice(display, 1, string.byte_len(display))) {
+        if !int.is_ascii_digit(byte) {
+            return None
+        }
+    }
+    let mut trust = string.from("")
+    let mut verify = string.from("")
+    if let Some(path) = view ca {
+        if !string.starts_with(path, "/tmp/") || !boat_bootstrap_text(string.slice(path, 5,
+            string.byte_len(path)), b".-_") {
+            return None
+        }
+        string.push(mut trust, " --cacert ")
+        string.push(mut trust, path)
+        string.push(mut verify, " --ca ")
+        string.push(mut verify, path)
+    }
+    let mut shell = string.from(
+        "set -eu\nh=$(mktemp /tmp/fleet-desktop-XXXXXXXX)\ncurl -fsS --proto =https --max-time 30")
+    string.push(mut shell, trust)
+    string.push(mut shell, " -o \"$h\" '")
+    string.push(mut shell, origin)
+    string.push(mut shell, "/guest/desktop.py'\necho '")
+    string.push(mut shell, helper_sha256)
+    string.push(mut shell, "  '\"$h\" | sha256sum -c --quiet -\nexec python3 \"$h\" '")
+    string.push(mut shell, origin)
+    string.push(mut shell, "' --display ")
+    string.push(mut shell, display)
+    string.push(mut shell, verify)
+    string.push(mut shell, "\n")
+    Some(take shell)
 }
 
 fn boat_digest(text: String) -> Option[Bytes] {
@@ -59,93 +180,258 @@ fn boat_digest(text: String) -> Option[Bytes] {
     std.hex.decode(string.as_bytes(text))
 }
 
-fn boat_owner(mut tickets: List[BoatTicket], now: u64, take principal: ocean.agents.Principal,
-    member: BoatMember, take command: BoatOwner) -> Result[BoatOwnerState, u16] {
-    let mut current: Option[u64] = None
-    for i in 0u64 .. list.len(tickets) {
-        if tickets[i].member == member {
-            current = Some(i)
-        }
-    }
-    match take command {
-        Pair(hash) => {
-            let Some(take digest) = boat_digest(hash) else {
-                return Error(422)
-            }
-            for ticket in tickets {
-                if std.hmac.equal(ticket.digest, digest) {
-                    return Error(409)
-                }
-            }
-            if current != None {
-                return Error(409)
-            }
-            if list.len(tickets) >= 12 {
-                return Error(429)
-            }
-            list.push(mut tickets, BoatTicket(digest: take digest, member,
-                principal: take principal, expiry: now + 600000000000, admission: 0, sequence: 0,
-                input_until: 0, events: list.new()))
-        },
-        Drive(target, take batch) => {
-            if member != target {
-                return Error(403)
-            }
-            let Some(i) = current else {
-                return Error(409)
-            }
-            if tickets[i].member != member || tickets[i].admission == 0 {
-                return Error(409)
-            }
-            if list.len(batch) > 16 {
-                return Error(422)
-            }
-            for event in batch {
-                match event {
-                    Key(code, _) if code == 0 || code > 247 => return Error(422),
-                    Pointer(_, _, buttons) if buttons > 7 => return Error(422),
-                    _ => {},
-                }
-            }
-            if now >= tickets[i].input_until {
-                list.clear(mut tickets[i].events)
-            }
-            if list.len(tickets[i].events) + list.len(batch) > 64 {
-                tickets[i].input_until = 0
-                list.clear(mut tickets[i].events)
-                return Error(429)
-            }
-            for event in batch {
-                tickets[i].sequence += 1
-                let sequence = tickets[i].sequence
-                list.push(mut tickets[i].events, BoatStroke(sequence, event: clone(event)))
-            }
-            tickets[i].input_until = now + 1500000000
-        },
-        Retire(hash) => {
-            let Some(digest) = boat_digest(hash) else {
-                return Error(422)
-            }
-            if let Some(i) = current {
-                if !std.hmac.equal(tickets[i].digest, digest) {
-                    return Error(403)
-                }
-                let _ = list.remove(mut tickets, i)
-            }
-            return Ok(BoatOwnerState(paired: false))
-        },
-        Status => {
-            let paired = match current {
-                Some(i) => tickets[i].member == member && tickets[i].admission != 0,
-                None => false
-            }
-            return Ok(BoatOwnerState(paired))
-        },
-    }
-    Ok(BoatOwnerState(paired: true))
+fn boat_pair(to: Sender[BoatCall], take pair: BoatPair) -> Result[(), u16] waits {
+    let (reply, from): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1)
+    channel.try_send(to, Pair(take pair, take reply)) ?=> |_| 503u16
+    channel.receive(from) ?=> |_| 503u16
 }
 
-fn boat_guest(mut tickets: List[BoatTicket], service: BoatService, now: u64, digest: Bytes,
+fn boat_retire(to: Sender[BoatCall], take binding: BoatBinding) -> Result[(), u16] waits {
+    let (reply, from): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1)
+    channel.try_send(to, Retire(take binding, take reply)) ?=> |_| 503u16
+    channel.receive(from) ?=> |_| 503u16
+}
+
+fn boat_control(to: Sender[BoatCall], take viewer: BoatViewer, take command: BoatControl) -> Result[
+    BoatControlState, u16] waits {
+    let (reply, from): (Sender[Result[BoatControlState, u16]], Receiver[Result[BoatControlState,
+        u16]]) = channel.new(1)
+    channel.try_send(to, Control(take viewer, take command, take reply)) ?=> |_| 503u16
+    channel.receive(from) ?=> |_| 503u16
+}
+
+fn boat_reset(mut ticket: BoatTicket) {
+    ticket.epoch += 1
+    ticket.sequence = 0
+    ticket.sent = 0
+    ticket.input_until = 0
+    ticket.sender = None
+    list.clear(mut ticket.events)
+}
+
+fn boat_due(mut ticket: BoatTicket, now: u64) {
+    let lapsed = match view ticket.lease {
+        Some(lease) => now >= lease.until,
+        None => false,
+    }
+    if lapsed {
+        ticket.lease = None
+        boat_reset(mut ticket)
+        return
+    }
+    if ticket.input_until != 0 && now >= ticket.input_until {
+        boat_reset(mut ticket)
+    }
+}
+
+fn boat_drop(mut tickets: List[BoatTicket], index: u64, service: BoatService) -> Result[(),
+    u16] waits {
+    let BoatTicket(binding: take binding, admission: admission, ..) = list.remove(mut tickets,
+        index)
+    if admission != 0 {
+        media.seats.retire_guest(service.media, binding.owner.ship, binding.owner.generation,
+            admission) ?=> |take failure| media.seats.status(failure)
+    }
+    Ok(())
+}
+
+fn boat_new(mut tickets: List[BoatTicket], service: BoatService, now: u64, take pair: BoatPair) ->
+    Result[(), u16] waits {
+    let Some(take digest) = boat_digest(pair.digest) else {
+        return Error(422)
+    }
+    if pair.expires_at <= now || pair.expires_at - now > BOAT_TICKET_NS || pair.binding.intent ==
+        0 || pair.binding.grant_epoch == 0 || pair.binding.publish_epoch == 0 {
+        return Error(422)
+    }
+    let mut previous: Option[u64] = None
+    for i in 0u64 .. list.len(tickets) {
+        if tickets[i].binding == pair.binding && std.hmac.equal(tickets[i].digest, digest) {
+            // A redelivered host completion cannot extend the deadline or mint a second admission.
+            return Ok(())
+        }
+        if std.hmac.equal(tickets[i].digest, digest) {
+            return Error(409)
+        }
+        if tickets[i].binding.owner.ship == pair.binding.owner.ship {
+            if pair.binding.publish_epoch <= tickets[i].binding.publish_epoch {
+                return Error(409)
+            }
+            previous = Some(i)
+        }
+    }
+    if let Some(i) = previous {
+        boat_drop(mut tickets, i, service)?
+    }
+    if list.len(tickets) >= 12 {
+        return Error(429)
+    }
+    let BoatPair(binding: take binding, principal: take principal, digest: _, expires_at: expiry,
+        verify: take verify) = take pair
+    list.push(mut tickets, BoatTicket(digest: take digest, binding: take binding,
+        principal: take principal, verify: take verify, expiry, admission: 0, lease: None, epoch: 1,
+        released: 0, sequence: 0, sent: 0, input_until: 0, sender: None, events: list.new()))
+    Ok(())
+}
+
+fn boat_valid(ticket: BoatTicket, viewer: Option[BoatViewer], clock: Clock) -> bool waits {
+    let (reply, from): (Sender[bool], Receiver[bool]) = channel.new(1)
+    if let Error(_) = channel.try_send(ticket.verify, Current(clone(ticket.binding), clone(viewer),
+        take reply)) {
+        return false
+    }
+    let due = order.min(ticket.expiry, host.mono_ns(clock) + 1000000000)
+    let current = match channel.receive_until(from, At(clock, due)) {
+        Ok(answer) => answer,
+        Error(_) => false,
+    }
+    current && host.mono_ns(clock) < ticket.expiry
+}
+
+fn boat_controller(ticket: BoatTicket, member: BoatMember, clock: Clock) -> Option[
+    BoatViewer] waits {
+    let (reply, from): (Sender[Option[BoatViewer]], Receiver[Option[BoatViewer]]) = channel.new(1)
+    if let Error(_) = channel.try_send(ticket.verify, Controller(member, take reply)) {
+        return None
+    }
+    let due = order.min(ticket.expiry, host.mono_ns(clock) + 1000000000)
+    match channel.receive_until(from, At(clock, due)) {
+        Ok(take viewer) => take viewer,
+        Error(_) => None,
+    }
+}
+
+fn boat_owner(ticket: BoatTicket, viewer: BoatViewer) -> bool {
+    ticket.binding.owner == viewer.member && ticket.binding.grant_epoch == viewer.grant_epoch &&
+        std.hmac.equal(ticket.principal.captain, viewer.subject)
+}
+
+fn boat_near(ticket: BoatTicket, image: ocean.world.Snapshot, viewer: BoatViewer) -> bool {
+    let policy = media.seats.policy(image)
+    media.seats.in_control_range(policy, ticket.binding.owner.ship, viewer.member.ship,
+        viewer.member.generation)
+}
+
+fn boat_control_state(ticket: BoatTicket) -> BoatControlState {
+    let controller = match view ticket.lease {
+        Some(lease) => Some(lease.viewer.member),
+        None => None,
+    }
+    BoatControlState(publish_epoch: ticket.binding.publish_epoch, input_epoch: ticket.epoch,
+        controller, released: ticket.released == ticket.epoch)
+}
+
+fn boat_drive(mut ticket: BoatTicket, take viewer: BoatViewer, take input: BoatInput, now: u64) ->
+    Result[(), u16] {
+    if ticket.admission == 0 || ticket.binding.publish_epoch != input.publish_epoch ||
+        ticket.epoch != input.input_epoch || input.sequence != ticket.sequence + 1 {
+        return Error(409)
+    }
+    let mut batch = list.len(input.events)
+    if batch == 0 || batch > 16 {
+        return Error(422)
+    }
+    for event in input.events {
+        match event {
+            Key(code, _) if code == 0 || code > 247 => return Error(422),
+            Pointer(_, _, buttons) if buttons > 7 => return Error(422),
+            _ => {},
+        }
+    }
+    batch += list.len(ticket.events)
+    if batch > 64 {
+        boat_reset(mut ticket)
+        return Error(429)
+    }
+    for event in input.events {
+        ticket.sequence += 1
+        let sequence = ticket.sequence
+        list.push(mut ticket.events, BoatStroke(sequence, event: clone(event)))
+    }
+    ticket.sender = Some(take viewer)
+    ticket.input_until = now + BOAT_INPUT_NS
+    Ok(())
+}
+
+fn boat_command(mut tickets: List[BoatTicket], clock: Clock, take viewer: BoatViewer,
+    take command: BoatControl) -> Result[BoatControlState, u16] waits {
+    let target = match view command {
+        Input(input) => input.target,
+        _ => viewer.member,
+    }
+    let mut index: Option[u64] = None
+    for i in 0u64 .. list.len(tickets) {
+        if tickets[i].binding.owner == target {
+            index = Some(i)
+        }
+    }
+    let Some(i) = index else {
+        return Error(403)
+    }
+    let owner = boat_owner(tickets[i], viewer)
+    let allowed = match view command {
+        Input(_) => match view tickets[i].lease {
+            Some(lease) => lease.viewer == viewer,
+            None => owner,
+        },
+        _ => owner,
+    }
+    if !allowed || !boat_valid(tickets[i], Some(clone(viewer)), clock) {
+        return Error(403)
+    }
+    let member = tickets[i].binding.owner
+    let Ok(take image) = ocean.agents.submit(tickets[i].principal, Observe(Some(
+        member.generation))) else {
+        return Error(409)
+    }
+    if image.ship != member.ship {
+        return Error(409)
+    }
+    let now = host.mono_ns(clock)
+    if now >= tickets[i].expiry {
+        return Error(409)
+    }
+    boat_due(mut tickets[i], now)
+    match take command {
+        Grant(grant) => {
+            if grant.controller.ship == member.ship {
+                return Error(422)
+            }
+            let Some(take controller) = boat_controller(tickets[i], grant.controller, clock) else {
+                return Error(403)
+            }
+            if controller.member != grant.controller || !boat_near(tickets[i], image, controller) ||
+                !boat_valid(tickets[i], Some(clone(controller)), clock) {
+                return Error(403)
+            }
+            let until = order.min(tickets[i].expiry, host.mono_ns(clock) + BOAT_LEASE_NS)
+            tickets[i].lease = Some(BoatLease(viewer: take controller, until))
+            boat_reset(mut tickets[i])
+        },
+        Revoke(revoke) => {
+            if tickets[i].epoch != revoke.input_epoch {
+                return Error(409)
+            }
+            tickets[i].lease = None
+            boat_reset(mut tickets[i])
+        },
+        Input(take input) => {
+            if !owner {
+                if let Some(lease) = view tickets[i].lease {
+                    if lease.viewer != viewer || !boat_near(tickets[i], image, viewer) {
+                        return Error(403)
+                    }
+                } else {
+                    return Error(403)
+                }
+            }
+            boat_drive(mut tickets[i], take viewer, take input, now)?
+        },
+    }
+    Ok(boat_control_state(tickets[i]))
+}
+
+fn boat_guest(mut tickets: List[BoatTicket], service: BoatService, digest: Bytes,
     take packet: BoatGuest) -> Result[BoatGuestState, u16] waits {
     let mut current: Option[u64] = None
     for i in 0u64 .. list.len(tickets) {
@@ -156,80 +442,177 @@ fn boat_guest(mut tickets: List[BoatTicket], service: BoatService, now: u64, dig
     let Some(i) = current else {
         return Error(404)
     }
-    let BoatGuest(admission: admission, ack: ack, action: take action) = take packet
-    let leaving = match view action {
-        Join(true, Desktop) if admission == 0 && tickets[i].admission == 0 => false,
-        Offer(_, _) if admission != 0 && admission == tickets[i].admission => false,
+    let BoatGuest(admission, epoch, ack, lost, action: take action) = take packet
+    let mut leaving = false
+    let request: media.seats.Action = match take action {
+        Join(true, Desktop) if admission == 0 && tickets[i].admission == 0 => GuestJoin(
+            tickets[i].expiry),
+        Offer(version, take text) if admission != 0 && admission == tickets[i].admission => Offer(
+            version, take text),
         Pulse(requested) if list.len(requested) == 0 && admission != 0 && admission ==
-            tickets[i].admission => false,
-        Leave if admission != 0 && admission == tickets[i].admission => true,
+            tickets[i].admission => Pulse(list.new()),
+        Leave if admission != 0 && admission == tickets[i].admission => {
+            leaving = true
+            Leave
+        },
         _ => return Error(403),
     }
-    if ack > tickets[i].sequence {
+    if !boat_valid(tickets[i], None, service.clock) {
+        boat_drop(mut tickets, i, service)?
+        return Error(409)
+    }
+    if epoch > tickets[i].epoch || epoch == tickets[i].epoch && ack > tickets[i].sent {
         return Error(422)
     }
-    let member = tickets[i].member
+    if epoch == tickets[i].epoch {
+        if lost {
+            boat_reset(mut tickets[i])
+        } else {
+            tickets[i].released = epoch
+            while list.len(tickets[i].events) != 0 && tickets[i].events[0].sequence <= ack {
+                let _ = list.remove(mut tickets[i].events, 0)
+            }
+        }
+    }
+    let member = tickets[i].binding.owner
     let image = match ocean.agents.submit(tickets[i].principal, Observe(Some(member.generation))) {
         Ok(take snapshot) if snapshot.ship == member.ship => take snapshot,
         Error(Stale) => {
-            let _ = list.remove(mut tickets, i)
+            boat_drop(mut tickets, i, service)?
             return Error(409)
         },
         _ => return Error(503),
     }
-    let mut state = exchange_media(service.media, image, media.seats.Request(
-        generation: member.generation, admission: admission, action: take action), 0,
+    let valid = match view tickets[i].sender {
+        Some(viewer) => (boat_owner(tickets[i], viewer) || boat_near(tickets[i], image, viewer)) &&
+            boat_valid(tickets[i], Some(clone(viewer)), service.clock),
+        None => true,
+    }
+    if !valid {
+        tickets[i].lease = None
+        boat_reset(mut tickets[i])
+    }
+    let now = host.mono_ns(service.clock)
+    if now >= tickets[i].expiry {
+        boat_drop(mut tickets, i, service)?
+        return Error(409)
+    }
+    boat_due(mut tickets[i], now)
+    let state = exchange_media(service.media, image, media.seats.Request(
+        generation: member.generation, admission, action: take request), 0,
         true) ?=> |take failure| media.seats.status(failure)
-    list.clear(mut state.sails)
     if leaving {
         let _ = list.remove(mut tickets, i)
-        return Ok(BoatGuestState(media: take state, reset: true, floor: ack, events: list.new()))
+        return Ok(BoatGuestState(media: take state, epoch, events: list.new()))
     }
     tickets[i].admission = state.admission
-    let reset = now >= tickets[i].input_until
-    while list.len(tickets[i].events) != 0 && (reset || tickets[i].events[0].sequence <= ack) {
-        let _ = list.remove(mut tickets[i].events, 0)
-    }
-    let floor = if list.len(tickets[i].events) == 0 {
-        tickets[i].sequence
-    } else {
-        tickets[i].events[0].sequence - 1
-    }
-    Ok(BoatGuestState(media: take state, reset: reset || ack < floor, floor, events: clone(
-        tickets[i].events)))
+    boat_due(mut tickets[i], host.mono_ns(service.clock))
+    tickets[i].sent = tickets[i].sequence
+    Ok(BoatGuestState(media: take state, epoch: tickets[i].epoch, events: clone(tickets[i].events)))
 }
 
 fn serve_boats(take service: BoatService) waits {
     let mut tickets: List[BoatTicket] = list.new()
-    while let Ok(take call) = channel.receive(service.calls) {
+    loop {
+        let mut deadline: Until = Never
         let now = host.mono_ns(service.clock)
         let mut i = list.len(tickets)
         while i > 0 {
             i -= 1
             if now >= tickets[i].expiry {
-                let _ = list.remove(mut tickets, i)
+                let _ = boat_drop(mut tickets, i, service)
+                continue
+            }
+            boat_due(mut tickets[i], now)
+            let mut due = tickets[i].expiry
+            if let Some(lease) = view tickets[i].lease {
+                due = order.min(due, lease.until)
+            }
+            if tickets[i].input_until != 0 {
+                due = order.min(due, tickets[i].input_until)
+            }
+            deadline = match deadline {
+                Never => At(service.clock, due),
+                At(_, previous) => At(service.clock, order.min(due, previous)),
             }
         }
-        match take call {
-            Owner(take who, member, take command, take reply) => {
-                let answer = boat_owner(mut tickets, now, take who, member, take command)
+        match channel.receive_until(service.calls, deadline) {
+            Ok(Pair(take pair, take reply)) => {
+                let answer = boat_new(mut tickets, service, host.mono_ns(service.clock), take pair)
                 let _ = channel.try_send(reply, take answer)
             },
-            Guest(take digest, take packet, take reply) => {
-                let answer = boat_guest(mut tickets, service, now, digest, take packet)
+            Ok(Retire(binding, take reply)) => {
+                let mut answer: Result[(), u16] = Ok(())
+                for n in 0u64 .. list.len(tickets) {
+                    if tickets[n].binding == binding {
+                        answer = boat_drop(mut tickets, n, service)
+                        break
+                    }
+                }
                 let _ = channel.try_send(reply, take answer)
             },
+            Ok(Control(take viewer, take command, take reply)) => {
+                let answer = boat_command(mut tickets, service.clock, take viewer, take command)
+                let _ = channel.try_send(reply, take answer)
+            },
+            Ok(Guest(take digest, take packet, take reply)) => {
+                let answer = boat_guest(mut tickets, service, digest, take packet)
+                let _ = channel.try_send(reply, take answer)
+            },
+            Error(Closed) => return,
+            Error(Empty) => {},
         }
     }
 }
 
 fn mount_boats(mut routes: std.router.Builder[Harbour]) {
-    result.unwrap(std.router.add(mut routes, "POST", "/ocean/boat-owner", std.router.Route(
-        handler: owner_request, body_max: Some(4096), upgrade_bytes: None, stream_bytes: None,
-        steps: None)))
     result.unwrap(std.router.add(mut routes, "POST", "/ocean/boat-guest", std.router.Route(
         handler: guest_request, body_max: Some(40960), upgrade_bytes: None, stream_bytes: None,
         steps: None)))
+}
+
+fn boat_control_body[T: codec](mut out: std.http.Responder) -> Result[T, u16] waits {
+    let data = std.http.read_body(mut out) ?=> |problem| problem.status
+    let wire: std.json.Format[T] = result.unwrap(std.json.typed())
+    Ok(std.json.decode_typed(wire, take data, 4096) ?=> |_| 400u16)
+}
+
+// The session layer mounts POST /boat/control/grant, /boat/control/revoke and
+// /boat/input. It resolves the verified session, CSRF and stable captain first;
+// the owner is never taken from the request body.
+type BoatControlRoute = ControlGrant | ControlRevoke | ControlInput
+
+fn boat_control_request(mut out: std.http.Responder, boats: Sender[BoatCall],
+    take viewer: BoatViewer, route: BoatControlRoute) -> Result[std.http.Outcome,
+    std.http.HandlerError] waits {
+    let command: Result[BoatControl, u16] = match route {
+        ControlGrant => {
+            let body: Result[BoatGrant, u16] = boat_control_body(mut out)
+            match take body {
+                Ok(take grant) => Ok(Grant(take grant)),
+                Error(status) => Error(status),
+            }
+        },
+        ControlRevoke => {
+            let body: Result[BoatRevoke, u16] = boat_control_body(mut out)
+            match take body {
+                Ok(take revoke) => Ok(Revoke(take revoke)),
+                Error(status) => Error(status),
+            }
+        },
+        ControlInput => {
+            let body: Result[BoatInput, u16] = boat_control_body(mut out)
+            match take body {
+                Ok(take input) => Ok(Input(take input)),
+                Error(status) => Error(status),
+            }
+        },
+    }
+    let answer = match take command {
+        Ok(take control) => boat_control(boats, take viewer, take control),
+        Error(status) => Error(status),
+    }
+    boat_reply(take answer)
 }
 
 fn boat_reply[T: codec](take answer: Result[T, u16]) -> Result[std.http.Outcome,
@@ -242,44 +625,6 @@ fn boat_reply[T: codec](take answer: Result[T, u16]) -> Result[std.http.Outcome,
             std.http.header(mut reply, b"Cache-Control", b"no-store")?
             Ok(Reply(take reply))
         },
-    }
-}
-
-fn owner_request(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
-    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let who = match request_captain(req, state) {
-        Ok(take p) => take p,
-        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
-    }
-    let Some(site) = view state.browser else {
-        return Ok(Reply(std.http.response(503, b"", false)?))
-    }
-    let data = match std.http.read_body(mut out) {
-        Ok(take d) => take d,
-        Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
-    }
-    let wire: std.json.Format[BoatOwner] = result.unwrap(std.json.typed())
-    let Ok(take command) = std.json.decode_typed(wire, take data, 4096) else {
-        return Ok(Reply(std.http.response(400, b"", false)?))
-    }
-    let observation: ocean.agents.Operation = match view command {
-        Drive(target, _) => Observe(Some(target.generation)),
-        _ => Observe(None),
-    }
-    let image = match ocean.agents.submit(who, take observation) {
-        Ok(take i) => take i,
-        Error(Stale) => return Ok(Reply(std.http.response(403, b"", false)?)),
-        Error(_) => return Ok(Reply(std.http.response(503, b"", false)?)),
-    }
-    let member = BoatMember(ship: image.ship, generation: image.generation)
-    let (to, from): (Sender[Result[BoatOwnerState, u16]], Receiver[Result[BoatOwnerState, u16]]) =
-        channel.new(1)
-    if let Error(_) = channel.try_send(site.boats, Owner(take who, member, take command, take to)) {
-        return Ok(Reply(std.http.response(503, b"", false)?))
-    }
-    match channel.receive(from) {
-        Ok(take answer) => boat_reply(take answer),
-        Error(_) => Ok(Reply(std.http.response(503, b"", false)?)),
     }
 }
 

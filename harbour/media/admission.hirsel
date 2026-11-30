@@ -41,7 +41,7 @@ pub type OfferResult: codec + send = Accepted(u64, String) | Glare(u64) | Refuse
 pub type Device: codec + send = Desktop | Phone | Measurement
 
 pub type Action: codec + send = Join(bool, Device) | Offer(u64, String) | Answer(u64, String)
-    | Pulse(List[(u64, u8, u8)]) | Leave
+    | Pulse(List[(u64, u8, u8)]) | Leave | GuestJoin(u64) | Retire
 
 pub type Request: codec + send {
     generation: u64,
@@ -57,6 +57,7 @@ pub type State: codec + send {
     watches: List[Watch],
     limit: u8,
     needed: u8,
+    demand: u8,
     offer: Option[(u64, String)],
     releases: List[Release],
     own: Option[ocean.world.Sail],
@@ -115,7 +116,14 @@ fn attached(image: Policy, ship: u32, generation: u64) -> bool {
     false
 }
 
+pub fn in_control_range(image: Policy, owner: u32, ship: u32, generation: u64) -> bool {
+    attached(image, ship, generation) && tier(image, owner, ship, false) != None
+}
+
 fn receive_slots(text: Bytes, publish: bool) -> Option[u8] {
+    if list.len(text) > 32000 {
+        return None
+    }
     let mut desc = webrtc_sfu.sdp.description()
     if let Error(_) = webrtc_sfu.sdp.parse(text, mut desc) {
         return None
@@ -150,7 +158,11 @@ fn receive_slots(text: Bytes, publish: bool) -> Option[u8] {
             _ => return None,
         }
     }
-    if receives == 0 && !publish || receives > MAX_WATCHES || sends != (if publish {
+    if receives == 0 && !publish || receives > (if publish {
+        0u8
+    } else {
+        MAX_WATCHES
+    }) || sends != (if publish {
         1u8
     } else {
         0u8
