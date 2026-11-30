@@ -1,6 +1,6 @@
 // Scene viewer for web/game: drives createHarbourView with a scripted frame
 // sequence and one live animated canvas sail. Not a product path: no network.
-// Query: ?tod=day|golden|dusk|cycle  &t=<script seconds to freeze at>  &focus=1
+// Query: ?tod=day|golden|dusk|cycle  &t=<script seconds to freeze at>  &focus=1  &tiles=<sails>
 import { createHarbourView } from '../harbour.js';
 
 const q = new URLSearchParams(location.search);
@@ -102,10 +102,15 @@ function frameAt(t) {
   return { tick: tick++, timeOfDay: tod, wind: WIND, ships };
 }
 
-view.setSailSource('s1', prog);
-const staleSince = performance.now() - 12000;
-view.setSailSource('s3', still, { stale: true, ageMs: 12000 });
-void staleSince;
+// `&tiles=N`: the N nearest scripted ships paint a fixture desktop through sail painters.
+const tiles = Number(q.get('tiles') || 0);
+if (tiles) {
+  const { playTiles } = await import('../tilelaw/player.js');
+  window.__harbour.tiles = await playTiles(view, ['s1', 's2', 's6', 's4', 's5', 's3', 's7', 's8'].slice(0, tiles));
+} else {
+  view.setSailSource('s1', prog);
+  view.setSailSource('s3', still, { stale: true, ageMs: 12000 });
+}
 
 let lastRaf = 0;
 function loop(now) {

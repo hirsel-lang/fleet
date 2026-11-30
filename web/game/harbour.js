@@ -11,6 +11,7 @@ import { createControls } from './controls.js';
 import { createAudio } from './audio.js';
 import { createSettings } from './settings.js';
 import { createMinimap } from './minimap.js';
+import { createTileUploader, UPLOAD_BUDGET } from './sailtiles.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
@@ -176,7 +177,7 @@ export function createHarbourView(canvas, opts = {}) {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     for (let i = count - 1; i >= layerCount; i--) freeLayers.push(i);
     layerCount = count;
-    for (const e of sails.values()) { e.dirty = true; e.last = -Infinity; }
+    for (const e of sails.values()) { e.dirty = true; e.last = -Infinity; e.tiles?.invalidate(); }
   }
   // A source of another size goes to a scratch texture, then the GPU scales it into its layer.
   const scratchTex = gl.createTexture();
@@ -184,7 +185,9 @@ export function createHarbourView(canvas, opts = {}) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   const scratchFbo = gl.createFramebuffer(), layerFbo = gl.createFramebuffer();
-  const sails = new Map(); // shipId -> { source, layer, stale, ageMs, ageAt, last, dirty, w, h }
+  const sails = new Map(); // shipId -> { source | tiles, layer, stale, ageMs, ageAt, last, dirty, w, h }
+  let tileUp = null;
+  const tileSails = [];
 
   reserveSailLayers(1);
 
@@ -193,7 +196,7 @@ export function createHarbourView(canvas, opts = {}) {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, LAYER_W, LAYER_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, zeros);
   }
-  const srcReady = (s) => (s instanceof HTMLVideoElement ? s.readyState >= 2 : (s.width || 0) > 0);
+  const srcReady = (s) => !!s && (s instanceof HTMLVideoElement ? s.readyState >= 2 : (s.width || 0) > 0);
 
   // ---- world state ----
   const ships = new Map();
@@ -247,6 +250,24 @@ export function createHarbourView(canvas, opts = {}) {
     audio.view(frame);
   }
 
+  function sailEntry(shipId) {
+    let e = sails.get(shipId);
+    if (!e) {
+      if (!freeLayers.length) reserveSailLayers(layerCount + 1);
+      e = { id: shipId, layer: freeLayers.pop(), last: -1e9 };
+      sails.set(shipId, e);
+    }
+    return e;
+  }
+
+  // A tile painter (sailtiles.js) paints this sail instead of a canvas or video source.
+  function setSailTiles(shipId, painter) {
+    if (!painter) { setSailSource(shipId, null); return; }
+    const e = sailEntry(shipId);
+    e.source = null; e.stale = false; e.w = 0;
+    if (e.tiles !== painter) { e.tiles = painter; painter.invalidate(); }
+  }
+
   function setSailSource(shipId, source, meta = {}) {
     let e = sails.get(shipId);
     if (!source) {
@@ -257,11 +278,8 @@ export function createHarbourView(canvas, opts = {}) {
       }
       return;
     }
-    if (!e) {
-      if (!freeLayers.length) reserveSailLayers(layerCount + 1);
-      e = { layer: freeLayers.pop(), last: -1e9 };
-      sails.set(shipId, e);
-    }
+    e = sailEntry(shipId);
+    e.tiles = null;
     if (e.source !== source) {
       e.source = source;
       e.dirty = true;
@@ -276,11 +294,31 @@ export function createHarbourView(canvas, opts = {}) {
     if (e.stale) e.dirty = true;
   }
 
+  // Tile sails: dirty tiles, nearest sail first, up to UPLOAD_BUDGET bytes in all.
+  const byEye = (a, b) => a.eyeDist - b.eyeDist;
+  function uploadTileSails() {
+    tileSails.length = 0;
+    for (const e of sails.values()) {
+      if (!e.tiles || e.layer < 0) continue;
+      const st = ships.get(e.id);
+      e.eyeDist = st && cam.eye ? Math.hypot(st.x - cam.eye[0], st.z - cam.eye[2]) : Infinity;
+      tileSails.push(e);
+    }
+    if (!tileSails.length) return;
+    tileSails.sort(byEye);
+    tileUp ||= createTileUploader(gl);
+    let left = UPLOAD_BUDGET;
+    for (const e of tileSails) {
+      left -= e.tiles.upload(tileUp, sailTex, e.layer, left);
+      if (left <= 0) break;
+    }
+  }
+
   // At most one sail per frame: the most overdue one.
   function uploadSails(now) {
     let next = null;
     for (const e of sails.values()) {
-      if (e.layer < 0 || !srcReady(e.source)) continue;
+      if (e.tiles || e.layer < 0 || !srcReady(e.source)) continue;
       const due = e.stale ? e.dirty : now - e.last >= 1000 / sailFps - 2 && (e.dirty || !(e.source instanceof HTMLVideoElement));
       if (due && (!next || e.last < next.last)) next = e;
     }
@@ -595,6 +633,7 @@ export function createHarbourView(canvas, opts = {}) {
     cam.vp = mul(proj, view);
     cam.inv = invert(cam.vp);
     uploadSails(now);
+    uploadTileSails();
 
     // Spyglass names the ship nearest the reticle so the world can raise its layer.
     if (controls.spyglass) {
@@ -616,12 +655,12 @@ export function createHarbourView(canvas, opts = {}) {
       arr[o + 12] = st.awa; arr[o + 13] = st.wstr; arr[o + 14] = 0; arr[o + 15] = 0;
       arr[o + 16] = lamp[0]; arr[o + 17] = lamp[1]; arr[o + 18] = lamp[2]; arr[o + 19] = st.swing;
       const e = sails.get(st.id);
-      const live = e && e.layer >= 0 && e.w;
+      const live = e && e.layer >= 0 && (e.tiles ? e.tiles.live : e.w);
       const q = INST * ns++;
       sailArr[q] = st.x; sailArr[q + 1] = st.y; sailArr[q + 2] = st.z; sailArr[q + 3] = st.heading;
       sailArr[q + 4] = st.roll; sailArr[q + 5] = st.pitch; sailArr[q + 6] = 0; sailArr[q + 7] = 1;
       sailArr[q + 8] = live ? e.layer : -1; sailArr[q + 9] = st.billow; sailArr[q + 10] = st.luff; sailArr[q + 11] = tier;
-      sailArr[q + 12] = e && e.stale ? 1 : 0; sailArr[q + 13] = st.pattern; sailArr[q + 14] = live ? e.w / e.h : 4 / 3;
+      sailArr[q + 12] = e && e.stale ? 1 : 0; sailArr[q + 13] = st.pattern; sailArr[q + 14] = live ? (e.tiles ? LAYER_W / LAYER_H : e.w / e.h) : 4 / 3;
       sailArr[q + 15] = st.swing;
       sailArr[q + 16] = st.hue[0]; sailArr[q + 17] = st.hue[1]; sailArr[q + 18] = st.hue[2]; sailArr[q + 19] = 0;
     }
@@ -815,6 +854,7 @@ export function createHarbourView(canvas, opts = {}) {
     applyFrame,
     applyAuthority: (frame) => audio.authority(frame),
     setSailSource,
+    setSailTiles,
     setSailAccess(shipId, value) { if (value) access.set(shipId, value); else access.delete(shipId); },
     get focused() { return F.mode === 'focused' || F.mode === 'entering' ? F.id : null; },
     focusExtra: controls.focusExtra,
@@ -847,6 +887,7 @@ export function createHarbourView(canvas, opts = {}) {
       minimap.dispose();
       audio.dispose();
       sails.clear();
+      tileUp?.dispose();
       intentCbs.clear();
       focusCbs.clear();
       gl.getExtension('WEBGL_lose_context')?.loseContext();

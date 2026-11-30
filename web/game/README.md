@@ -23,6 +23,7 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, sailFps: 15, on
 |---|---|
 | `applyFrame(frame)` | display a sampled pose, in metres and radians. Supply `sampleFrame(rafTimestamp)` in the view options for continuous motion |
 | `setSailSource(shipId, source \| null, {stale, ageMs})` | `source` is a canvas or video (any size; drawn 4:3, letterboxed in the 16:10 sail). `null` withdraws it and clears the texture layer. `stale` desaturates the sail, hatches it amber and shows the age |
+| `setSailTiles(shipId, painter \| null)` | `painter` is a `createSailPainter` from `sailtiles.js` fed with the ship's desktop tile messages; its changed tiles go into the ship's layer within one shared 1 MiB upload budget per frame, nearest sail first, and the sail shows cloth until `painter.live`. `null` behaves like `setSailSource(null)` |
 | `focusSail(shipId \| null)` | enter focus mode on that sail; `null` returns to the helm |
 | `setHelm({ anchored, moored, canMoor, sheet, course, desk, waypoint })` | the page's helm state for the hotbar: `sheet` −1 is auto, `course` whether a click-to-course is active, `desk` `{ ok, reason }` for your own desktop, `waypoint` a line of text |
 | `hotbarMenu` | the hotbar's overflow menu element; the page adds its own rows |
@@ -157,7 +158,14 @@ a second, inside the frame (so `onFrame` includes it).
 `scene/index.html` is a viewer driven by scripted 10 Hz frames, not a game session: 8 ships
 around the lighthouse, one live animated canvas sail (yours), one stale sail (ike, agent).
 Serve `web/` on loopback and open `/game/scene/?tod=day|golden|dusk|cycle` (`&t=8` freezes
-time, `&focus=1` focuses your sail).
+time, `&focus=1` focuses your sail). `&tiles=N` instead paints N sails (yours first) from a
+pre-encoded fixture desktop tile stream through `tilelaw/player.js`.
+
+`sailtiles.js` is the tile painter (GUEST-SPEC §1 and §6): `createSailPainter({tier, onGap,
+onBroken})` with `apply(bytes)`, `setState(bytes)`, `lost(n)`, `setTier(t)` and `upload(up, tex,
+layer, budget)`; `createTierChooser()` is the §2.5 distance chooser. Its law is
+`tilelaw/law.html`, driven by `harbour/trial/check-tiles.py` (law, the `guest/tiles/fixtures`
+cross-check, timings, and scene frame times with a shot).
 
 `scene/capture.sh` serves `web/` on 127.0.0.1:8712, drives Chromium through playwright-cli,
 writes `shots/{day,golden,dusk,focus-transition,focus,helm-return}.png` and
