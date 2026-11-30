@@ -139,6 +139,10 @@ button.nearby .sub{flex:none;color:var(--dim);font-size:12px;font-weight:500}
 
 #reconnect{align-self:flex-start}
 
+@media (max-width:560px){
+  #harbour:has(.fs-root.open) .deck{visibility:hidden}
+}
+
 /* Phones: the card keeps a full row for the call to action. */
 @media (max-width:420px){
   .deck{padding:8px 8px 10px 10px;gap:6px}

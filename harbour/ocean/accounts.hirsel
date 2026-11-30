@@ -147,6 +147,29 @@ fn now(mut tx: store.Tx) -> u64 {
     store.info(mut tx).at
 }
 
+// The watched Place needs only the committed lifetime and disconnect fence.
+// A probe uses a query so it cannot queue a recovered write for each frame.
+pub fn session_current(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take proof: (
+    String, Bytes, u64)) -> Result[runner.Answer[bool], Capacity] {
+    let (take id, take subject, at) = take proof
+    let valid = berths.gateway(caller) && session_current_at(tx, tables.account, id, subject, at)
+    Ok(runner.Answer(value: valid, covers: runner.covers()))
+}
+
+fn session_current_at(tx: store.Tx, t: berths.Private, id: String, subject: Bytes, at: u64) ->
+    bool {
+    let Ok(Some(row)) = store.fetch(tx, t.sessions, id) else {
+        return false
+    }
+    let Some(user) = view row.user else {
+        return false
+    }
+    let Ok(Some(grant)) = store.fetch(tx, t.grants, user) else {
+        return false
+    }
+    row.subject == subject && at < row.expires_at && grant.fence == row.epoch
+}
+
 pub fn captain_subject(user: String) -> Bytes {
     let mut raw = std.http.copy_bytes(b"fleet.boat.user\x00")
     list.append(mut raw, string.as_bytes(user))
