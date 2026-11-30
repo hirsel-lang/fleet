@@ -1,10 +1,3 @@
-// The compute ABI accepts bytes. The world and client use the same SEM-10 hull list.
-pub fn step(seed: u64, tick: u64, hull: sailing.Hull, helm: sailing.Helm, contacts: Bytes) ->
-    sailing.Hull {
-    let coding: std.codec.Codec[List[sailing.Hull]] = std.codec.of()
-    sailing.step(seed, tick, hull, helm, result.unwrap(std.codec.decode(coding, contacts)))
-}
-
 pub type Arrival: codec {
     tick: i64,
     micros: u64
@@ -12,10 +5,9 @@ pub type Arrival: codec {
 
 // Room images carry extended simulation ticks. Transit jitter uses the same
 // clock-rate calculation as media playout, without RTP or sender reports.
-pub fn jitter_us(earlier: Bytes, newest: Arrival) -> u64 {
-    let samples: std.codec.Codec[List[Arrival]] = std.codec.of()
+pub fn jitter_us(earlier: List[Arrival], newest: Arrival) -> u64 {
     let mut delay = rtp_jitter.playout.new(30, 32, 0, 300000)
-    for arrival in result.unwrap(std.codec.decode(samples, earlier)) {
+    for arrival in earlier {
         rtp_jitter.playout.observe(mut delay, arrival.tick, arrival.micros)
     }
     rtp_jitter.playout.observe(mut delay, newest.tick, newest.micros)

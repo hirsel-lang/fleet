@@ -1,22 +1,24 @@
+import { openPlace } from './sdk/ocean/place.js';
 import { loadPrediction } from './prediction.js';
 
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const refusalStatus = { NameTaken: 409, Stale: 409, Forbidden: 403, Occupied: 429, Invalid: 422, Storage: 503 };
+
 class Refused extends Error {
-  constructor(status, ahead) {
+  constructor(status) {
     super(`Harbour request refused (HTTP ${status})`);
     this.status = status;
-    this.ahead = ahead;
   }
 }
 
-async function post(url, link, packet, limit = 4096) {
-  const body = JSON.stringify(packet);
-  if (new TextEncoder().encode(body).length > limit) throw new RangeError(`Harbour packet exceeds ${limit} bytes`);
+async function post(url, link, packet) {
   const reply = await fetch(url, {
     method: 'POST', credentials: link.cookies, mode: 'same-origin', redirect: 'error', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + link.token },
-    body, signal: link.controller.signal,
+    body: JSON.stringify(packet), signal: link.controller.signal,
   });
-  if (!reply.ok) throw new Refused(reply.status, reply.headers.get("Ocean-Queue-Ahead"));
+  if (!reply.ok) throw new Refused(reply.status);
   return reply.json();
 }
 
@@ -31,159 +33,211 @@ async function deviceCredential() {
   });
 }
 
+// Keep the same image shape used by prediction, display and the HTTP media API.
+function snapshot(state) {
+  return { ...state, seed: String(state.seed), tick: String(state.tick),
+    generation: String(state.generation), processed: String(state.processed),
+    accepted: String(state.accepted),
+    captains: state.captains.map(c => ({ ...c, generation: String(c.generation) })),
+    fleet: state.fleet.map(ship => ({ ...ship, following: ship.following.value ?? null,
+      berth: ship.berth.value ?? null, revision: String(ship.revision) })),
+  };
+}
+
+function actionValue(action) {
+  if (action === 'CastOff') return { tag: action };
+  const [[tag, value]] = Object.entries(action);
+  if (tag === 'Follow') return { tag, values: [value[0], { tag: value[1] }] };
+  return { tag, value };
+}
+
 export class HarbourSession {
-  static async open({ url = '/ocean/session', name = null, credential = deviceCredential, cookies = 'same-origin', onQueue, onError, onFrame, onRetired } = {}) {
-    const endpoint = new URL(url, location.href);
-    if (endpoint.origin !== location.origin) throw new Error('Harbour must share the page origin');
-    const session = new HarbourSession(endpoint, name, onQueue, await loadPrediction(), onError, onFrame, onRetired);
-    session.credential = credential;
-    session.cookies = cookies;
+  static async open(options = {}) {
+    const session = new HarbourSession(options, await loadPrediction());
     await session.reconnect();
     return session;
   }
 
-  constructor(url, name, onQueue, prediction, onError, onFrame, onRetired) {
-    this.url = url;
-    this.name = name;
-    this.onQueue = onQueue;
-    this.prediction = prediction;
-    this.onError = onError;
-    this.onFrame = onFrame;
-    this.onRetired = onRetired;
+  constructor({ name = null, credential = deviceCredential, cookies = 'same-origin',
+    onQueue, onError, onFrame } = {}, prediction) {
+    Object.assign(this, { name, credential, cookies, onQueue, onError, onFrame, prediction });
     this.link = null;
   }
 
   detach() {
     const old = this.link;
     this.link = null;
-    if (old) {
-      clearTimeout(old.timer);
-      old.controller.abort();
-    }
     this.prediction.reset();
-    return old;
+    if (!old) return;
+    old.controller.abort();
+    old.pending?.reject(new Refused(409));
+    old.unobserve?.();
+    old.room?.leave();
+    return old.place?.close();
   }
 
   async reconnect() {
     if (this.link?.opening) throw new Error('Already opening the harbour');
-    this.detach();
+    await this.detach();
     const link = { opening: true, cookies: this.cookies, controller: new AbortController(), sequence: 0n };
     this.link = link;
+    const signal = link.controller.signal;
     try {
       link.token = await this.credential();
-      let frame;
-      while (this.link === link) {
-        try {
-          frame = await post(this.url, link, { Open: this.name });
-          break;
-        } catch (e) {
-          if (e.status !== 429 || e.ahead == null) throw e;
-          this.onQueue?.(Number(e.ahead));
-          await new Promise(resolve => setTimeout(resolve, 2000));
-        }
+      const place = await openPlace('/ocean/wire', {
+        profile: location.protocol === 'http:' ? 'dev' : 'production',
+        credential: async () => encoder.encode(link.token),
+        onState: state => {
+          if (['Fenced', 'Unbound', 'Incompatible', 'StorageUnavailable'].includes(state)) {
+            this.disconnected(link, new Refused(state === 'Unbound' ? 401 : 503));
+          }
+        },
+      });
+      if (signal.aborted) {
+        await place.close();
+        throw new Error('Harbour session closed');
       }
-      if (this.link !== link) throw new Error('Harbour session closed');
-      this.prediction.correct(frame);
-      link.generation = frame.generation;
-      link.sequence = BigInt(frame.accepted);
+      link.place = place;
+      let ticket;
+      while (!signal.aborted) {
+        const result = await place.call.main.open(this.name == null ? { tag: 'None' } :
+          { tag: 'Some', value: this.name });
+        if (result.tag !== 'Returned') throw new Refused(result.tag === 'Refused' ? 429 : 503);
+        if (result.value.tag === 'Ok') {
+          ticket = result.value.value;
+          break;
+        }
+        const problem = result.value.value;
+        if (problem.tag !== 'Queued') throw new Refused(refusalStatus[problem.tag] ?? 503);
+        this.onQueue?.(problem.value);
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+      signal.throwIfAborted();
+      link.ticket = ticket;
+      const opening = Promise.withResolvers();
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+      deadline.addEventListener('abort', () => opening.reject(new Refused(503)), { once: true });
+      link.room = place.room.berths.admit({ captain: ticket.captain, generation: ticket.generation }, {
+        onPeers: () => {
+          if (this.readRoom(link)) opening.resolve();
+        },
+        onSeat: self => {
+          if (self === undefined) {
+            link.peer = undefined;
+            link.pending?.reject(new Refused(409));
+          }
+        },
+        onFull: () => {
+          opening.reject(new Refused(429));
+          this.disconnected(link, new Refused(429));
+        },
+        onLost: () => link.pending?.reject(new Refused(429)),
+      });
+      link.unobserve = place.observe(unit => {
+        let status;
+        if (unit.tag === 'Batch' && unit.content.some(change => change.handle === link.room.id)) {
+          const grant = link.room.value();
+          if (grant.tag === 'Ready' && grant.value.tag === 'Denied') status = 409;
+        } else if (unit.tag === 'Ended' && unit.handle === link.room.id) {
+          const reason = unit.reason;
+          const overloaded = reason?.tag === 'Refused' && ['Budget', 'Overloaded'].includes(reason.value.tag);
+          status = overloaded ? 429 : 409;
+        }
+        if (status === undefined) return;
+        const error = new Refused(status);
+        opening.reject(error);
+        this.disconnected(link, error);
+      });
+      if (this.readRoom(link)) opening.resolve();
+      await opening.promise;
       link.opening = false;
-      this.poll(link);
     } catch (error) {
-      if (this.link === link) this.detach();
+      if (this.link === link) await this.detach();
       throw error;
     }
   }
 
-  poll(link, delay = 100) {
-    link.timer = setTimeout(async () => {
-      const sentAt = performance.now();
-      try {
-        await this.request(link, { Snapshot: link.generation });
-        if (this.link === link) this.poll(link, Math.max(0, 100 - (performance.now() - sentAt)));
-      } catch (error) {
-        if (this.link === link) {
-          this.detach();
-          this.onError?.(error);
-        }
-      }
-    }, delay);
+  disconnected(link, error) {
+    if (this.link !== link || link.opening) return;
+    void this.detach();
+    this.onError?.(error);
   }
 
-  async request(link, packet, resync = false) {
-    const frame = await post(this.url, link, packet);
-    if (this.link !== link || frame.generation !== link.generation) {
-      this.onRetired?.(frame);
-      throw new Error('Retired harbour session');
+  readRoom(link) {
+    const arrived = performance.now();
+    if (this.link !== link || link.room?.self === undefined || link.room.revision === undefined) return false;
+    for (const [id, peer] of link.room.peers()) {
+      if (peer.caller.issuer !== 2 || decoder.decode(peer.caller.subject) !== 'fleet.world') continue;
+      const state = peer.state;
+      if (!state || state.ship !== link.ticket.ship || state.generation !== link.ticket.generation) continue;
+      link.peer = id;
+      const frame = snapshot(state);
+      if (state.processed > link.sequence) link.sequence = state.processed;
+      this.prediction.correct(frame, arrived);
+      const pending = link.pending;
+      if (pending?.sequence === state.accepted) pending.resolve(frame);
+      else if (pending && state.processed >= pending.sequence) {
+        pending.reject(new Refused(422));
+      }
+      if (this.prediction.current === frame) this.onFrame?.(frame);
+      return true;
     }
-    const accepted = BigInt(frame.accepted);
-    if (accepted > link.sequence) link.sequence = accepted;
-    this.prediction.correct(frame, performance.now(), resync);
-    if (this.prediction.current === frame) this.onFrame?.(frame);
-    return frame;
+    if (link.peer !== undefined) this.disconnected(link, new Refused(409));
+    return false;
   }
 
   async intent(action) {
     const link = this.link;
-    if (!link?.generation) throw new Error('Harbour disconnected');
-    const previous = link.commands;
-    let done;
-    const command = new Promise(resolve => { done = resolve; });
-    link.commands = command;
-    if (previous) await previous;
-    if (this.link !== link) { done(); throw new Error('Retired harbour session'); }
-    const sequence = ++link.sequence;
+    if (!link) throw new Refused(409);
+    const next = link.commands ? link.commands.then(() => this.sendIntent(link, action)) :
+      this.sendIntent(link, action);
+    const settled = next.catch(() => {});
+    link.commands = settled;
+    void settled.then(() => {
+      if (link.commands === settled) link.commands = undefined;
+    });
+    return next;
+  }
 
+  async sendIntent(link, action) {
+    if (!link || this.link !== link || link.peer === undefined) throw new Refused(409);
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const sequence = ++link.sequence;
+    link.pending = { sequence, resolve, reject };
+    const timer = setTimeout(() => reject(new Refused(422)), 3000);
     try {
       if (action.Steer) this.prediction.helm(sequence, action.Steer);
-      return await this.request(link, { Intent: [link.generation, String(sequence), action] });
+      link.room.send({ captain: link.ticket.captain, ship: link.ticket.ship,
+        generation: link.ticket.generation, sequence, action: actionValue(action) }, link.peer);
+      return await promise;
     } catch (error) {
+      // Remove a prediction whose intent did not reach an accepted snapshot.
       if (this.link === link) this.prediction.reject(sequence);
       throw error;
     } finally {
-      if (link.commands === command) link.commands = null;
-      done();
+      clearTimeout(timer);
+      link.pending = undefined;
     }
   }
 
   snapshot(at) { return this.prediction.frame(at); }
 
-  async signal(value) {
-    const link = this.link;
-    if (!link?.generation) throw new Error('Harbour disconnected');
-    if (link.signaling) throw new Error('Harbour signal outstanding');
-    link.signaling = true;
-    try {
-      return await this.request(link, { Signal: [link.generation, value] }, value === 'resync');
-    } finally {
-      link.signaling = false;
-    }
-  }
-
   async media(admission, action) {
-    const link = this.link;
-    if (!link?.generation) throw new Error('Harbour disconnected');
-    const reply = await post(new URL('media', this.url), link,
-      { generation: link.generation, admission, action }, 40960);
-    if (this.link !== link) throw new Error('Retired harbour session');
-    return reply;
+    return this.request('/ocean/media', { generation: String(this.link?.ticket?.generation),
+      admission, action });
   }
 
   async boat(action) {
+    return this.request('/ocean/boat-owner', action);
+  }
+
+  async request(path, packet) {
     const link = this.link;
-    if (!link?.generation) throw new Error('Harbour disconnected');
-    const reply = await post(new URL('boat-owner', this.url), link, action);
-    if (this.link !== link) throw new Error('Retired harbour session');
+    if (!link?.ticket || link.opening) throw new Error('Harbour disconnected');
+    const reply = await post(path, link, packet);
+    if (this.link !== link) throw new Refused(409);
     return reply;
   }
 
-  async close() {
-    const link = this.detach();
-    if (link?.generation) {
-      try {
-        await post(this.url, { token: link.token, cookies: link.cookies, controller: new AbortController() }, { Close: link.generation });
-      } catch (error) {
-        if (error.status !== 409) throw error;
-      }
-    }
-  }
+  async close() { await this.detach(); }
 }

@@ -512,10 +512,10 @@ def run(args, capture):
     with tempfile.TemporaryDirectory() as build:
         server = str(Path(build) / "hirsel-fleet-harbour")
         command = [args.hirsel, "build", "harbour", "-o", server,
-                   "--locked", "--set", "build.root_limit=536870912",
+                   "--locked",
                    "--dir", "web", "--dir", "vm/dist", "--dir", "vm",
                    "--grant", "Net=Listen 127.0.0.1/32 0-65535",
-                   "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout"]
+                   "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout", "--grant", "Stderr"]
         with (capture / "build.log").open("w") as log:
             subprocess.run(command, cwd=ROOT, check=True, stdout=log, stderr=subprocess.STDOUT)
         check_harbour(args, capture, server)

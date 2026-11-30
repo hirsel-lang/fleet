@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -194,17 +195,18 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Cloc
 }}
 """)
         executable = root / "captain"
-        subprocess.run([hirsel, "build", package, "--entry", "hirsel.ai/fleet/captain@1/main/loopback",
-                        "--dir", state, "--dir", SOURCE.parent / "guest",
-                        "--grant", f"Net=Resolve localhost;Connect 127.0.0.1/32 {port}-{port};Tls localhost {port}-{port} System",
-                        "--grant", "Clock", "--grant", "Random", "--grant", "Tasks",
-                        "--grant", "Stdout", "--grant", f"Secret:boat=file:{token} to localhost",
-                        "-o", executable], check=True)
+        # The native resolver is supplied by the Hirsel launcher.
+        command = [hirsel, "run", package, "--entry", "hirsel.ai/fleet/captain@1/main/loopback",
+                   "--dir", state, "--dir", SOURCE.parent / "guest",
+                   "--grant", f"Net=Resolve localhost;Connect 127.0.0.1/32 {port}-{port};Tls localhost {port}-{port} System",
+                   "--grant", "Clock", "--grant", "Random", "--grant", "Tasks",
+                   "--grant", "Stdout", "--grant", f"Secret:boat=file:{token} to localhost",
+                   "-o", executable, "--"]
         env = dict(os.environ, SSL_CERT_FILE=str(ca))
         env.pop("SSL_CERT_DIR", None)
 
         def launch(*args, ok=True):
-            result = subprocess.run([executable, *args], env=env, capture_output=True, text=True)
+            result = subprocess.run([*command, *args], env=env, capture_output=True, text=True)
             output = result.stdout + result.stderr
             assert TOKEN not in output and OWNER not in output and REDACTED not in output, "launcher disclosed fixture data"
             assert (result.returncode == 0) == ok, (args, output)
@@ -217,7 +219,7 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Cloc
             launch("attach", BORROWED, "--display", ":0;reboot", ok=False)
             assert not server.requests, "malformed attachment reached the network"
             refused = launch("attach", "bx_aaaaaaaa", "--display", ":0", ok=False)
-            assert "Http(403)" in refused
+            assert "Http(403)" in refused, refused
             assert f"owned {OWNED}" in launch("armada", "--ships", "1")
             assert f"borrowed {BORROWED}" in launch("attach", BORROWED, "--display", ":7")
             assert server.paired == {DIGEST, BORROWED_DIGEST}
@@ -240,13 +242,20 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Cloc
             assert f"borrowed {BORROWED}" in launch("attach", BORROWED, "--display", ":7")
             assert server.paired == {BORROWED_DIGEST}
             (state / "owner-2.device").write_text(OWNER)
-            with subprocess.Popen([executable, "armada", "--ships", "2"], env=env,
+            with subprocess.Popen([*command, "armada", "--ships", "2"], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as interrupted:
                 assert server.create_seen.wait(20), "fixture did not accept the first create"
-                command = subprocess.check_output(["ps", "-o", "comm=", "-p", str(interrupted.pid)],
-                                                  text=True).strip()
-                assert command == executable.name, command
-                interrupted.kill()
+                children = subprocess.check_output(["ps", "-o", "pid=", "--ppid", str(interrupted.pid)],
+                                                   text=True).split()
+                guests = [pid for pid in children if Path(f"/proc/{pid}/exe").resolve() == executable]
+                assert len(guests) == 1, guests
+                name = subprocess.check_output(["ps", "-o", "comm=", "-p", guests[0]], text=True).strip()
+                assert name == executable.name, name
+                guest = os.pidfd_open(int(guests[0]))
+                try:
+                    signal.pidfd_send_signal(guest, signal.SIGKILL)
+                finally:
+                    os.close(guest)
             restarted = launch("down")
             assert f"deleted {OWNED}" in restarted and "intended 2 created 1 deleted 1" in restarted
             assert "borrowed 1 unresolved creates 0 owned remaining 0" in restarted

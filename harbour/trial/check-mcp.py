@@ -1,10 +1,16 @@
 """Exercise the harbour's five MCP tools with two independently issued captain credentials."""
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vm"))
+from check import Chrome, start
 
 
 class Captain:
@@ -64,19 +70,14 @@ class Captain:
 
 
 def check(url, first, second):
-    origin = urlsplit(url)._replace(path="", query="", fragment="").geturl()
-    for credential, name in ((first, "North"), (second, "South")):
-        claim = Request(origin + "/ocean/session", data=json.dumps({"Open": name}).encode(),
-                        headers={"Origin": origin, "Content-Type": "application/json",
-                                 "Authorization": "Bearer " + credential.read_text().strip()})
-        with urlopen(claim, timeout=20) as reply:
-            assert reply.status == 200
     north = Captain(url, first)
     listed = north.request("tools/list", {})
     assert {row["name"] for row in listed["tools"]} == {"observe", "helm", "trim", "follow", "moor"}
     initial = north.tool("observe", {})
     steered = north.tool("helm", {"turn": 1, "anchored": False, "sheet": -1})
-    assert initial["ship"] == steered["ship"] and int(steered["accepted"]) > int(initial["accepted"])
+    assert initial["ship"] == steered["ship"]
+    hull = lambda image: next(s for s in image["fleet"] if s["hull"]["id"] == image["ship"])
+    assert hull(steered)["helm"]["turn"] == 1 and not hull(steered)["helm"]["anchored"]
     trimmed = north.tool("trim", {"sheet": 61})
     assert any(ship["hull"]["id"] == trimmed["ship"] and ship["helm"]["sheet"] == 61
                for ship in trimmed["fleet"])
@@ -98,7 +99,7 @@ def check(url, first, second):
         assert observed["accepted"] == previous["accepted"]
     print("Each MCP principal's explicit command for the other ship was refused")
     following = north.tool("follow", {"leader": south_image["ship"], "formation": "Line"})
-    assert int(following["accepted"]) > int(trimmed["accepted"])
+    assert hull(following)["following"]["leader"] == south_image["ship"]
     north.tool("moor", {"ring": 0}, refused=True)
     print("Five MCP tools exercised by two verified captains; distant berth refused")
 
@@ -108,5 +109,21 @@ if __name__ == "__main__":
     parser.add_argument("url")
     parser.add_argument("north", type=Path)
     parser.add_argument("south", type=Path)
+    chrome = Path.home() / ".local/share/hirsel-browser/current"
+    parser.add_argument("--chrome", default=str(chrome / "chrome"))
+    parser.add_argument("--chromedriver", default=str(chrome / "chromedriver"))
+    parser.add_argument("--chrome-arg", action="append", default=[])
     args = parser.parse_args()
-    check(args.url, args.north, args.south)
+    origin = urlsplit(args.url)._replace(path="", query="", fragment="").geturl()
+    with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
+        path = Path(scratch)
+        driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
+                                           r"started successfully on port (\d+)"))
+        for credential, name in ((args.north, "North"), (args.south, "South")):
+            browser = Chrome(driver, args, path, path / name, netlog=False)
+            stack.callback(browser.quit)
+            browser.go(origin + "/licenses")
+            browser.guest("""const {HarbourSession} = await import('/net/session.js');
+                window.session = await HarbourSession.open({name: args[0], credential: async () => args[1]});
+            """, name, credential.read_text().strip())
+        check(args.url, args.north, args.south)

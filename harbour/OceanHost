@@ -6,8 +6,9 @@ case "${1:-}" in
   start)
     exe=$(realpath "${2:?built ocean executable required}")
     home_dir=$(realpath "${3:?directory containing ocean-config required}")
-    test -r "$home_dir/ocean-config/jwks.json"
-    test -r "$home_dir/ocean-config/world.jwt"
+    for file in origin world.token gateway.token; do
+      test -r "$home_dir/ocean-config/$file"
+    done
     mkdir -p "$home_dir/ocean-volume"
     exec systemd-run --user --collect --unit "$unit" --property=KillSignal=SIGTERM \
       --working-directory "$home_dir" -- "$exe"

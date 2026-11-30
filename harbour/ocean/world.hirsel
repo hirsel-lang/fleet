@@ -43,6 +43,7 @@ pub type Snapshot: codec + shareable + send {
     tick: u64,
     ship: u32,
     generation: u64,
+    processed: u64,
     accepted: u64,
     fleet: List[Ship],
     captains: List[Captain],
@@ -58,6 +59,7 @@ pub type Seat: send {
     name: String,
     detached_until: Option[u64],
     generation: u64,
+    processed: u64,
     accepted: u64,
     ship: Ship,
     inbox: Receiver[Input],
@@ -89,7 +91,8 @@ fn image(sea: Ocean) -> List[Ship] {
     take ships
 }
 
-fn snapshot(sea: Ocean, id: u32, generation: u64, accepted: u64, ships: List[Ship]) -> Snapshot {
+fn snapshot(sea: Ocean, id: u32, generation: u64, processed: u64, accepted: u64, ships: List[
+    Ship]) -> Snapshot {
     let mut captains: List[Captain] = list.with_capacity(list.len(sea.seats))
     for seat in sea.seats {
         let name: String = clone(seat.name)
@@ -98,8 +101,8 @@ fn snapshot(sea: Ocean, id: u32, generation: u64, accepted: u64, ships: List[Shi
         list.push(mut captains, Captain(ship: seat.ship.hull.id, name: take name,
             generation: seat.generation, attached: seat.detached_until == None, agent))
     }
-    Snapshot(seed: sea.seed, tick: sea.tick, ship: id, generation, accepted, fleet: clone(ships),
-        captains: take captains)
+    Snapshot(seed: sea.seed, tick: sea.tick, ship: id, generation, processed, accepted,
+        fleet: clone(ships), captains: take captains)
 }
 
 fn ship_index(sea: Ocean, id: u32) -> Option[u64] {
@@ -138,19 +141,19 @@ pub fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, r
         None => restored(vessel, revision),
     }
     let (to, inbox): (Sender[Input], Receiver[Input]) = channel.new(8)
-    let latest_image = latest.new(arc.new(snapshot(sea, vessel.ship, vessel.generation, 0, image(
+    let latest_image = latest.new(arc.new(snapshot(sea, vessel.ship, vessel.generation, 0, 0, image(
         sea))))
     let session = Session(ship: vessel.ship, generation: vessel.generation, input: take to,
         snapshots: latest.handle(latest_image))
     let seat = Seat(owner: clone(caller.subject), name: clone(vessel.name), detached_until: None,
-        generation: vessel.generation, accepted: 0, ship, inbox: take inbox,
+        generation: vessel.generation, processed: 0, accepted: 0, ship, inbox: take inbox,
         snapshots: take latest_image)
     if let Some(i) = index {
         sea.seats[i] = take seat
     } else {
         list.push(mut sea.seats, take seat)
     }
-    latest.publish(session.snapshots, arc.new(snapshot(sea, vessel.ship, vessel.generation, 0,
+    latest.publish(session.snapshots, arc.new(snapshot(sea, vessel.ship, vessel.generation, 0, 0,
         image(sea))))
     Ok(take session)
 }
@@ -210,10 +213,21 @@ fn free_slot(ships: List[Ship], ship: u32, leader: u32, shape: sailing.Formation
 fn apply(mut seat: Seat, ships: List[Ship], intent: Intent, save: scoped fn(berths.Change) ->
     Result[(berths.Ownership, u64), berths.Refusal] waits) -> bool waits {
     if seat.owner != intent.captain || seat.ship.hull.id != intent.ship || seat.generation !=
-        intent.generation || intent.sequence <= seat.accepted {
+        intent.generation || intent.sequence <= seat.processed {
         return false
     }
-    match intent.action {
+    seat.processed = intent.sequence
+    if !apply_action(mut seat, ships, intent.action, save) {
+        return false
+    }
+    seat.accepted = intent.sequence
+    true
+}
+
+fn apply_action(mut seat: Seat, ships: List[Ship], action: Action, save: scoped fn(berths.Change) ->
+    Result[(berths.Ownership, u64), berths.Refusal] waits) -> bool waits {
+    let ship_id = seat.ship.hull.id
+    match action {
         Steer(helm) => {
             if seat.ship.berth != None || helm.turn < -1 || helm.turn > 1 || helm.sheet < -1 ||
                 helm.sheet > 100 {
@@ -226,14 +240,14 @@ fn apply(mut seat: Seat, ships: List[Ship], intent: Intent, save: scoped fn(bert
             if seat.ship.berth != None {
                 return false
             }
-            let Some(slot) = free_slot(ships, intent.ship, leader, shape) else {
+            let Some(slot) = free_slot(ships, ship_id, leader, shape) else {
                 return false
             }
             seat.ship.following = Some(slot)
             seat.ship.helm.anchored = false
         },
         _ => {
-            let ring = match intent.action {
+            let ring = match action {
                 Moor(id) => Some(id),
                 _ => None
             }
@@ -245,7 +259,7 @@ fn apply(mut seat: Seat, ships: List[Ship], intent: Intent, save: scoped fn(bert
                     return false
                 }
             }
-            let Ok((owner, revision)) = save(Berth(clone(seat.owner), intent.ship, seat.generation,
+            let Ok((owner, revision)) = save(Berth(clone(seat.owner), ship_id, seat.generation,
                 ring)) else {
                 return false
             }
@@ -261,8 +275,31 @@ fn apply(mut seat: Seat, ships: List[Ship], intent: Intent, save: scoped fn(bert
             }
         },
     }
-    seat.accepted = intent.sequence
     true
+}
+
+pub fn access(mut sea: Ocean, owner: Bytes, generation: Option[u64], action: Option[Action],
+    save: scoped fn(berths.Change) -> Result[(berths.Ownership, u64), berths.Refusal] waits) ->
+    Result[Snapshot, berths.Refusal] waits {
+    for i in 0u64 .. list.len(sea.seats) {
+        if sea.seats[i].owner == owner {
+            if sea.seats[i].detached_until != None || generation != None && generation != Some(
+                sea.seats[i].generation) {
+                return Error(Stale)
+            }
+            if let Some(command) = action {
+                let fleet = image(sea)
+                if !apply_action(mut sea.seats[i], fleet, command, save) {
+                    return Error(Invalid)
+                }
+            } else if generation != None {
+                return Ok(clone(latest.read(sea.seats[i].snapshots)))
+            }
+            return Ok(snapshot(sea, sea.seats[i].ship.hull.id, sea.seats[i].generation,
+                sea.seats[i].processed, sea.seats[i].accepted, image(sea)))
+        }
+    }
+    Error(Stale)
 }
 
 // Each captain owns an eight-item queue. Only the final accepted helm is
@@ -318,7 +355,7 @@ pub fn advance(mut sea: Ocean, save: scoped fn(berths.Change) -> Result[(berths.
         let fleet = image(sea)
         for seat in sea.seats {
             latest.publish(seat.snapshots, arc.new(snapshot(sea, seat.ship.hull.id, seat.generation,
-                seat.accepted, fleet)))
+                seat.processed, seat.accepted, fleet)))
         }
     }
 }

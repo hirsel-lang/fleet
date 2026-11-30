@@ -1,9 +1,9 @@
 # HarbourSession
 
-The generated Place client exposes Room membership in plain browser JavaScript.
-Fleet's native world peer still sends addressed snapshots because the native
-Room client cannot publish current peer state. The browser posts to
-`/ocean/session` on the page origin. Each POST uses the device credential and the configured origin. The site joins the captain's private Room.
+The generated Place client opens Fleet's Room WebSocket at `/ocean/wire` on
+the page origin. The world peer publishes its current snapshot with
+`room_client.set`. The browser reads it through `peers()` on admission and
+whenever the peer updates it.
 
 ```js
 import { HarbourSession } from '/net/session.js';
@@ -18,24 +18,22 @@ await session.close();
 harbourView.dispose();
 ```
 
-Returning browsers open with the stored device credential. A successful open supplies the
-current image, ship and control generation. For an overlapping open, the
-site requests a fresh Room grant with the newly verified credential while the
-previous native membership is still open. The ocean fences the old generation
-when it attaches the replacement. The ocean anchors a detached hull and retains
-its authoritative pose for the ten-second attachment window. A later return
-uses the Store's safe berth. The client schedules polls 100 ms apart from send time with one
-snapshot request outstanding. Commands carry that generation and a strictly
-increasing sequence. `intent` predicts the helm immediately and resolves to
-the authoritative image on acceptance. Requests are limited to 4 KiB, with
-eight queued calls per captain and one call taken per worker tick.
-`signal('resync')` requests a current image. The service refuses other signals
-until their game-side authorization exists.
+Runner calls the browser's credential source on Hello. The world issues a
+fresh control generation when a captain opens a new attachment. Intents
+carry that generation and a sequence. The browser predicts helm changes
+immediately. Room state carries the latest processed and accepted sequences
+so the browser can distinguish an invalid command from one still in flight.
 
-For the two-captain check, build the harbour and ocean executables and prepare
-a fresh ocean directory as described in `harbour/ocean/README.md`. Supply the
-harbour a loopback listen grant for an ephemeral port and a connect grant for
-port 18004. Run from the Fleet checkout with the normal web and VM directories:
+The release generates the browser bindings from its ocean executable. For a
+native development fixture, generate them into the served web directory:
+
+```sh
+hirsel sdk ts /path/to/ocean --output web/net/sdk/ocean
+```
+
+Run Chromium against the proxy with the same origin in
+`ocean-config/origin`. The native test runner starts that proxy using the
+release's Nginx routes:
 
 ```sh
 python3 harbour/trial/check-session.py --harbour /absolute/path/to/harbour \

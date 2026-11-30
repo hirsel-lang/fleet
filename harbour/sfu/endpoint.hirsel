@@ -3,31 +3,29 @@ pub type Resolved {
     media: webrtc_sfu.signal.Endpoint,
     turn: webrtc_sfu.signal.Endpoint,
     tcp: Ip,
+    origin: std.http_origin.OriginPolicy,
 }
 
 pub fn resolve(argv: Args) -> Result[Resolved, Exit] {
-    let local: Ip = V4(0x7f000001u32)
-    let mut bind = local
-    let mut advertise = local
-    let mut tcp = local
-    if args.len(argv) != 0 {
-        if args.len(argv) != 3 {
-            return Error(Exit(status: 2))
-        }
-        let (Some(V4(b)), Some(V4(a)), Some(V4(t))) = (ip_arg(argv, 0), ip_arg(argv, 1), ip_arg(
-            argv, 2)) else {
-            return Error(Exit(status: 2))
-        }
-        if a == 0 {
-            return Error(Exit(status: 2))
-        }
-        bind = V4(b)
-        advertise = V4(a)
-        tcp = V4(t)
+    if args.len(argv) != 5 || args.get(argv, 0) != Some("--origin") {
+        return Error(Exit(status: 2))
     }
-    Ok(Resolved(media: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind, port: 17810),
-        advertise: Some(advertise)), turn: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind,
-        port: 13478), advertise: Some(advertise)), tcp))
+    let Some(origin) = args.get(argv, 1) else {
+        return Error(Exit(status: 2))
+    }
+    let mut origins: List[String] = list.new()
+    list.push(mut origins, string.from(origin))
+    let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Exit(status: 2)
+    let (Some(V4(bind)), Some(V4(advertise)), Some(V4(tcp))) = (ip_arg(argv, 2), ip_arg(argv, 3),
+        ip_arg(argv, 4)) else {
+        return Error(Exit(status: 2))
+    }
+    if advertise == 0 {
+        return Error(Exit(status: 2))
+    }
+    Ok(Resolved(media: webrtc_sfu.signal.Endpoint(bind: Addr(ip: V4(bind), port: 17810),
+        advertise: Some(V4(advertise))), turn: webrtc_sfu.signal.Endpoint(bind: Addr(ip: V4(bind),
+        port: 13478), advertise: Some(V4(advertise))), tcp: V4(tcp), origin: take policy))
 }
 
 fn ip_arg(argv: Args, i: u64) -> Option[Ip] {

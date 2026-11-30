@@ -7,38 +7,33 @@ type Error = Usage(String) | Api(boat_api.Error) | State(journal.Error) | Deskto
     | Output
 
 fn command(argv: Args) -> Result[Command, Error] {
-    let Some(name) = args.get(argv, 0) else {
-        return Error(Usage(USAGE))
-    }
-    if name == "armada" && args.len(argv) == 3 {
-        let Some(flag) = args.get(argv, 1) else {
-            return Error(Usage(USAGE))
-        }
-        let Some(raw) = args.get(argv, 2) else {
-            return Error(Usage(USAGE))
-        }
-        if flag == "--ships" {
-            let count = std.int.parse_uint(raw, 10) ?=> |_| Usage(USAGE)
-            if count != 0 {
-                return Ok(Armada(count))
+    match args.get(argv, 0) {
+        Some("armada") if args.len(argv) == 3 => {
+            let Some("--ships") = args.get(argv, 1) else {
+                return Error(Usage(USAGE))
             }
-        }
+            let Some(raw) = args.get(argv, 2) else {
+                return Error(Usage(USAGE))
+            }
+            let count = std.int.parse_uint(raw, 10) ?=> |_| Usage(USAGE)
+            if count == 0 {
+                return Error(Usage(USAGE))
+            }
+            Ok(Armada(count))
+        },
+        Some("attach") if args.len(argv) == 4 => {
+            let (Some(id), Some("--display"), Some(display)) = (args.get(argv, 1), args.get(argv,
+                2), args.get(argv, 3)) else {
+                return Error(Usage(USAGE))
+            }
+            if !boat_api.sandbox_id(id) || !guest.display_name(display) {
+                return Error(Usage(USAGE))
+            }
+            Ok(Attach(string.from(id), string.from(display)))
+        },
+        Some("down") if args.len(argv) == 1 => Ok(Down),
+        _ => Error(Usage(USAGE)),
     }
-    if name == "attach" && args.len(argv) == 4 {
-        let Some(id) = args.get(argv, 1) else {
-            return Error(Usage(USAGE))
-        }
-        let (Some(flag), Some(display)) = (args.get(argv, 2), args.get(argv, 3)) else {
-            return Error(Usage(USAGE))
-        }
-        if flag == "--display" && boat_api.sandbox_id(id) && guest.display_name(display) {
-            return Ok(Attach(string.from(id), string.from(display)))
-        }
-    }
-    if name == "down" && args.len(argv) == 1 {
-        return Ok(Down)
-    }
-    Error(Usage(USAGE))
 }
 
 fn identifier(random: Random) -> String {

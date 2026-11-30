@@ -1,6 +1,5 @@
 // The generated binding runs the same fixed-point step as the world task.
 import { load } from './sailing/index.js';
-import { makeCodec } from './sailing/codec.js';
 
 const limits = { bytes: 1048576n, steps: 1000000n };
 const tickMs = 1000 / 30;
@@ -25,14 +24,8 @@ function blend(a, b, fraction) {
 export async function loadPrediction() {
   const response = await fetch(new URL('./sailing/compute.wasm', import.meta.url));
   if (!response.ok) throw new Error('Sailing module unavailable');
-  const bytes = await response.arrayBuffer();
-  const binding = await load(bytes);
-  const module = await WebAssembly.compile(bytes);
-  const [section] = WebAssembly.Module.customSections(module, 'hirsel.compute.v1');
-  const { descriptor } = JSON.parse(new TextDecoder().decode(section));
-  const entry = name => descriptor.entries.find(e => e.path.at(-1) === name);
-  const listCodec = ({root, definitions}) => makeCodec([14, root], definitions);
-  return new Prediction(binding.call, listCodec(entry('step').result), listCodec(entry('jitter_us').parameters[1]));
+  const binding = await load(await response.arrayBuffer());
+  return new Prediction(binding.call);
 }
 
 // Both cursors are in simulation ticks relative to the first image. Receipt
@@ -75,10 +68,8 @@ class Timeline {
 }
 
 export class Prediction {
-  constructor(compute, contacts, arrivals) {
+  constructor(compute) {
     this.compute = compute;
-    this.contactCodec = contacts;
-    this.arrivalCodec = arrivals;
     this.reset();
   }
 
@@ -101,10 +92,10 @@ export class Prediction {
     if (!this.clock) this.clock = new Timeline(tick, at);
     if (!same || tick > this.tick) {
       this.clock.receive(tick, at, samples => Number(value(this.compute.browser.jitter_us(
-        this.arrivalCodec.encode(samples.slice(0, -1)), samples.at(-1), limits))));
+        samples.slice(0, -1), samples.at(-1), limits))));
     }
     this.pending = resync ? [] : this.pending.filter(input => input.sequence > BigInt(frame.accepted));
-    this.contacts = this.contactCodec.encode(frame.fleet.map(ship => ship.hull));
+    this.contacts = frame.fleet.map(ship => ship.hull);
     this.self = self;
     this.tick = tick;
     this.current = frame;
@@ -158,7 +149,7 @@ export class Prediction {
     const n = Math.floor(delta);
     while (this.steps.length <= n + 1) {
       const i = this.steps.length - 1, pose = this.steps[i], tick = this.tick + BigInt(i);
-      this.steps.push(value(this.compute.browser.step(BigInt(this.current.seed), tick, pose,
+      this.steps.push(value(this.compute.sailing.step(BigInt(this.current.seed), tick, pose,
         this.controls(pose, tick), this.contacts, limits)));
     }
     const a = this.steps[n], b = this.steps[n + 1];

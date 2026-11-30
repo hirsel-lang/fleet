@@ -1,3 +1,8 @@
+pub type Keys: shareable + send {
+    gateway: Bytes,
+    sfu: Bytes,
+}
+
 // Only service principals join this Room. Its listener has its own Runner call-credit pool.
 // Each of nine ships can have a browser viewer and a separate Boat publisher.
 pub const CONNECTIONS: u32 = 18
@@ -25,26 +30,34 @@ fn admit(tx: store.Tx, tables: (), caller: runner.Caller, take room: u32) -> Res
     }, covers: runner.covers()))
 }
 
-pub fn register(mut reg: runner.Registry[jwtbind.Grant, ()]) -> Result[(), runner.RegisterError] {
+pub fn register(mut reg: runner.Registry[Arc[Keys], ()]) -> Result[(), runner.RegisterError] {
     runner.room(mut reg, code.describe(admit), runner.slots(), std.codec.of_bytes(),
         std.codec.of_bytes(), runner.RoomBounds(peers: PEERS, state: 8192, message: 32768), 65536,
         4, runner.DEFAULT_STEPS)
 }
 
-pub fn bind(key: jwtbind.Grant, token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
-    jwtbind.bind(key, token)
+pub fn bind(keys: Arc[Keys], token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+    let subject = if std.hmac.equal(token, keys.gateway) {
+        b"fleet.gateway"
+    } else if std.hmac.equal(token, keys.sfu) {
+        b"fleet.sfu"
+    } else {
+        return Error(Rejected)
+    }
+    Ok(runner.BoundCaller(caller: store.Caller(issuer: 3, subject: take subject),
+        expires_at_ms: None))
 }
 
-pub fn mint(seed: jwtbind.Grant, tables: (), env: ()) -> Result[jwtbind.Grant, Capacity] {
-    Ok(jwtbind.share(seed))
+pub fn mint(seed: Arc[Keys], tables: (), env: ()) -> Result[Arc[Keys], Capacity] {
+    Ok(arc.share(seed))
 }
 
-pub fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, take token: Bytes) ->
-    runner.room_client.Dial {
+pub fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random,
+    take credential: runner.credential.Credential) -> runner.room_client.Dial {
     let mut arg: Bytes = list.new()
     std.codec.put_u32(0, mut arg)
     runner.room_client.Dial(tasks, net, address: address(), clock, random, keys: result.unwrap(
-        runner.client.entry_keys(code.describe(register))), token: Some(take token),
-        socket: runner.wire_defaults(65536).socket, entry: 0, arg: take arg, within_ms: 3000,
-        idle_ms: 10000)
+        runner.client.entry_keys(code.describe(register))), credential: take credential,
+        socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 0, arg: take arg,
+        within_ms: 3000, idle_ms: 10000)
 }

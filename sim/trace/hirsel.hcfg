@@ -7,6 +7,5 @@ pkg_v1.Package(
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("sailing", Path(package: "hirsel.ai/fleet/sailing", major: 1, path: "..", authority: [])),
     ],
-    build: Some(Build(root_limit: Some(67108864))),
     program: Some(Program(grants: Some([Stdout]))),
 )

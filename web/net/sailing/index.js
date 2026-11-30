@@ -87,7 +87,7 @@ function instance(module, descriptor) {
         const cause = {kind:kindNames[kind], site};
         if (kind === 7) Object.assign(cause, {requested:a, available:b});
         if (kind === 8) cause.steps = a;
-        if (kind === 5) cause.message = utf8.decode(span(row.getUint32(24,true), row.getUint32(28,true)));
+        if (kind === 4 || kind === 5) cause.message = utf8.decode(span(row.getUint32(24,true), row.getUint32(28,true)));
         causes.push(cause);
       }
     }
@@ -193,4 +193,4 @@ export async function load(source, {crypto = globalThis.crypto} = {}) {
   }
   return {call,raw};
 }
-const artifactHash = "b3707d1c13152c85b4c9b0fcb06600a1d9465e865167d2a2f8a639d270586fbe", descriptorHash = "a00bcbb1c587e62c5f89ee1bc0cd72496f3ff341a2eecbed9b22fc876a802b54";
+const artifactHash = "ffd5d074e2b18d51ba5718788586b1b241ce32fc1389f542fa346972101c672a", descriptorHash = "1de2244cb03808c1fe5ae90512fbbc4e79538de0e1351325a989a2a781f98276";

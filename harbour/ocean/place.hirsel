@@ -1,20 +1,27 @@
 const PLACE_BYTES: u64 = 16777216
 
-pub type Grant: send = Binding(jwtbind.Grant) | Opening(Sender[peers.Request])
+type Keys: shareable + send {
+    world: Bytes,
+    gateway: Bytes,
+}
+
+pub type Grant: send = Binding(Arc[Keys]) | Requests(Sender[peers.Request])
 
 pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[(),
     runner.RegisterError] {
     runner.transact_recovered(mut entries, code.describe(berths.change), 65536,
         runner.DEFAULT_STEPS)?
-    runner.room(mut entries, code.describe(berths.admit), runner.slots(), std.codec.of_bytes(),
-        std.codec.of_bytes(), runner.RoomBounds(peers: 2, state: 8192, message: 32768), 65536, 128,
-        runner.DEFAULT_STEPS)?
-    runner.granted(mut entries, code.describe(open), 65536, runner.DEFAULT_STEPS)
+    let state: std.codec.Codec[world.Snapshot] = std.codec.of()
+    let message: std.codec.Codec[world.Intent] = std.codec.of()
+    runner.room(mut entries, code.describe(berths.admit), runner.slots(), state, message,
+        runner.RoomBounds(peers: 2, state: 8192, message: 4096), 65536, 128, runner.DEFAULT_STEPS)?
+    runner.granted(mut entries, code.describe(open), 65536, runner.DEFAULT_STEPS)?
+    runner.granted(mut entries, code.describe(access), 65536, runner.DEFAULT_STEPS)
 }
 
 pub fn open(grant: Grant, caller: runner.Caller, take name: Option[String]) -> Result[Result[
     peers.Opened, berths.Refusal], Capacity] waits {
-    let Opening(to) = view grant else {
+    let Requests(to) = view grant else {
         return Ok(Error(Forbidden))
     }
     if !berths.captain(caller) {
@@ -22,8 +29,28 @@ pub fn open(grant: Grant, caller: runner.Caller, take name: Option[String]) -> R
     }
     let (reply, result): (Sender[Result[peers.Opened, berths.Refusal]], Receiver[Result[
         peers.Opened, berths.Refusal]]) = channel.new(1)
-    if let Error(_) = channel.try_send(to, peers.Request(caller: clone(caller), name: take name,
-        reply: take reply)) {
+    let request: peers.Request = Open(clone(caller), take name, take reply)
+    if let Error(_) = channel.try_send(to, take request) {
+        return Ok(Error(Occupied))
+    }
+    match channel.receive(result) {
+        Ok(take v) => Ok(take v),
+        Error(_) => Ok(Error(Storage)),
+    }
+}
+
+pub fn access(grant: Grant, caller: runner.Caller, take request: peers.Access) -> Result[Result[
+    world.Snapshot, berths.Refusal], Capacity] waits {
+    let Requests(to) = view grant else {
+        return Ok(Error(Forbidden))
+    }
+    if !berths.gateway(caller) {
+        return Ok(Error(Forbidden))
+    }
+    let (reply, result): (Sender[Result[world.Snapshot, berths.Refusal]], Receiver[Result[
+        world.Snapshot, berths.Refusal]]) = channel.new(1)
+    let work: peers.Request = Control(take request, take reply)
+    if let Error(_) = channel.try_send(to, take work) {
         return Ok(Error(Occupied))
     }
     match channel.receive(result) {
@@ -34,8 +61,8 @@ pub fn open(grant: Grant, caller: runner.Caller, take name: Option[String]) -> R
 
 fn mint(grant: Grant, tables: berths.Tables, input: ()) -> Result[Grant, Capacity] {
     match view grant {
-        Binding(key) => Ok(Binding(jwtbind.share(key))),
-        Opening(to) => Ok(Opening(channel.sender(to))),
+        Binding(key) => Ok(Binding(arc.share(key))),
+        Requests(to) => Ok(Requests(channel.sender(to))),
     }
 }
 
@@ -60,56 +87,65 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
     runner.main(args, process, errors, tasks, clock, code.describe(register), code.describe(
         berths.schema), scoped fn(take stop: Receiver[()]) -> Result[runner.Ended,
         runner.MainError] waits {
-        let keys = std.file.read_string_bounded(config, "jwks.json", 65536) ?=> |_| Usage(Exit(
+        let token = std.file.read_bounded(config, "world.token", 32) ?=> |_| Usage(Exit(status: 64))
+        let gateway = std.file.read_bounded(config, "gateway.token", 32) ?=> |_| Usage(Exit(
             status: 64))
-        let issuer = jwtbind.issuer_defaults("fleet.harbour", "ocean", 2, std.jwt.allow(EdDsa))
-        let verifier = jwtbind.verifier(take issuer, Static(take keys), net, System, clock, random,
-            tasks) ?=> |_| Usage(Exit(status: 64))
-        let token = std.file.read_bounded(config, "world.jwt", 8192) ?=> |_| Usage(Exit(status: 64))
-        let service = jwtbind.bind(jwtbind.grant(verifier), token) ?=> |_| Usage(Exit(status: 64))
-        if !berths.service(service.caller) {
-            return Error(Usage(Exit(status: 64)))
-        }
+        let origin = std.file.read_string_bounded(config, "origin", 512) ?=> |_| Usage(Exit(
+            status: 64))
+        let mut origins: List[String] = list.new()
+        list.push(mut origins, take origin)
+        let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Usage(Exit(
+            status: 64))
+        let signing_bytes: Bytes = clone(token)
+        let (take credential, take source) = runner.credential.source(tasks, take signing_bytes, fn(
+            seed: Bytes) -> Option[Bytes] {
+            Some(clone(seed))
+        })
         let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
-        let binding = runner.Mint(seed: Binding(jwtbind.grant(verifier)), mint: mint,
-            mint_bytes: 65536, mint_steps: runner.DEFAULT_STEPS)
-        let opens = runner.Mint(seed: Opening(take to), mint: mint, mint_bytes: 65536,
+        let binding = runner.Mint(seed: Binding(arc.new(Keys(world: take token,
+            gateway: take gateway))), mint: mint, mint_bytes: 65536,
+            mint_steps: runner.DEFAULT_STEPS)
+        let opens = runner.Mint(seed: Requests(take to), mint: mint, mint_bytes: 65536,
             mint_steps: runner.DEFAULT_STEPS)
         let mut allowed = runner.triggers.empty_entries()
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
             code.describe(open)))))
+        result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
+            code.describe(access)))))
         let grants: runner.Grants[Grant, berths.Tables, Grant] = runner.Grants(attempt: None,
             call: Some(runner.CallMint(mint: take opens, entries: take allowed)), claim: None,
             bind: Some(take binding))
-        let mut wire = runner.wire_defaults(65536)
+        let mut wire = runner.wire_defaults(65536, take policy)
         wire.max_subs = 2
         wire.socket.max_frame = 65536
         wire.n_granted = 131072
         wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 32, 12, 2, 128))
         let mut storage = store.default_settings()
         storage.resident_limit = Some(16777216)
-        let place = runner.PlaceConfig(backing: Disk(directory), sizes: take storage,
+        let place = runner.PlaceConfig(backing: runner.disk_backing(directory), sizes: take storage,
             selection: runner.launch_selection(args) ?=> Usage, place: code.describe(register),
             n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(berths.schema),
             session: take wire, max_sessions: 32, proxies: list.new(), publisher_bytes: Some(
             8388608), listen: Tcp(ocean_route.resolve().address), net, tasks, clock, random,
             stop: runner.Stop(lag_ms: 0, grace_ms: 1000), wire: Some(runner.wire(code.describe(
-            verify), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)), grants: Some(take grants),
-            triggers: None, idle: None)
+            verify), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None,
+            idle: None)
         let env = peers.Environment(address: ocean_route.resolve().address, keys: result.unwrap(
-            runner.client.entry_keys(code.describe(register))), token: take token, net, clock,
-            random, tasks)
+            runner.client.entry_keys(code.describe(register))), credential: take credential, net,
+            clock, random, tasks)
         let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let world = task.spawn(tasks, bytes 134217728, peers.Job(env: take env,
-            opens: take requests, stop: take stop, drained: take drain, seed: 8004,
+            requests: take requests, stop: take stop, drained: take drain, seed: 8004,
             cap: match std.file.read_string_bounded(config, "ocean-cap", 16) {
             Ok(n) => int.parse(std.string.trim_ascii(n)) ?=> |_| Usage(Exit(status: 64)),
             Error(_) => ocean_route.CAPACITY,
         }), peers.run)
-        let host = task.spawn(tasks, bytes 1342177280, Host(place: take place, stop: take drained,
+        let grant = runner.operate_task_bytes(place) ?=> Start
+        let host = task.spawn(tasks, bytes grant, Host(place: take place, stop: take drained,
             errors), run_host)
         let ended = result.unwrap(task.join(take host))
         let _ = task.cancel_join(take world)
+        let _ = std.task.cancel_join(take source)
         Ok(ended ?=> Start)
     })
 }
@@ -121,9 +157,13 @@ fn verify(grant: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.
     if let Some(caller) = berths.device(credential) {
         return Ok(runner.BoundCaller(caller: take caller, expires_at_ms: None))
     }
-    let verified = jwtbind.bind(key, credential)?
-    if !berths.service(verified.caller) {
+    let subject = if std.hmac.equal(credential, key.world) {
+        b"fleet.world"
+    } else if std.hmac.equal(credential, key.gateway) {
+        b"fleet.gateway"
+    } else {
         return Error(Rejected)
     }
-    Ok(take verified)
+    Ok(runner.BoundCaller(caller: store.Caller(issuer: 2, subject: take subject),
+        expires_at_ms: None))
 }

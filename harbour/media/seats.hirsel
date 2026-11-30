@@ -7,7 +7,11 @@ pub type Call: send {
 }
 
 pub type Service: send {
-    dial: runner.room_client.Dial,
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    credential: runner.credential.Handle,
     calls: Receiver[Call],
 }
 
@@ -53,10 +57,9 @@ fn signal(mut seat: Seat, take message: webrtc_sfu.signal.Signal) -> Result[(), 
 }
 
 fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) -> bool {
-    let roster = runner.room_client.member(seat.room).roster
     let mut trusted = false
-    for (id, caller) in roster.peers {
-        if id == from && room.sfu(caller) {
+    for peer in runner.room_client.peers(seat.room) {
+        if peer.id == from && room.sfu(peer.caller) {
             trusted = true
         }
     }
@@ -87,7 +90,7 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
                 }
             }
         },
-        Subscribed(id, _, take mid, _) if seat.service == Some(from) => {
+        Subscribed(id, _, take mid, _, _) if seat.service == Some(from) => {
             if let Some(i) = watching(seat, id) {
                 seat.watches[i].after = seat.version
                 seat.watches[i].mid = Some(result.unwrap(string.from_utf8(take mid)))
@@ -114,7 +117,7 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
 
 fn drain(mut seat: Seat) -> bool waits {
     for _ in 0u8 .. 16u8 {
-        let mut events: List[runner.room_client.RoomIn[Bytes]] = list.new()
+        let mut events: List[runner.room_client.RoomIn[Bytes, Bytes]] = list.new()
         if let Ok(true) = runner.room_client.try_next(mut seat.room, mut events) {} else {
             return false
         }
@@ -124,10 +127,11 @@ fn drain(mut seat: Seat) -> bool waits {
         for ev in events {
             match ev {
                 Lost => return false,
+                Gap(_) => return false,
                 Left(id) => if seat.service == Some(id) {
                     return false
                 },
-                Message(id, raw) => {
+                Message(id, _, raw) => {
                     let codec: std.codec.Codec[webrtc_sfu.signal.Signal] = std.codec.of()
                     let Ok(take msg) = std.codec.decode(codec, raw) else {
                         return false
@@ -294,8 +298,8 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
     }))
 }
 
-fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request, image: Policy,
-    sea: Policy, limit: u8, boat: bool, serial: u64, now: u64) -> Result[State, u16] waits {
+fn handle(mut seats: List[Seat], service: Service, request: Request, image: Policy, sea: Policy,
+    limit: u8, boat: bool, serial: u64, now: u64) -> Result[State, u16] waits {
     if image.generation != request.generation || !attached(sea, image.ship, request.generation) {
         return Error(409)
     }
@@ -325,8 +329,9 @@ fn handle(mut seats: List[Seat], dial: runner.room_client.Dial, request: Request
         if list.len(seats) >= int.widen(room.PEERS - 1) {
             return Error(429)
         }
-        let room: runner.room_client.Room[Bytes] = runner.room_client.join(clone(
-            dial)) ?=> |_| 503u16
+        let dial = room.dial(service.tasks, service.net, service.clock, service.random,
+            runner.credential.shared(service.credential))
+        let room: runner.room_client.Room[Bytes] = runner.room_client.join(take dial) ?=> |_| 503u16
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
             admission: serial, deadline: now + 5000000000, publish, boat, room: take room,
@@ -356,7 +361,7 @@ pub fn serve(take service: Service) waits {
     let mut ocean: Option[Policy] = None
     let mut fresh = 0u64
     loop {
-        let now = host.mono_ns(service.dial.clock)
+        let now = host.mono_ns(service.clock)
         let call = channel.try_receive(service.calls)
         if let Ok(c) = view call {
             let newer = now >= fresh || match view ocean {
@@ -390,12 +395,12 @@ pub fn serve(take service: Service) waits {
             }
             if let Ok(take c) = take call {
                 serial += 1
-                let answer = handle(mut seats, service.dial, c.request, c.image, current, c.limit,
+                let answer = handle(mut seats, service, c.request, c.image, current, c.limit,
                     c.boat, serial, now)
                 let _ = channel.try_send(c.reply, take answer)
                 continue
             }
         }
-        host.sleep_until(service.dial.clock, now + 10000000)
+        host.sleep_until(service.clock, now + 10000000)
     }
 }

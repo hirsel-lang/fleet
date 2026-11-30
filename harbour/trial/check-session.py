@@ -4,6 +4,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+import base64
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start, wait_listener
+from room_browser import NEXT_FRAME, edge
 
 
 @contextmanager
@@ -32,7 +35,7 @@ def ocean(args):
 
 def open_captain(chrome, origin, name):
     chrome.go(origin + "/licenses")
-    return chrome.guest("""
+    return chrome.guest(NEXT_FRAME + """
         const { HarbourSession } = await import('/net/session.js');
         const { createHarbourView } = await import('/game/harbour.js');
         const canvas = document.createElement('canvas');
@@ -42,13 +45,12 @@ def open_captain(chrome, origin, name):
         window.opens = 0;
         window.openCaptain = () => { ++opens; return HarbourSession.open({name}); };
         window.session = await openCaptain();
-        window.image = () => session.signal('resync');
+        window.image = () => nextFrame();
         window.helm = (turn, anchored) => session.intent({Steer: {turn, sheet: -1, anchored}});
         window.own = f => f.fleet.find(s => s.hull.id === f.ship);
-        window.send = (packet, token = localStorage.getItem("fleet-device")) => fetch('/ocean/session', {
-          method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-          body: JSON.stringify(packet)
-        }).then(r => r.status);
+        window.send = (link, sequence, action) => link.room.send({
+          ...link.ticket, sequence: BigInt(sequence), action
+        }, link.peer);
         window.sailToRing = async () => {
           const ring = {x: -23393, z: 7283};
           let frame = await image();
@@ -79,29 +81,33 @@ def run_pair(a, b, origin, config):
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"
 
-    for headers in ({}, {"Origin": "http://invalid.example"}):
-        req = Request(origin + "/ocean/session", data=b'"Open"', headers={
-            **headers, "Authorization": "Bearer " + "00" * 32})
-        try:
-            with urlopen(req):
-                raise AssertionError("wrong origin opened a captain attachment")
-        except HTTPError as error:
-            assert error.code == 403
+    req = Request(origin + "/ocean/wire", headers={
+        "Origin": "http://invalid.example", "Connection": "Upgrade", "Upgrade": "websocket",
+        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.7",
+        "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode(),
+    })
+    try:
+        with urlopen(req):
+            raise AssertionError("wrong origin upgraded to the Place")
+    except HTTPError as error:
+        assert error.code == 403
 
-    # The HTTP caller cannot supply a pose, or spend a different captain's authority.
-    assert a.guest("return send({Open:'north'}, 'invalid')") == 401
-    assert a.guest("""return send({Intent: [(await image()).generation, '1',
-        {Steer: {turn: 0, sheet: 100, anchored: false, x: -23393, z: 7283}}]})""") == 400
+    # A valid credential cannot acknowledge a command under another generation.
+    a.guest("""const link = session.link;
+        send({...link, ticket:{...link.ticket,generation:link.ticket.generation+1n}}, 1,
+          {tag:'Steer',value:{turn:0,sheet:100,anchored:false}});
+        await image();
+        if (session.prediction.current.accepted !== '0') throw Error('foreign generation accepted');""")
     assert a.guest("try { await session.intent({Moor: 3}) } catch (e) { return e.status }") == 422
     assert a.guest("return own(await image()).hull.x") == first["fleet"][0]["hull"]["x"]
 
     # Keep north's per-captain queue busy while south takes the helm. Use the
     # public transport directly for the burst since the UI coalesces local input.
     a.guest("""
-        const generation = (await image()).generation;
-        window.burst = Promise.all(Array.from({length: 24}, (_, i) => send({
-          Intent: [generation, String(i + 2), {Steer: {turn: 0, sheet: i, anchored: true}}]
-        }))).then(statuses => ({statuses, completed: performance.timeOrigin + performance.now()}));
+        const link = session.link;
+        for (let i = 0; i < 24; i++) send(link, i + 2, {
+          tag: 'Steer', value: {turn: 0, sheet: i, anchored: true}
+        });
     """)
     acknowledged = b.guest("""
         await image();
@@ -115,9 +121,8 @@ def run_pair(a, b, origin, config):
         return [frame.accepted, performance.timeOrigin + performance.now()];
     """)
     b.guest("await helm(0, true)")
-    flood = a.guest("return burst")
-    assert int(acknowledged[0]) == 1 and acknowledged[1] < flood["completed"]
-    assert 200 in flood["statuses"] and set(flood["statuses"]) <= {200, 409, 429}
+    assert int(acknowledged[0]) == 1
+    assert int(a.guest("return (await image()).accepted")) >= 2
     print("Two authenticated browsers predicted and corrected helm under concurrent load.", flush=True)
 
     held = b.guest("return sailToRing()")
@@ -153,7 +158,8 @@ def run_pair(a, b, origin, config):
         const old = session, prior = await image();
         session = await openCaptain();
         const replacement = await image();
-        const stale = await send({Intent: [prior.generation, '99', 'CastOff']});
+        let stale;
+        try { await old.intent('CastOff'); } catch (e) { stale = e.status; }
         await old.close();
         const current = await image();
         return [prior, replacement, current, stale, opens];
@@ -179,7 +185,8 @@ def check(args):
                                          r"^LISTEN 127\.0\.0\.1:(\d+)$"))
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                           r"started successfully on port (\d+)"))
-        origin = f"http://127.0.0.1:{port}"
+        origin = stack.enter_context(edge(port))
+        (config / "origin").write_text(origin)
 
         def browser(name):
             directory = path / name

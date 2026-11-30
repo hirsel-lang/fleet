@@ -8,7 +8,7 @@ fn caught_up(mut member: ocean.bridge.Membership, clock: Clock, sequence: u64) -
                 Error(_) => return false,
             }
         }
-        if let Some(snapshot) = member.image {
+        if let Some(snapshot) = ocean.bridge.image(member) {
             if snapshot.accepted >= sequence {
                 return true
             }
@@ -54,7 +54,7 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout
     if !caught_up(mut b, clock, turn) {
         return Error(bad)
     }
-    let accepted_image: Option[ocean.world.Snapshot] = clone(b.image)
+    let accepted_image: Option[ocean.world.Snapshot] = ocean.bridge.image(b)
     let Some(ack) = take accepted_image else {
         return Error(bad)
     }
@@ -66,7 +66,7 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout
     if !caught_up(mut b, clock, anchor) {
         return Error(bad)
     }
-    let snapshot: Option[ocean.world.Snapshot] = clone(b.image)
+    let snapshot: Option[ocean.world.Snapshot] = ocean.bridge.image(b)
     let Some(final) = take snapshot else {
         return Error(bad)
     }
@@ -79,12 +79,13 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout
     if !held {
         return Error(bad)
     }
-    let old = b.ticket
+    let old_ship = b.ticket.ship
+    let old_generation = b.ticket.generation
     ocean.bridge.close(take b)
     let mut again = ocean.bridge.connect(ports, token_b, Some("South")) ?=> |problem| Exit(
         status: 50 + reason(problem))
-    if !caught_up(mut again, clock, 0) || again.ticket.ship != old.ship ||
-        again.ticket.generation <= old.generation {
+    if !caught_up(mut again, clock, 0) || again.ticket.ship != old_ship ||
+        again.ticket.generation <= old_generation {
         return Error(bad)
     }
     ocean.bridge.close(take a)

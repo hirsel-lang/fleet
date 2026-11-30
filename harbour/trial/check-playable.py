@@ -5,6 +5,7 @@ import copy
 import json
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import multi_sail
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, start
+from room_browser import OBSERVE_ROOM, edge
 
 
 # Observe the production page's actual peer and last authoritative ocean image.
@@ -40,7 +42,7 @@ HTMLVideoElement.prototype.play = function () { window.remoteSail = this; return
 const send = window.fetch;
 window.fetch = async (...args) => {
   const r = await send(...args);
-  if (r.url.endsWith('/ocean/media') || r.url.endsWith('/ocean/session')) {
+  if (r.url.endsWith('/ocean/media')) {
     const packet = JSON.parse(args[1].body);
     const action = packet.action ?? packet;
     if (r.ok && r.url.endsWith('/ocean/media')) {
@@ -48,14 +50,7 @@ window.fetch = async (...args) => {
       window.selection = state.watches[0]?.sail;
     }
     const kind = typeof action === 'string' ? action : Object.keys(action)[0];
-    if (!r.ok || !['Pulse', 'Snapshot'].includes(kind)) trace({kind, status:r.status});
-  }
-  if (r.ok && r.url.endsWith('/ocean/session')) {
-    const image = await r.clone().json();
-    if (!window.ocean || BigInt(image.tick) >= BigInt(ocean.tick)) {
-      window.ocean = image;
-      window.dispatchEvent(new Event('ocean-frame'));
-    }
+    if (!r.ok || kind !== 'Pulse') trace({kind, status:r.status});
   }
   return r;
 };
@@ -115,8 +110,8 @@ window.hearts = () => {
 
 
 @contextmanager
-def service(executable, cwd, logfile):
-    with logfile.open("w") as log, subprocess.Popen([executable], cwd=cwd, stdout=log,
+def service(executable, cwd, logfile, *arguments):
+    with logfile.open("w") as log, subprocess.Popen([executable, *arguments], cwd=cwd, stdout=log,
                                                      stderr=subprocess.STDOUT) as proc:
         try:
             yield
@@ -181,8 +176,9 @@ def run(args, driver, origin, stack, profiles, route, browsers):
         c.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
                                             "params": {"source": OBSERVE}})
         c.go(origin)
-        c.evaluate("""document.querySelector('#sail-workload').value='glimmer';
-            document.querySelector('#tcp').checked=arguments[1];
+        c.guest(OBSERVE_ROOM)
+        c.evaluate("""document.querySelector('#tcp').checked=arguments[1];
+            document.querySelector('#sail-workload').value='glimmer';
             document.querySelector('#name').value=arguments[0]; document.querySelector('#join').requestSubmit()""",
                    name, route == "tcp")
         browsers.append((c, evidence))
@@ -320,18 +316,21 @@ def main():
             # Separate durable oceans give both voyages the same real spawn positions.
             with tempfile.TemporaryDirectory(dir=scratch) as home, ExitStack() as voyage:
                 home = Path(home)
-                (home / "ocean-config").symlink_to((args.ocean_dir / "ocean-config").resolve())
+                shutil.copytree(args.ocean_dir / "ocean-config", home / "ocean-config")
                 (home / "ocean-volume").mkdir()
-                voyage.enter_context(service(args.ocean, home, args.evidence / (route + "-ocean.log")))
                 port = voyage.enter_context(start([args.harbour, "0"], args.evidence / (route + "-harbour.log"),
                                                   r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+                page = urlsplit((home / "ocean-config/origin").read_text())
+                if page.scheme != "http" or page.hostname != "127.0.0.1" or page.port is None:
+                    p.error("ocean-config/origin must name the loopback HTTP page port")
+                origin = voyage.enter_context(edge(port, page.port))
+                voyage.enter_context(service(args.ocean, home, args.evidence / (route + "-ocean.log")))
                 # Keep lifecycle events. TURN's packet diagnostics contain wire bytes.
-                voyage.enter_context(start([args.sfu], args.evidence / (route + "-sfu.log"),
+                voyage.enter_context(start([args.sfu, "--origin", origin, "127.0.0.1", "127.0.0.1", "127.0.0.1"], args.evidence / (route + "-sfu.log"),
                     r"^turn listening (\d+)$", cwd=home,
                     keep=re.compile(r"^(?:media Room:|turn listening |served |SFU )").match))
                 browsers = []
                 try:
-                    origin = f"http://127.0.0.1:{port}"
                     if route == "multi":
                         multi_sail.voyage(args, driver, origin, voyage, path, route, browsers, wait)
                     else:

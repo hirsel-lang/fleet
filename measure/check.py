@@ -2,6 +2,7 @@
 import json
 import os
 import pwd
+import secrets
 from contextlib import ExitStack
 from pathlib import Path
 import subprocess
@@ -12,10 +13,10 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-sys.path.insert(0, str(ROOT / 'deploy' / 'fly'))
-from issuer import compact, new_key, public_jwk, sign
 from install import provision as prepare_measurement
 from report import verify
+sys.path.insert(0, str(ROOT / "harbour/trial"))
+from room_browser import edge
 sys.path.insert(0, str(ROOT / 'vm'))
 # The browser runner shares this file's basename. Import it by its path.
 import importlib.util
@@ -37,18 +38,13 @@ def main():
     chrome = Path.home() / '.local/share/hirsel-browser/current'
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as services:
         tmp = Path(tmp)
-        key = tmp / 'issuer.pem'
-        new_key(key)
-        jwk = public_jwk(key)
-        jwks = compact({'keys': [jwk]})
-        (config / 'jwks.json').write_bytes(jwks)
-        (config / 'origin').write_text('http://127.0.0.1:8080')
-        def ticket(name, audience='ocean'):
-            return sign(key, jwk['kid'], name, audience, 3600)
         for name in ('world', 'gateway', 'sfu'):
-            (config / (name + '.jwt')).write_text(ticket('fleet.' + name, 'ocean' if name == 'world' else 'fleet.media'))
+            (config / (name + '.token')).write_bytes(secrets.token_bytes(32))
+        (config / 'origin').write_text('http://127.0.0.1:8080')
         prepare_measurement(config, pwd.getpwuid(os.getuid()))
         private = volume / 'harbour-private'
+        port = services.enter_context(browser.start([str(ROOT / '.local/harbour'), '0'], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
+        origin = services.enter_context(edge(port, 8080))
         ocean = subprocess.Popen([ROOT / '.local/ocean'], cwd=ROOT, stdout=subprocess.DEVNULL)
         def stop():
             if ocean.poll() is None:
@@ -59,19 +55,20 @@ def main():
             ocean.wait()
         services.callback(stop)
         browser.wait_listener(ocean, 18004)
-        services.enter_context(browser.start([str(ROOT / '.local/sfu')], tmp / 'sfu.log', r'^turn listening (\d+)$', keep=lambda _: False))
-        port = services.enter_context(browser.start([str(ROOT / '.local/harbour')], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
+        services.enter_context(browser.start([str(ROOT / '.local/sfu'), '--origin', origin,
+            '127.0.0.1', '127.0.0.1', '127.0.0.1'], tmp / 'sfu.log', r'^turn listening (\d+)$', keep=lambda _: False))
         driver = services.enter_context(browser.start([str(chrome / 'chromedriver'), '--port=0'], tmp / 'driver.log', r'started successfully on port (\d+)'))
         options = SimpleNamespace(chrome=str(chrome / 'chrome'), chrome_arg=['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--autoplay-policy=no-user-gesture-required'])
         c = browser.Chrome(driver, options, tmp, tmp / 'profile', netlog=False)
         services.callback(c.quit)
         c.call('POST', '/timeouts', {'script': 360000})
-        origin = f'http://127.0.0.1:{port}'
         c.go(origin + '/net/session.js')
         refusals = c.guest("""return await Promise.all(['/measure','/measure/run.js','/measure/setup'].map(async u => (await fetch(u)).status))""")
         assert refusals == [403] * 3, refusals
         c.guest("""const {HarbourSession} = await import('/net/session.js');
             const session = await HarbourSession.open({name:'Visitor'});
+            const seat = await session.media('0', {Join: [false, 'Desktop']});
+            await session.media(seat.admission, 'Leave');
             await session.close();""")
         allowed = c.guest("""return (await (await fetch('/measure/setup')).json()).captain""")
         assert allowed == 'Visitor', allowed

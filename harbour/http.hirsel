@@ -89,7 +89,7 @@ fn listen_port(argv: Args) -> Result[u16, Exit] {
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
-    vm: Dir, private_dir: Dir) -> Result[(), Exit] waits {
+    vm: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
     let port = listen_port(argv)?
     let release = result.unwrap(std.dir.narrow(vm, asset_directory()))
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web)))
@@ -100,11 +100,11 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[Harbour] = std.router.builder()
     mount_routes(mut routes)
-    mount_session(mut routes)
+    mount_media(mut routes)
     mount_boats(mut routes)
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
-    let mut cfg = std.http.defaults()
+    let mut cfg = std.http.defaults(errors)
     cfg.streams_max = STREAMS_MAX
     cfg.heartbeat_ms = 1000
     let mut line = string.from("LISTEN 127.0.0.1:")
@@ -116,7 +116,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
             browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, take cfg, take routing,
-        make, vm, private_dir, address.port)
+        make, private_dir, address.port)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }

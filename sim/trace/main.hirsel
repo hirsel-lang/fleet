@@ -1,12 +1,15 @@
-fn record[A: codec, R: codec](mut trace: Bytes, name: String, input: A, output: R) {
-    let arguments: std.codec.Codec[A] = std.codec.of()
-    let result_codec: std.codec.Codec[R] = std.codec.of()
-    let mut args: Bytes = list.new()
-    let mut reply: Bytes = list.new()
-    result.unwrap(std.codec.encode(arguments, input, mut args))
-    result.unwrap(std.codec.encode(result_codec, output, mut reply))
-    let row: std.codec.Codec[(String, Bytes, Bytes)] = std.codec.of()
-    result.unwrap(std.codec.encode(row, (clone(name), args, reply), mut trace))
+type Case: codec {
+    export: String,
+    input: String,
+}
+
+fn record[A: codec](mut trace: List[Case], name: String, input: A) {
+    let coding: std.codec.Codec[A] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(coding, input, mut raw))
+    let mut entry = string.from("hirsel.ai/fleet/sailing@1/sailing/")
+    string.push(mut entry, name)
+    list.push(mut trace, Case(export: take entry, input: std.hex.encode(raw)))
 }
 
 pub fn main(out: Stdout) -> Result[(), Exit] waits {
@@ -14,7 +17,7 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
     let mut a = sailing.Hull(id: 1, x: -22000, z: 0, heading: 0, speed: 9000)
     let ring = option.unwrap(sailing.mooring(0))
     let mut b = sailing.Hull(id: 2, x: ring.x, z: ring.z + 400, heading: 180, speed: 3000)
-    let mut trace: Bytes = list.new()
+    let mut trace: List[Case] = list.new()
     let mut struck_land = false
     let mut entered_ring = false
     let mut outside_ring = false
@@ -25,7 +28,7 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
         if wind.from != initial_wind.from || wind.strength != initial_wind.strength {
             gust_changed = true
         }
-        record(mut trace, "weather", (seed, tick), wind)
+        record(mut trace, "weather", (seed, tick))
         let steer = sailing.Helm(turn: if tick < 145 {
             0
         } else {
@@ -37,12 +40,9 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
         list.push(mut neighbours, b)
         let next_a = sailing.step(seed, tick, a, steer, neighbours)
         let next_b = sailing.step(seed, tick, b, hold, neighbours)
-        let coding: std.codec.Codec[List[sailing.Hull]] = std.codec.of()
-        let mut contacts: Bytes = list.new()
-        result.unwrap(std.codec.encode(coding, neighbours, mut contacts))
-        let first_contacts: Bytes = clone(contacts)
-        record(mut trace, "step", (seed, tick, a, steer, first_contacts), next_a)
-        record(mut trace, "step", (seed, tick, b, hold, contacts), next_b)
+        let first_neighbours: List[sailing.Hull] = clone(neighbours)
+        record(mut trace, "step", (seed, tick, a, steer, take first_neighbours))
+        record(mut trace, "step", (seed, tick, b, hold, take neighbours))
         let dock = sailing.can_moor(next_b, 0)
         if a.speed > 0 && next_a.speed == 0 && a.x == next_a.x && a.z == next_a.z {
             struck_land = true
@@ -53,13 +53,14 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
         if outside_ring && dock {
             entered_ring = true
         }
-        record(mut trace, "can_moor", (next_b, 0u32), dock)
+        record(mut trace, "can_moor", (next_b, 0u32))
         a = next_a
         b = next_b
     }
     if !struck_land || !entered_ring || !gust_changed {
         return Error(Exit(status: 1))
     }
-    result.unwrap(stdout.write_bytes(out, trace))
+    let format: std.json.Format[List[Case]] = result.unwrap(std.json.interop())
+    result.unwrap(stdout.write(out, result.unwrap(std.json.to_string(format, trace))))
     Ok(())
 }

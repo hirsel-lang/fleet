@@ -13,20 +13,13 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vm"))
 from check import Chrome, start
+from room_browser import OBSERVE_ROOM
 
 
 OBSERVE = """
 window.peers = [];
 window.RTCPeerConnection = class extends RTCPeerConnection {
   constructor(config) { super(config); peers.push(this); }
-};
-const original = window.fetch;
-window.fetch = async (...args) => {
-  const response = await original(...args);
-  if (response.ok && response.url.endsWith('/ocean/session')) {
-    window.image = await response.clone().json();
-  }
-  return response;
 };
 window.decoded = async () => {
   if (!peers.length) return [];
@@ -65,6 +58,7 @@ def main():
             b.call('POST', '/goog/cdp/execute', {'cmd': 'Page.addScriptToEvaluateOnNewDocument',
                                                   'params': {'source': OBSERVE}})
             b.go(args.origin)
+            b.guest(OBSERVE_ROOM)
             b.wait_js("document.querySelector('#join') && document.querySelector('#name')")
             for width in (360, 719, 720, 721, 1000, 1440):
                 b.call('POST', '/goog/cdp/execute', {'cmd':'Emulation.setDeviceMetricsOverride',
@@ -126,16 +120,18 @@ def main():
         if input().strip() != 'READY':
             raise RuntimeError('Restart confirmation missing')
         for i,b in enumerate(browsers):
+            b.go(args.origin + '/licenses')
+            b.evaluate("localStorage.removeItem('fleet-captain')")
             b.go(args.origin)
+            b.guest(OBSERVE_ROOM)
+            submit(b, '')
             if i < 2:
                 b.wait_js('window.image && !document.querySelector("#aboard").hidden')
                 ship, gen = b.evaluate('return [image.ship,image.generation]')
                 assert ship == ships[i][0] and int(gen) > int(ships[i][1])
         browsers[2].wait_js('document.querySelector("#status").textContent.includes("Ocean full, 0 ahead")')
         # Release the first seat through the production close operation.
-        browsers[0].guest("""const reply=await fetch('/ocean/session', {method:'POST',headers:{
-            'Content-Type':'application/json', Authorization:'Bearer '+localStorage.getItem('fleet-device')},
-            body:JSON.stringify({Close:image.generation})}); if(!reply.ok)throw Error(reply.status)""")
+        browsers[0].guest("await session.close()")
         browsers[0].go(args.origin + '/licenses')
         browsers[2].wait_js('window.image && !document.querySelector("#aboard").hidden')
         ship, gen = browsers[2].evaluate('return [image.ship,image.generation]')

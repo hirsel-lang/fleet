@@ -191,7 +191,7 @@ async function enter(name) {
   clearInterval(timer);
   boat?.focus(false);
   media?.close();
-  session?.detach();
+  await session?.close();
   el('join').querySelector('button').disabled = true;
   el('reconnect').hidden = true;
   try {

@@ -64,8 +64,9 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     }
     let first = latest.read(a.snapshots)
     let second = latest.read(b.snapshots)
-    if first.accepted != 1 || first.fleet[0].berth != Some(0u32) || first.fleet[0].revision == 0 ||
-        second.accepted != 2 || second.fleet[1].berth != None || second.fleet[1].hull.heading == 0 {
+    if first.processed != 8 || first.accepted != 1 || first.fleet[0].berth != Some(0u32) ||
+        first.fleet[0].revision == 0 || second.processed != 2 || second.accepted != 2 ||
+        second.fleet[1].berth != None || second.fleet[1].hull.heading == 0 {
         return Error(1)
     }
     result.unwrap(store.close(take db))

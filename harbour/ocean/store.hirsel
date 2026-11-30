@@ -33,6 +33,10 @@ pub fn service(caller: runner.Caller) -> bool {
     caller.issuer == 2 && caller.subject == b"fleet.world"
 }
 
+pub fn gateway(caller: runner.Caller) -> bool {
+    caller.issuer == 2 && caller.subject == b"fleet.gateway"
+}
+
 // The device keeps 256 random bits. Only the digest identifies it in the Place.
 pub fn device(token: Bytes) -> Option[runner.Caller] {
     if list.len(token) != 64 {
@@ -52,7 +56,7 @@ pub fn device(token: Bytes) -> Option[runner.Caller] {
 }
 
 pub fn captain(caller: runner.Caller) -> bool {
-    caller.issuer == 2 && !service(caller) && list.len(caller.subject) > 0
+    caller.issuer == 2 && !service(caller) && !gateway(caller) && list.len(caller.subject) > 0
 }
 
 // Only the world may submit a berth decision. Store serializes the occupancy

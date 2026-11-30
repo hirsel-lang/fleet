@@ -4,15 +4,14 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import selectors
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 
 from install import provision as prepare_measurement
-from issuer import compact, new_key, public_jwk, sign
 
 
 def write_private(config, filename, value, owner):
@@ -24,16 +23,9 @@ def write_private(config, filename, value, owner):
 
 
 def service_credentials(config, owner):
-    with tempfile.TemporaryDirectory(dir="/run") as private:
-        key = Path(private) / "service.pem"
-        new_key(key)
-        local = public_jwk(key)
-        write_private(config, "jwks.json", compact({"keys": [local]}), owner)
-        for name in ("world", "sfu", "gateway"):
-            audience = "ocean" if name == "world" else "fleet.media"
-            token = sign(key, local["kid"], "fleet." + name, audience, 3600)
-            write_private(config, name + ".jwt", token.encode(), owner)
-        prepare_measurement(config, owner)
+    for name in ("world", "sfu", "gateway"):
+        write_private(config, name + ".token", secrets.token_bytes(32), owner)
+    prepare_measurement(config, owner)
 
 
 def terminate(processes):
@@ -51,7 +43,7 @@ def main():
     os.umask(0o077)
     if sys.argv[1:] == ["--local"]:
         origin = "http://127.0.0.1:8080"
-        media = ["0.0.0.0", "127.0.0.1", "0.0.0.0"]
+        media = [socket.gethostbyname(socket.gethostname()), "127.0.0.1", "0.0.0.0"]
     elif not sys.argv[1:]:
         host = os.environ.get("PUBLIC_HOST", "")
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
@@ -79,6 +71,12 @@ def main():
     config.chmod(0o700)
     write_private(config, "origin", origin.encode(), fleet)
 
+    service_credentials(config, fleet)
+    subprocess.run(["/srv/fleet/bin/build-sfu"], env={
+        "PATH": "/opt/hirsel:" + os.defpath, "UDP_BIND": str(ipaddress.IPv4Address(media[0])),
+        "HIRSEL_JOBS": "2",
+    }, check=True)
+
     stopping = False
     native = []
     proxy = []
@@ -89,12 +87,10 @@ def main():
         for process in reversed(proxy + native):
             process.terminate()
 
-    def start(command, processes, stack, native_user=False, quiet=False):
+    def start(command, processes, stack, native_user=False):
         process = subprocess.Popen(
             command, env={"PATH": os.defpath},
             user=fleet.pw_uid if native_user else None, group=fleet.pw_gid if native_user else None,
-            stdout=subprocess.DEVNULL if quiet else None,
-            stderr=subprocess.DEVNULL if quiet else None,
         )
         processes.append(process)
         if stopping:
@@ -110,30 +106,23 @@ def main():
             ["/usr/sbin/nginx", "-c", "/etc/nginx/fleet.conf", "-g", "daemon off;"],
             proxy, watch,
         )
+        native_fds = []
         try:
-            while not stopping:
-                service_credentials(config, fleet)
-                native_fds = []
-                try:
-                    native_fds.append(start(["bin/ocean"], native, watch, native_user=True))
-                    # TURN can log packet contents. Report only its process exit status.
-                    native_fds.append(start(
-                        ["bin/sfu", *media],
-                        native, watch, native_user=True, quiet=True,
-                    ))
-                    native_fds.append(start(["bin/harbour"], native, watch, native_user=True))
-                    exited = watch.select(timeout=55 * 60)
-                    if exited and not stopping:
-                        process = exited[0][0].data
-                        print(f"{process.args[0]} exited with status {process.wait()}", file=sys.stderr)
-                        return 1
-                finally:
-                    terminate(native)
-                    native.clear()
-                    for fd in native_fds:
-                        watch.unregister(fd)
-                        os.close(fd)
+            native_fds.append(start(["bin/ocean"], native, watch, native_user=True))
+            native_fds.append(start(
+                ["bin/sfu", "--origin", origin, *media], native, watch, native_user=True,
+            ))
+            native_fds.append(start(["bin/harbour"], native, watch, native_user=True))
+            exited = watch.select()
+            if not stopping:
+                process = exited[0][0].data
+                print(f"{process.args[0]} exited with status {process.wait()}", file=sys.stderr)
+                return 1
         finally:
+            terminate(native)
+            for fd in native_fds:
+                watch.unregister(fd)
+                os.close(fd)
             terminate(proxy)
             os.close(proxy_fd)
     return 0

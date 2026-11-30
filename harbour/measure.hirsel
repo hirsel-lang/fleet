@@ -21,7 +21,7 @@ fn mount_measure(mut routes: std.router.Builder[Harbour]) {
         steps: None)))
 }
 
-// The signed name comes from the Store-confirmed open response.
+// The signed name comes from the captain attached to the media request.
 fn set_measure_cookie(mut reply: std.http.Response, site: BrowserSite, captain: String) -> Result[
     (), std.http.HandlerError] waits {
     let Ok(key) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
@@ -167,8 +167,7 @@ fn measure_post(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
     let Some(site) = view state.browser else {
         return Ok(Reply(std.http.response(403, b"", false)?))
     }
-    if std.http.field(req, b"origin") != Some(string.as_bytes(site.origin)) || std.http.field_at(
-        req, b"origin", 1) != None {
+    if !std.http.origin_matches(req, site.origin) {
         return Ok(Reply(std.http.response(403, b"", false)?))
     }
     let Some(captain) = measured_captain(req, site) else {
@@ -187,9 +186,9 @@ fn measure_post(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
     let key = mac_bytes(root, run)
-    let body = match read_packet(req, mut out, 32768) {
+    let body = match std.http.read_body(mut out) {
         Ok(take b) => take b,
-        Error(status) => return Ok(Reply(std.http.response(status, b"", true)?)),
+        Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
     }
     let signature = std.hex.encode(mac_bytes(key, body))
     if !std.hmac.equal(mac, string.as_bytes(signature)) {

@@ -18,19 +18,19 @@ edges = ["std@1"]
 id = "hirsel.ai/fleet/harbour@1"
 version = "1.0.0"
 source = "member:harbour"
-edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "jwtbind@1", "mcp@1", "runner@1", "std@1"]
+edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "mcp@1", "runner@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/media@1"
 version = "1.0.0"
 source = "member:harbour/media"
-edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/webrtc_sfu@1", "jwtbind@1", "runner@1", "std@1", "store@1"]
+edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/webrtc_sfu@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/ocean@1"
 version = "1.0.0"
 source = "member:harbour/ocean"
-edges = ["hirsel.ai/fleet/sailing@1", "jwtbind@1", "mcp@1", "runner@1", "std@1", "store@1"]
+edges = ["hirsel.ai/fleet/sailing@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/room_trial@1"
@@ -54,7 +54,7 @@ edges = ["hirsel.ai/fleet/sailing@1", "std@1"]
 id = "hirsel.ai/fleet/sfu@1"
 version = "1.0.0"
 source = "member:harbour/sfu"
-edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/turn@1", "hirsel.ai/webrtc_sfu@1", "jwtbind@1", "runner@1", "std@1", "store@1"]
+edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/turn@1", "hirsel.ai/webrtc_sfu@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/media_bits@1"
@@ -66,7 +66,7 @@ edges = ["std@1"]
 [[package]]
 id = "hirsel.ai/moq@1"
 version = "1.0.0"
-root = "sha256:060c86527dc81753a23418bb50ee9f48f48dd38cddfede9f0c96f46e83acfe5e"
+root = "sha256:227c6d40cbf449476e07710282e5d01c0ce27fed0d5240e2c10de4e35151427c"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["hirsel.ai/quic@1", "hirsel.ai/sframe@1", "hirsel.ai/webtransport@1", "std@1"]
 
@@ -88,7 +88,7 @@ edges = ["std@1"]
 id = "hirsel.ai/rtp_jitter@1"
 version = "1.0.0"
 root = "sha256:e51c747deee60800ee55eacacff6e38969eda9c866aea70f53554a430d685803"
-source = "git:https://github.com/hirsel-lang/realtime#2201f49212d8bc2e23e7110467f2b2ab849ddb35/rtp_jitter"
+source = "git:https://github.com/hirsel-lang/realtime#06d8084fe780d581ffbf1b5e77f9fb22c62484eb/rtp_jitter"
 edges = ["hirsel.ai/media_bits@1", "hirsel.ai/rtp@1", "std@1"]
 
 [[package]]
@@ -101,7 +101,7 @@ edges = ["hirsel.ai/media_bits@1", "std@1"]
 [[package]]
 id = "hirsel.ai/srtp@1"
 version = "1.0.0"
-root = "sha256:8f91e69151cc2fc8c6a2d9a22283dbfd80cee1034cff2f0f48d262edaeee94af"
+root = "sha256:41f96a6c0d9e038cbfad29199f799d3ac8080e623f8af2a0cffa9a8a787a2cb8"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["hirsel.ai/rtp@1", "std@1"]
 
@@ -115,28 +115,23 @@ edges = ["std@1"]
 [[package]]
 id = "hirsel.ai/turn@1"
 version = "1.0.0"
-root = "sha256:668ddc55d5e8f7d86ca079001816c5264756264584f4ef2065b548099c61fd95"
-source = "git:https://github.com/hirsel-lang/realtime#2201f49212d8bc2e23e7110467f2b2ab849ddb35/turn"
+root = "sha256:731bf9bc51711626f4b33edc7e795e1d43a397da81c5c5a2b560fa2930d10e7a"
+source = "git:https://github.com/hirsel-lang/realtime#06d8084fe780d581ffbf1b5e77f9fb22c62484eb/turn"
 edges = ["hirsel.ai/stun_ice@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/webrtc_sfu@1"
 version = "1.0.0"
-root = "sha256:da888ca31d60e2d25ac2453322702a48963b2bfc3f5f2f270eaa4974fd155ff9"
-source = "git:https://github.com/hirsel-lang/realtime#2201f49212d8bc2e23e7110467f2b2ab849ddb35/webrtc_sfu"
+root = "sha256:d3112103e998379181c6073ac1c9d8908a5549ff7f7d4a74197e715b2d4bb59b"
+source = "git:https://github.com/hirsel-lang/realtime#06d8084fe780d581ffbf1b5e77f9fb22c62484eb/webrtc_sfu"
 edges = ["hirsel.ai/dtls@1", "hirsel.ai/media_bits@1", "hirsel.ai/moq@1", "hirsel.ai/quic@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "hirsel.ai/stun_ice@1", "hirsel.ai/turn@1", "hirsel.ai/webtransport@1", "lease_directory@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/webtransport@1"
 version = "1.0.0"
-root = "sha256:ee9f823725cee6b31b5f1db210b8db4f24f9b0d7f623f547db55551090d5699a"
+root = "sha256:3bce4219dd5825e4fcc412a7ec5efb0ee89ee2b07431239c79c4d4eba895eb3b"
 source = "via:hirsel.ai/moq@1"
 edges = ["hirsel.ai/quic@1", "std@1"]
-
-[[package]]
-id = "jwtbind@1"
-source = "toolchain"
-edges = ["runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "lease_directory@1"

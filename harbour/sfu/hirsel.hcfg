@@ -7,16 +7,15 @@ pkg_v1.Package(
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
-        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
         ("media", Path(package: "hirsel.ai/fleet/media", major: 1, path: "../media",
             authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Stdout])),
         ("webrtc_sfu", Published(
             package: "hirsel.ai/webrtc_sfu",
             major: 1,
-            root: "sha256:da888ca31d60e2d25ac2453322702a48963b2bfc3f5f2f270eaa4974fd155ff9",
+            root: "sha256:d3112103e998379181c6073ac1c9d8908a5549ff7f7d4a74197e715b2d4bb59b",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "2201f49212d8bc2e23e7110467f2b2ab849ddb35",
+                rev: "06d8084fe780d581ffbf1b5e77f9fb22c62484eb",
                 reference: None,
                 dir: Some("webrtc_sfu"),
             ),
@@ -25,10 +24,10 @@ pkg_v1.Package(
         ("turn", Published(
             package: "hirsel.ai/turn",
             major: 1,
-            root: "sha256:668ddc55d5e8f7d86ca079001816c5264756264584f4ef2065b548099c61fd95",
+            root: "sha256:731bf9bc51711626f4b33edc7e795e1d43a397da81c5c5a2b560fa2930d10e7a",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "2201f49212d8bc2e23e7110467f2b2ab849ddb35",
+                rev: "06d8084fe780d581ffbf1b5e77f9fb22c62484eb",
                 reference: None,
                 dir: Some("turn"),
             ),

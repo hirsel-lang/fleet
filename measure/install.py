@@ -1,4 +1,4 @@
-"""Provision private measurements when the native service credentials rotate."""
+"""Provision private measurements when the harbour starts."""
 import os
 import json
 from pathlib import Path
@@ -32,10 +32,10 @@ def provision(config, owner):
     files = {'measure-references.json': json.dumps(references).encode()}
     for name in ('measure.js', 'measure.html'):
         files[name] = Path(__file__).with_name(name).read_bytes()
-    for name in ('origin', 'gateway.jwt'):
+    for name in ('origin', 'gateway.token'):
         files[name] = (config / name).read_bytes()
     for name, data in files.items():
-        # The supervisor has stopped every native process before a rotation.
+        # The native processes start after provisioning.
         path = private / name
         path.unlink(missing_ok=True)
         with path.open('xb') as out:

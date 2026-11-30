@@ -3,6 +3,8 @@ pkg_v1.Package(
     version: "1.0.0",
     charge: ChargeV1,
     sources: [("sailing.hirsel", "sailing"), ("browser.hirsel", "browser")],
+    compute_exports: Some(["sailing.step", "sailing.weather", "sailing.can_moor", "sailing.slot",
+        "sailing.steer_to", "browser.jitter_us"]),
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("rtp_jitter", Published(
@@ -11,13 +13,12 @@ pkg_v1.Package(
             root: "sha256:e51c747deee60800ee55eacacff6e38969eda9c866aea70f53554a430d685803",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "2201f49212d8bc2e23e7110467f2b2ab849ddb35",
+                rev: "06d8084fe780d581ffbf1b5e77f9fb22c62484eb",
                 reference: None,
                 dir: Some("rtp_jitter"),
             ),
             authority: [],
         )),
     ],
-    tests: Some(Tests(sources: [("sailing_law.hirsel", "sailing")], root_limit: Some(67108864),
-        grants: [], runs: [])),
+    tests: Some(Tests(sources: [("sailing_law.hirsel", "sailing")], grants: [], runs: [])),
 )

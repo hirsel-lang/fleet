@@ -1,88 +1,67 @@
-"""Measure the serviced world tick rate with active HTTP helms and snapshots."""
+"""Measure authoritative Room ticks with several active helms in one Chromium."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-import http.client
 import json
-import secrets
+from pathlib import Path
 import statistics
-import time
-from urllib.parse import urlsplit
+import sys
+import tempfile
 
-
-class Captain:
-    def __init__(self, endpoint, origin):
-        self.http = http.client.HTTPConnection(endpoint.netloc, timeout=15)
-        self.headers = {"Authorization": "Bearer " + secrets.token_hex(32), "Origin": origin,
-                        "Content-Type": "application/json"}
-        self.sequence = 0
-        self.generation = None
-
-    def call(self, packet):
-        self.http.request("POST", "/ocean/session", json.dumps(packet), self.headers)
-        reply = self.http.getresponse()
-        body = reply.read()
-        if reply.status != 200:
-            raise RuntimeError(f"HTTP {reply.status}, queue ahead {reply.getheader('Ocean-Queue-Ahead')}")
-        return json.loads(body)
-
-    def open(self, name):
-        frame = self.call({"Open": name})
-        self.generation = frame["generation"]
-
-    def close(self):
-        try:
-            if self.generation is not None:
-                self.call({"Close": self.generation})
-        finally:
-            self.http.close()
-
-    def steer(self, turn):
-        self.sequence += 1
-        return self.call({"Intent": [self.generation, str(self.sequence),
-                          {"Steer": {"turn": turn, "sheet": -1, "anchored": False}}]})
-
-    def sample(self, ships, seconds):
-        first = self.steer(1)
-        assert len(first["fleet"]) == ships
-        start = time.monotonic()
-        now = start
-        next_helm = start + 1
-        queries = 0
-        while now - start < seconds:
-            if now >= next_helm:
-                last = self.steer(1 if self.sequence % 2 == 0 else -1)
-                next_helm += 1
-            else:
-                last = self.call({"Snapshot": self.generation})
-            assert len(last["fleet"]) == ships and all(c["attached"] for c in last["captains"])
-            queries += 1
-            now = time.monotonic()
-            if now - start < seconds:
-                time.sleep(.1)
-        elapsed = now - start
-        ticks = int(last["tick"]) - int(first["tick"])
-        return {"ticks": ticks, "seconds": round(elapsed, 3), "hz": round(ticks / elapsed, 3),
-                "queries": queries}
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vm"))
+from check import Chrome, start
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("endpoint")
-    p.add_argument("--origin", required=True)
+    p.add_argument("origin")
     p.add_argument("--counts", nargs="+", type=int, required=True)
     p.add_argument("--seconds", type=int, default=20)
+    chrome = Path.home() / ".local/share/hirsel-browser/current"
+    p.add_argument("--chrome", default=str(chrome / "chrome"))
+    p.add_argument("--chromedriver", default=str(chrome / "chromedriver"))
+    p.add_argument("--chrome-arg", action="append", default=[])
     args = p.parse_args()
-    with ExitStack() as stack, ThreadPoolExecutor(max_workers=max(args.counts)) as pool:
-        fleet = []
+    with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
+        path = Path(scratch)
+        driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
+                                           r"started successfully on port (\d+)"))
+        # Profiles isolate the SDK's durable caller storage. Only the SDK loads in each tab.
+        browsers = []
         for count in args.counts:
-            while len(fleet) < count:
-                c = Captain(urlsplit(args.endpoint), args.origin)
-                stack.callback(c.close)
-                c.open("Sounding " + secrets.token_hex(4))
-                fleet.append(c)
-            time.sleep(.5)
-            results = list(pool.map(lambda c: c.sample(count, args.seconds), fleet))
+            while len(browsers) < count:
+                b = Chrome(driver, args, path, path / str(len(browsers)), netlog=False)
+                stack.callback(b.quit)
+                b.go(args.origin + "/licenses")
+                b.guest("""const {HarbourSession} = await import('/net/session.js');
+                    const name = 'Sounding ' + crypto.randomUUID().slice(0, 8);
+                    window.session = await HarbourSession.open({name});
+                """)
+                b.call("POST", "/timeouts", {"script": 1000 * (args.seconds + 15)})
+                browsers.append(b)
+            for b in browsers:
+                b.evaluate("""const [ships, seconds] = arguments;
+                    window.sample = (async () => {
+                      const steer = turn => session.intent({Steer: {turn, sheet:-1, anchored:false}});
+                      const first = await steer(1), start = performance.now();
+                      let turn = -1, updates = 0, badRoster = false;
+                      const check = frame => frame.fleet.length === ships && frame.captains.every(c => c.attached);
+                      if (!check(first)) throw Error('Wrong initial roster');
+                      session.onFrame = frame => {
+                        if (!check(frame)) badRoster = true;
+                        updates++;
+                      };
+                      while (performance.now() - start < seconds * 1000) {
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        await steer(turn);
+                        turn = -turn;
+                      }
+                      if (badRoster) throw Error('Captain roster changed');
+                      const elapsed = (performance.now() - start) / 1000;
+                      const ticks = Number(BigInt(session.prediction.current.tick) - BigInt(first.tick));
+                      return {ticks, seconds: elapsed, hz: ticks / elapsed, updates};
+                    })();
+                """, count, args.seconds)
+            results = [b.guest("return sample") for b in browsers]
             print(json.dumps({"ships": count, "median_hz": statistics.median(r["hz"] for r in results),
                               "captains": results}), flush=True)
 

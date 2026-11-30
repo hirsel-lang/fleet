@@ -1,4 +1,5 @@
 """Exercise MID reuse, independent AOI tiers and the decoder cap on the playable page."""
+from room_browser import OBSERVE_ROOM
 import base64
 import json
 
@@ -14,6 +15,7 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
     c.call("POST", "/timeouts", {"script": None})
     browsers.append((c, evidence))
     c.go(origin)
+    c.guest(OBSERVE_ROOM)
     viewer = c.tab()
 
     def until(predicate):

@@ -10,20 +10,38 @@ pub type Ports: send {
 }
 
 pub type Membership {
-    room: runner.room_client.Room[Bytes],
+    room: runner.room_client.Membership[world.Snapshot, world.Intent],
     principal: runner.Caller,
     ticket: peers.Opened,
-    service_peer: Option[u32],
-    image: Option[world.Snapshot],
     next: u64,
+    source: Task[()],
 }
 
 pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membership,
     berths.Refusal] waits {
-    let socket = runner.wire_defaults(65536).socket
-    let mut client = runner.client.client_at(ports.net, ports.clock, ports.random, ports.keys,
-        socket, ports.address, ocean_route.authority(), Some(clone(token)), None,
-        3000) ?=> |reason| match reason {
+    let value: Bytes = clone(token)
+    let (take credential, take source) = runner.credential.source(ports.tasks, take value, fn(
+        seed: Bytes) -> Option[Bytes] {
+        Some(clone(seed))
+    })
+    let captain_name: Option[String] = clone(name)
+    match join(ports, captain_name, credential) {
+        Ok((take room, take principal, take ticket)) => Ok(Membership(room: take room,
+            principal: take principal, ticket: take ticket, next: 1, source: take source)),
+        Error(problem) => {
+            let _ = std.task.cancel_join(take source)
+            Error(problem)
+        },
+    }
+}
+
+fn join(ports: Ports, name: Option[String], credential: runner.credential.Handle) -> Result[(
+    runner.room_client.Membership[world.Snapshot, world.Intent], runner.Caller, peers.Opened),
+    berths.Refusal] waits {
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    let mut client = runner.client.client_at(ports.tasks, ports.net, ports.clock, ports.random,
+        ports.keys, socket, ports.address, ocean_route.authority(), runner.credential.shared(
+        credential), None, 3000) ?=> |reason| match reason {
         ConnectDenied => Forbidden,
         ConnectUnavailable => Occupied,
         _ => Storage
@@ -35,50 +53,56 @@ pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membe
     let Ok(take response) = take opening else {
         return Error(Storage)
     }
-    let ticket = match view response.answer {
-        Returned(Ok(opened)) => opened,
+    let runner.client.Replied(answer: take opened_call, ..) = take response
+    let ticket = match take opened_call {
+        Returned(Ok(take opened)) => take opened,
         Returned(Error(refusal)) => return Error(refusal),
         Refused(Overloaded) => return Error(Occupied),
         _ => return Error(Storage),
     }
     let arg = berths.room_key(who.subject, ticket.generation)
     let dial = runner.room_client.Dial(tasks: ports.tasks, net: ports.net, address: ports.address,
-        clock: ports.clock, random: ports.random, keys: clone(ports.keys), token: Some(clone(
-        token)), socket, entry: 1, arg: take arg, within_ms: 5000, idle_ms: 3000)
-    let room: runner.room_client.Room[Bytes] = runner.room_client.join(take dial) ?=> |_| Forbidden
-    Ok(Membership(room: take room, principal: take who, ticket, service_peer: None, image: None,
-        next: 1))
+        clock: ports.clock, random: ports.random, keys: clone(ports.keys),
+        credential: runner.credential.shared(credential), socket: take socket, entry: 1,
+        arg: take arg, within_ms: 5000, idle_ms: 3000)
+    let room: runner.room_client.Membership[world.Snapshot, world.Intent] = runner.room_client.join(
+        take dial) ?=> |_| Forbidden
+    Ok((take room, take who, take ticket))
+}
+
+fn service_peer(joined: Membership) -> Option[u32] {
+    for peer in runner.room_client.peers(joined.room) {
+        if berths.service(peer.caller) {
+            return Some(peer.id)
+        }
+    }
+    None
 }
 
 pub fn poll(mut joined: Membership) -> Result[bool, berths.Refusal] waits {
-    let codec: std.codec.Codec[world.Snapshot] = std.codec.of()
-    let mut events: List[runner.room_client.RoomIn[Bytes]] = list.new()
-    if let Ok(true) = runner.room_client.try_next(mut joined.room, mut events) {} else {
+    let peer = service_peer(joined)
+    let mut events: List[runner.room_client.RoomIn[world.Snapshot, world.Intent]] = list.new()
+    let Ok(true) = runner.room_client.try_next(mut joined.room, mut events) else {
         return Error(Stale)
     }
-    for event in events {
-        match event {
-            Joined(id, caller) => if berths.service(caller) {
-                joined.service_peer = Some(id)
-            },
-            Left(id) => if joined.service_peer == Some(id) {
-                return Error(Stale)
-            },
-            Lost => {
-                joined.image = None
-            },
-            Message(id, raw) => if joined.service_peer == Some(id) {
-                let image = std.codec.decode(codec, raw) ?=> |_| Invalid
-                if image.generation != joined.ticket.generation || image.ship !=
-                    joined.ticket.ship {
-                    return Error(Stale)
-                }
-                joined.image = Some(take image)
-            },
-            _ => {},
-        }
+    if peer != None && peer != service_peer(joined) {
+        return Error(Stale)
     }
     Ok(list.len(events) > 0)
+}
+
+pub fn image(joined: Membership) -> Option[world.Snapshot] {
+    for peer in runner.room_client.peers(joined.room) {
+        if berths.service(peer.caller) {
+            if let Some(state) = peer.state {
+                if state.generation == joined.ticket.generation && state.ship ==
+                    joined.ticket.ship {
+                    return Some(clone(state))
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn intent(mut joined: Membership, action: world.Action) -> Result[u64, berths.Refusal] waits {
@@ -90,20 +114,18 @@ pub fn send_intent(mut joined: Membership, sequence: u64, action: world.Action) 
     if sequence < joined.next || sequence == 18446744073709551615u64 {
         return Error(Stale)
     }
-    let Some(id) = joined.service_peer else {
+    let Some(id) = service_peer(joined) else {
         return Error(Stale)
     }
     let command = world.Intent(captain: clone(joined.principal.subject), ship: joined.ticket.ship,
         generation: joined.ticket.generation, sequence, action: clone(action))
-    let codec: std.codec.Codec[world.Intent] = std.codec.of()
-    let mut payload: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, command, mut payload))
-    runner.room_client.send(mut joined.room, ToPeer(id, take payload)) ?=> |_| Stale
+    runner.room_client.send(mut joined.room, ToPeer(id, take command)) ?=> |_| Stale
     joined.next = sequence + 1
-    Ok(command.sequence)
+    Ok(sequence)
 }
 
 pub fn close(take joined: Membership) waits {
-    let Membership(room: take room, ..) = take joined
+    let Membership(room: take room, source: take source, ..) = take joined
     let _ = runner.room_client.leave(take room)
+    let _ = std.task.cancel_join(take source)
 }

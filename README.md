@@ -87,9 +87,10 @@ focuses your own guest, and double Shift returns to the helm. The SFU
 sends 640×480 within 70 m, 320×240 within 160 m, and 160×120 beyond that.
 A new subscription starts within 250 m and ends at 280 m.
 
-The SFU's three optional IPv4 arguments are the UDP bind IP, advertised IP
-and TURN/TCP bind IP. The media port is 17810 and TURN uses 13478. The
-service credential joins the private signaling Room on the SFU loopback listener at port 18005.
+The SFU takes `--origin` with the page origin, followed by the UDP bind IPv4,
+advertised IPv4 and TURN/TCP bind IPv4. The media port is 17810 and TURN uses
+13478. The service credential joins the private signaling Room on the SFU
+loopback listener at port 18005.
 The harbour checks the captain's authenticated ship generation for every
 signaling request. The gateway retires seats after five seconds without
 a fresh authorized heartbeat. TURN credentials last five minutes.

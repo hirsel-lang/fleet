@@ -354,7 +354,8 @@ def check_minimap(chrome, origin, shots):
         return {{ hidden: document.querySelector('.mm-root').hidden, show: show.getAttribute('aria-checked'),
           up: up.getAttribute('aria-checked') }}""")
     assert restored == {"hidden": True, "show": "false", "up": "true"}, restored
-    chrome.guest(f"{switches}[0].click(); {switches}[1].click(); await new Promise(r => setTimeout(r, 300))")
+    chrome.guest(f"{switches}[0].click(); {switches}[1].click();"
+                 " await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
     shown = chrome.guest("return { hidden: document.querySelector('.mm-root').hidden,"
                          " label: document.querySelector('.mm-chart').getAttribute('aria-label') }")
     assert shown == {"hidden": False, "label": "Minimap, north up: 3 ships"}, shown

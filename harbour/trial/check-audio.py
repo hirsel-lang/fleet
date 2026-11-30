@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
 from check import Chrome, RELEASE, start
+from room_browser import NEXT_FRAME, edge
 
 
 @contextmanager
@@ -25,7 +26,7 @@ def ocean(args):
             process.wait()
 
 
-SETUP = """
+SETUP = NEXT_FRAME + """
     const { HarbourSession } = await import('/net/session.js');
     const { createHarbourView } = await import('/game/harbour.js');
     const canvas = document.createElement('canvas');
@@ -52,7 +53,7 @@ SAIL_TO_RING = """
     // The direct trip from spawn to the ring can stay at the paddling floor.
     // Sail an open-water leg first so the wind gain exercises a powered reach.
     const route = [{x: -45000, z: 17000}, {x: -23393, z: 7283}];
-    let frame = await session.signal('resync');
+    let frame = await nextFrame();
     const start = BigInt(frame.tick);
     while (route.length) {
       const ship = own(frame), h = ship.hull;
@@ -63,7 +64,7 @@ SAIL_TO_RING = """
       const delta = (course - h.heading + 540) % 360 - 180;
       const turn = Math.abs(delta) < 6 ? 0 : Math.sign(delta);
       frame = ship.helm.anchored || ship.helm.turn !== turn ? await helm(turn, false)
-        : await session.signal('resync');
+        : await nextFrame();
     }
     return own(await helm(0, true)).hull;
 """
@@ -82,12 +83,13 @@ def check(args):
     args.evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
         path = Path(scratch)
-        stack.enter_context(ocean(args))
         port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
                                          r"^LISTEN 127\.0\.0\.1:(\d+)$"))
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                            r"started successfully on port (\d+)"))
-        origin = f"http://127.0.0.1:{port}"
+        origin = stack.enter_context(edge(port))
+        (args.ocean_dir / "ocean-config/origin").write_text(origin)
+        stack.enter_context(ocean(args))
         chrome = Chrome(driver, args, path, path / "profile")
         stack.callback(chrome.quit)
         chrome.go(origin + "/licenses")
