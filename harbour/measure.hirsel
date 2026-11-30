@@ -32,9 +32,9 @@ fn set_measure_cookie(mut reply: std.http.Response, site: BrowserSite, captain: 
     string.push_char(mut value, '.')
     string.push(mut value, std.hex.encode(mac_bytes(key, string.as_bytes(captain))))
     let mut cookie: Bytes = list.new()
-    let _ = std.http_cookie.write_set_cookie(mut cookie, b"fleet-measure", string.as_bytes(value),
-        None, Some(b"/measure"), None, None, string.starts_with(site.origin, "https://"), true,
-        Some(Strict)) ?=> |_| HeaderInvalid
+    let _ = std.http_cookie.write_set_cookie(mut cookie, b"fleet-receiver", string.as_bytes(value),
+        None, Some(b"/"), None, None, string.starts_with(site.origin, "https://"), true, Some(
+        Strict)) ?=> |_| HeaderInvalid
     std.http.header(mut reply, b"Set-Cookie", take cookie)
 }
 
@@ -47,7 +47,7 @@ fn measured_captain(req: std.http.Request, site: BrowserSite) -> Option[String] 
         return None
     }
     for pair in pairs {
-        if list.slice(raw, pair.name.start, pair.name.end) == b"fleet-measure" {
+        if list.slice(raw, pair.name.start, pair.name.end) == b"fleet-receiver" {
             let Ok(text) = string.from_utf8(clone(list.slice(raw, pair.value.start,
                 pair.value.end))) else {
                 return None

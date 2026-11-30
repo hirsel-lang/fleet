@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -25,6 +26,16 @@ from boat_oauth import (FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Browser, 
 from boat_media import Edge, ORIGIN as GUEST_ORIGIN, KEY_A, X_KEY_A, dominant, service, tls
 from browser import Chrome, start, wait_listener
 from room_browser import edge
+
+
+def wait_browser_load():
+    deadline = time.monotonic() + 20 * 60
+    load = os.getloadavg()[0]
+    while load >= 24 and time.monotonic() < deadline:
+        time.sleep(15)
+        load = os.getloadavg()[0]
+    suffix = " after the 20-minute wait" if load >= 24 else ""
+    print(f"Browser check starting at load1 {load:.2f}{suffix}", flush=True)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -106,6 +117,7 @@ def deployed(origin):
 
 
 def deployed_room(origin, prior_profile):
+    wait_browser_load()
     browser_dir = Path.home() / ".local/share/hirsel-browser/current"
     args = SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[])
     bootstrap = """
@@ -205,18 +217,18 @@ def install(args):
 
 
 PIXEL_PROBE = """
+if (location.origin === 'http://localhost:8080') localStorage.setItem('fleet.graphics', 'low');
 window.decoded = [];
 const play = HTMLVideoElement.prototype.play;
 HTMLVideoElement.prototype.play = function () { decoded.push(this); return play.call(this); };
+const sample = document.createElement('canvas');
+sample.width = sample.height = 1;
+const sampleContext = sample.getContext('2d');
 window.desktopPixel = () => {
   const video = decoded.findLast(v => v.srcObject && v.videoWidth);
   if (!video) return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(video, 0, 0);
-  return Array.from(ctx.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data).slice(0, 3);
+  sampleContext.drawImage(video, video.videoWidth >> 1, video.videoHeight >> 1, 1, 1, 0, 0, 1, 1);
+  return Array.from(sampleContext.getImageData(0, 0, 1, 1).data).slice(0, 3);
 };
 """
 
@@ -294,6 +306,7 @@ def watch_pixels(browser, color):
 
 
 def install_inner(root):
+    wait_browser_load()
     for port in (8080, 8443, 13478, 18004, 18005, HARBOUR_PORT, MOCK_PORT):
         with socket.socket() as bind_check:
             bind_check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -374,6 +387,8 @@ def install_inner(root):
             browser.go(origin + "/")
             owner.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(view['name'])}")
             browser.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(berthed['name'])}")
+            assert all(client.evaluate("return window.__fleetSettings.quality") == "low"
+                       for client in (owner, browser)), "capture check needs the low graphics setting"
             attached = account.session()
             assert attached["ship"] == view["ship"] and int(attached["generation"]) > 0
             assert attached["ship"] != berthed["ship"], "Boat account reused the device's ship"
