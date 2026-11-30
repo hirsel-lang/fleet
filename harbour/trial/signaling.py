@@ -34,6 +34,46 @@ setInterval(() => {
 const samples = new Map();
 const targets = new WeakMap();
 const videoFrames = new WeakMap();
+const receiverProbes = new WeakMap();
+const peersWithProbe = new WeakSet();
+const sampledFrames = [];
+const workerUrl = URL.createObjectURL(new Blob([`
+  self.onrtctransform = ({transformer}) => {
+    const {port} = transformer.options;
+    const keyframes = new Set();
+    transformer.readable.pipeThrough(new TransformStream({
+      transform(frame, output) {
+        const {synchronizationSource: ssrc, rtpTimestamp = frame.timestamp} = frame.getMetadata();
+        const keyframe = frame.type === 'key';
+        port.postMessage({rtpTimestamp, ssrc, keyframe,
+          afterKeyframe: keyframes.has(ssrc)});
+        if (keyframe) keyframes.add(ssrc);
+        output.enqueue(frame);
+      }
+    })).pipeTo(transformer.writable);
+  };
+`], {type: 'text/javascript'}));
+const frameWorker = new Worker(workerUrl);
+URL.revokeObjectURL(workerUrl);
+function observeReceiver(receiver) {
+  if (receiverProbes.has(receiver)) return;
+  const {port1, port2} = new MessageChannel();
+  const encoded = new Map();
+  receiverProbes.set(receiver, encoded);
+  port1.onmessage = ({data}) => {
+    const matches = encoded.get(data.rtpTimestamp) ?? [];
+    matches.push(data);
+    encoded.set(data.rtpTimestamp, matches);
+  };
+  receiver.transform = new RTCRtpScriptTransform(frameWorker, {port: port2}, [port2]);
+}
+function frameEvidence(sample) {
+  const {encoded, ...fields} = sample;
+  const matches = encoded?.get(fields.rtpTimestamp) ?? [];
+  const source = matches.length === 1 ? matches[0] : matches.find(f => f.ssrc === fields.receiverSsrc);
+  return {...fields, encodedSsrc: source?.ssrc ?? null, keyframe: source?.keyframe ?? null,
+    afterKeyframe: source?.afterKeyframe ?? null};
+}
 const swaps = [];
 const misbound = [];
 const unattributed = [];
@@ -46,8 +86,9 @@ const view = {requestedSailLayer: () => 2, setSailSource(ship, source) {
 const frameCallback = HTMLVideoElement.prototype.requestVideoFrameCallback;
 HTMLVideoElement.prototype.requestVideoFrameCallback = function (read) {
   return frameCallback.call(this, (now, metadata) => {
-    const {width, height, presentedFrames, processingDuration} = metadata;
-    videoFrames.set(this, {width, height, presentedFrames, processingDuration});
+    const {width, height, presentedFrames, processingDuration, rtpTimestamp} = metadata;
+    videoFrames.set(this, {width, height, presentedFrames, processingDuration,
+      rtpTimestamp: rtpTimestamp ?? null});
     read(now, metadata);
   });
 };
@@ -56,8 +97,9 @@ const colorError = (actual, expected) =>
 const draw = CanvasRenderingContext2D.prototype.drawImage;
 CanvasRenderingContext2D.prototype.drawImage = function (...input) {
   draw.apply(this, input);
-  const watch = targets.get(this.canvas);
-  if (!watch) return;
+  const target = targets.get(this.canvas);
+  if (!target) return;
+  const {watch, receiver} = target;
   const ship = watch.sail.ship;
   const expected = window.colors?.[ship];
   if (!expected) return;
@@ -67,14 +109,20 @@ CanvasRenderingContext2D.prototype.drawImage = function (...input) {
   const first = pixel(15, middle);
   const binding = watch.binding;
   const key = [watch.sail.publication, binding.mid, binding.source.primary].join('/');
+  const video = input[0];
+  const sources = receiver.getSynchronizationSources();
+  const current = sources.reduce((latest, source) =>
+    !latest || source.timestamp > latest.timestamp ? source : latest, null);
+  const frame = {key, ship, rtpTimestamp: null, ...videoFrames.get(video), receiverSsrc: current?.source ?? null,
+    encoded: receiverProbes.get(receiver)};
+  sampledFrames.push(frame);
   if (colorError(first, expected) >= 45 ** 2) {
     const pixels = [first, pixel(this.canvas.width >> 1, middle), pixel(15, this.canvas.height - 16)];
     const owner = Object.keys(window.colors).find(id => pixels.every(
       rgb => colorError(rgb, window.colors[id]) < 45 ** 2));
     const faults = owner ? misbound : unattributed;
     if (!faults.some(row => row.key === key && row.owner === owner)) {
-      const video = input[0];
-      faults.push({key, ship, owner, pixels, expected, frame: videoFrames.get(video),
+      faults.push({key, ship, owner, pixels, expected, frame,
         videoSize: [video.videoWidth, video.videoHeight], readyState: video.readyState,
         muted: video.srcObject?.getVideoTracks()[0]?.muted, firstFrame: !watch.last});
     }
@@ -89,7 +137,7 @@ CanvasRenderingContext2D.prototype.drawImage = function (...input) {
 const bind = SailMedia.prototype.bind;
 SailMedia.prototype.bind = function (watch, receiver) {
   bind.call(this, watch, receiver);
-  targets.set(watch.canvas, watch);
+  targets.set(watch.canvas, {watch, receiver});
 };
 const rollback = RTCPeerConnection.prototype.setLocalDescription;
 RTCPeerConnection.prototype.setLocalDescription = async function (description) {
@@ -98,6 +146,10 @@ RTCPeerConnection.prototype.setLocalDescription = async function (description) {
 };
 const remote = RTCPeerConnection.prototype.setRemoteDescription;
 RTCPeerConnection.prototype.setRemoteDescription = async function (description) {
+  if (!peersWithProbe.has(this)) {
+    peersWithProbe.add(this);
+    this.addEventListener('track', ({receiver}) => observeReceiver(receiver));
+  }
   const row = {remote: description.type, sections: description.sdp.split(/\r?\nm=/).length - 1};
   diagnostics.push(row);
   try { await remote.call(this, description); }
@@ -136,7 +188,10 @@ async function publish() {
   await peer.start(canvas, tcp);
 }
 window.probe = {
-  samples, swaps, misbound, unattributed, routes,
+  samples, swaps, routes,
+  get frames() { return sampledFrames.map(frameEvidence); },
+  get misbound() { return misbound.map(row => ({...row, frame: frameEvidence(row.frame)})); },
+  get unattributed() { return unattributed.map(row => ({...row, frame: frameEvidence(row.frame)})); },
   armGlare() { glare = {armed: true}; },
   glareResult() {
     const named = diagnostics.findIndex(row => row.result === 'Glare' && row.offer === glare?.offer);
@@ -171,6 +226,7 @@ window.probe = {
   async stop() {
     peer.close();
     await session.close();
+    frameWorker.terminate();
   }
 };
 await publish();
@@ -232,12 +288,14 @@ def voyage(args, driver, origin, stack, profiles, route, browsers):
             print(f"{route} swap {completed} decoded on both viewers", flush=True)
         wait(aster, "probe.glareResult()")
         for browser, _, _ in captains:
-            assert not browser.evaluate("return probe.misbound"), "decoded frame belongs to a different captain"
-            assert not browser.evaluate("return probe.unattributed"), "copied frame has no captain color"
+            misbound = browser.evaluate("return probe.misbound")
+            assert not misbound, f"decoded frame belongs to a different captain: {misbound}"
+            unattributed = browser.evaluate("return probe.unattributed")
+            assert not unattributed, f"copied frame has no captain color: {unattributed}"
     finally:
         for browser, evidence, _ in captains:
             data = browser.guest("""return {samples: [...probe.samples.values()], swaps: probe.swaps,
-                misbound: probe.misbound, unattributed: probe.unattributed,
+                frames: probe.frames, misbound: probe.misbound, unattributed: probe.unattributed,
                 glare: probe.glareResult(), routes: probe.routes,
                 diagnostics, completed: args[0], failure: probe.failure, connection: await probe.connection()}""",
                 completed)

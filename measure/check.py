@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-from install import provision as prepare_measurement
+from install import provision as prepare_measurement, write_private
 from report import verify
 sys.path.insert(0, str(ROOT / "harbour/trial"))
 from room_browser import edge
@@ -22,6 +22,32 @@ import importlib.util
 spec = importlib.util.spec_from_file_location('vm_browser', ROOT / 'vm/check.py')
 browser = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(browser)
+
+
+def instrument_receiver_failure(private):
+    script = private / 'measure.js'
+    source = script.read_text()
+    failure = "throw Error('Missing live VP8 tier for ship ' + w.sail.ship);"
+    assert source.count(failure) == 1
+    diagnostic = """{
+      const expectedWidth = widths[requested.get(w.sail.ship)];
+      const codec = reports.get(row?.codecId)?.mimeType?.toLowerCase();
+      const conditions = {
+        inboundRtp: Boolean(row), painted: Boolean(w.last), fresh: !w.stale,
+        video: Boolean(w.video), width: w.canvas?.width === expectedWidth,
+        vp8: codec === 'video/vp8',
+      };
+      const detail = {
+        failed: Object.keys(conditions).filter(name => !conditions[name]),
+        expectedSsrc: w.binding?.source.primary, mid: w.binding?.mid,
+        inboundSsrcs: [...reports.values()].filter(row => row.type === 'inbound-rtp').map(row => row.ssrc),
+        expectedWidth, width: w.canvas?.width, tier: w.tier, codec,
+        framesDecoded: row?.framesDecoded, readyState: w.video?.readyState,
+        muted: w.video?.srcObject?.getVideoTracks()[0]?.muted,
+      };
+      throw Error('Missing live VP8 tier for ship ' + w.sail.ship + ' ' + JSON.stringify(detail));
+    }"""
+    write_private(script, source.replace(failure, diagnostic).encode(), None)
 
 
 def main():
@@ -39,6 +65,7 @@ def main():
         tmp = Path(tmp)
         prepare_measurement(config, pwd.getpwuid(os.getuid()), origin='http://127.0.0.1:8080')
         private = volume / 'harbour-private'
+        instrument_receiver_failure(private)
         port = services.enter_context(browser.start([str(ROOT / '.local/harbour'), '0'], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
         origin = services.enter_context(edge(port, 8080))
         ocean = subprocess.Popen([ROOT / '.local/ocean'], cwd=ROOT, stdout=subprocess.DEVNULL)
