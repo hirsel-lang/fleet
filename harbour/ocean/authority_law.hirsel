@@ -18,9 +18,14 @@ fn persist(mut db: store.Db, tables: berths.Tables, request: berths.Change) -> R
 
 fn provision(mut db: store.Db, caller: runner.Caller, tables: berths.Tables, mut sea: Ocean) ->
     Session waits {
-    let (vessel, revision) = result.unwrap(persist(mut db, tables, Attach(clone(caller.subject),
-        Some(result.unwrap(string.from_utf8(clone(caller.subject)))), true)))
-    result.unwrap(attach(mut sea, caller, vessel, revision))
+    let name = result.unwrap(string.from_utf8(clone(caller.subject)))
+    result.unwrap(board(mut sea, caller, Some(take name), 0, scoped fn(request: berths.Change) ->
+        Result[(berths.Ownership, u64), Unsaved] waits {
+        match persist(mut db, tables, request) {
+            Ok(take saved) => Ok(take saved),
+            Error(problem) => Error(Settled(problem)),
+        }
+    }))
 }
 
 fn enqueue(s: Session, name: Bytes, seq: u64, action: Action) {
@@ -86,6 +91,53 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
         return Error(3)
     }
     result.unwrap(store.close(take reopened))
+    Ok(())
+}
+
+// A lost reply to a committed Attach must not strand the captain: the old
+// seat stops answering, and the next open is attached at the stored generation.
+@test
+fn a_lost_attach_reply_leaves_the_captain_able_to_return(parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), u64] waits {
+    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let mut db = result.unwrap(store.open(tasks, volume, clock, random, options))
+    let mut declaration = result.unwrap(store.declare(db, Migrate))
+    let tables = result.unwrap(berths.schema(mut declaration))
+    let _ = result.unwrap(store.seal(mut db, take declaration))
+    let north = store.Caller(issuer: 2, subject: b"north")
+    let mut sea = ocean(8004)
+    let first = provision(mut db, north, tables, mut sea)
+    let lost = board(mut sea, north, Some("north"), 1, scoped fn(request: berths.Change) -> Result[(
+        berths.Ownership, u64), Unsaved] waits {
+        let _ = result.unwrap(persist(mut db, tables, request))
+        Error(Unsettled)
+    })
+    if let Error(Storage) = lost {} else {
+        return Error(1)
+    }
+    // Store now holds the second Attach. A seat still answering at the first
+    // generation would refuse every caller that reads the stored one.
+    let old = access(mut sea, b"north", None, None, scoped fn(request: berths.Change) -> Result[(
+        berths.Ownership, u64), berths.Refusal] waits {
+        persist(mut db, tables, request)
+    })
+    if let Error(Stale) = old {} else {
+        return Error(2)
+    }
+    let again = provision(mut db, north, tables, mut sea)
+    if again.ship != first.ship || again.generation != first.generation + 2 {
+        return Error(3)
+    }
+    let seen = access(mut sea, b"north", Some(first.generation + 2), None, scoped fn(
+        request: berths.Change) -> Result[(berths.Ownership, u64), berths.Refusal] waits {
+        persist(mut db, tables, request)
+    })
+    if let Ok(_) = seen {} else {
+        return Error(4)
+    }
+    result.unwrap(store.close(take db))
     Ok(())
 }
 

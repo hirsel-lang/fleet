@@ -71,8 +71,19 @@ function paint(track, buffer, full) {
   lastFrame = performance.now();
 }
 
+// The desktop is read once at load, so the first viewer's frame goes out as
+// soon as it is wanted and does not wait for a capture round trip.
+let primed = fetch('/damage?full=1')
+  .then(reply => reply.ok && reply.status !== 204 ? reply.arrayBuffer() : null).catch(() => null);
+
 async function readDamage(track, signal) {
   let full = true;
+  const first = await primed;
+  primed = null;
+  if (first && !signal.aborted) {
+    paint(track, first, true);
+    full = false;
+  }
   while (!signal.aborted) {
     const response = await fetch(full ? '/damage?full=1' : '/damage', { signal });
     if (response.status === 204) continue;

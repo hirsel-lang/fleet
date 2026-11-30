@@ -124,20 +124,50 @@ fn restored(vessel: berths.Ownership, revision: u64) -> Ship {
         berth: vessel.occupied, revision)
 }
 
-pub fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revision: u64) ->
-    Result[Session, berths.Refusal] {
-    if !berths.captain(caller) {
-        return Error(Forbidden)
+// What a save that did not return a committed row means for the caller.
+// `Unsettled` covers a lost or late reply: the commit may have landed.
+pub type Unsaved: send = Settled(berths.Refusal) | Unsettled
+
+pub fn detach(mut seat: Seat, until: u64) {
+    seat.detached_until = Some(until)
+    seat.ship.helm.anchored = true
+    seat.ship.hull.speed = 0
+    seat.ship.following = None
+}
+
+// Opens or renews a captain's seat in one ordered step: the Attach commits,
+// then the seat takes exactly the row that commit returned. When the outcome
+// of the commit is unknown, the stored generation may already be ahead of the
+// old seat, so that seat is detached until `release`. Its Room peer then
+// leaves, and the captain's reconnect reads the committed generation.
+pub fn board(mut sea: Ocean, caller: runner.Caller, name: Option[String], release: u64,
+    save: scoped fn(berths.Change) -> Result[(berths.Ownership, u64), Unsaved] waits) -> Result[
+    Session, berths.Refusal] waits {
+    let mut old: Option[u64] = None
+    for i in 0u64 .. list.len(sea.seats) {
+        if sea.seats[i].owner == caller.subject {
+            old = Some(i)
+        }
     }
+    match save(Attach(clone(caller.subject), clone(name), old == None)) {
+        Ok((vessel, revision)) => Ok(attach(mut sea, caller, vessel, revision)),
+        Error(Settled(problem)) => Error(problem),
+        Error(Unsettled) => {
+            if let Some(i) = old {
+                detach(mut sea.seats[i], release)
+            }
+            Error(Storage)
+        },
+    }
+}
+
+// The committed row is the authority for the seat. Store gives each captain
+// one ship and only ever raises its generation.
+fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revision: u64) ->
+    Session {
     let index = ship_index(sea, vessel.ship)
     let ship = match index {
-        Some(i) => {
-            let current = sea.seats[i]
-            if current.owner != caller.subject || current.generation >= vessel.generation {
-                return Error(Stale)
-            }
-            current.ship
-        },
+        Some(i) => sea.seats[i].ship,
         None => restored(vessel, revision),
     }
     let (to, inbox): (Sender[Input], Receiver[Input]) = channel.new(8)
@@ -155,7 +185,7 @@ pub fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, r
     }
     latest.publish(session.snapshots, arc.new(snapshot(sea, vessel.ship, vessel.generation, 0, 0,
         image(sea))))
-    Ok(take session)
+    take session
 }
 
 fn same_formation(a: sailing.Formation, b: sailing.Formation) -> bool {

@@ -135,16 +135,25 @@ fn writer(env: Environment) -> Result[runner.client.Client, berths.Refusal] wait
 }
 
 fn persist(mut link: runner.client.Client, request: berths.Change) -> Result[(berths.Ownership,
-    u64), berths.Refusal] waits {
+    u64), world.Unsaved] waits {
     let entry = runner.client.transact_entry(code.describe(berths.change))
     let answer = runner.client.call(mut link, entry, clone(request), 3000)
     let Ok(take got) = take answer else {
-        return Error(Storage)
+        return Error(Unsettled)
     }
     match got.answer {
         Returned(Ok(record)) => Ok((clone(record), got.version)),
-        Returned(Error(problem)) => Error(problem),
-        _ => Error(Storage),
+        Returned(Error(problem)) => Error(Settled(problem)),
+        _ => Error(Unsettled),
+    }
+}
+
+fn berth(mut link: runner.client.Client, request: berths.Change) -> Result[(berths.Ownership, u64),
+    berths.Refusal] waits {
+    match persist(mut link, request) {
+        Ok(take saved) => Ok(take saved),
+        Error(Settled(problem)) => Error(problem),
+        Error(Unsettled) => Error(Storage),
     }
 }
 
@@ -196,21 +205,36 @@ fn open_seat(mut sea: world.Ocean, mut link: runner.client.Client, env: Environm
             let _ = list.remove(mut queue, 0)
         }
     }
-    let (vessel, revision) = persist(mut link, Attach(clone(caller.subject), clone(name), old ==
-        None))?
-    let session = world.attach(mut sea, caller, vessel, revision)?
-    if let Some(i) = old {
-        for p in 0u64 .. list.len(peers) {
-            if peers[p].ship == vessel.ship {
-                let retired = list.remove(mut peers, p)
-                let Connection(task: take worker, alive: take live, ..) = take retired
-                latest.publish(live, arc.new(false))
-                let _ = task.join(take worker)
-                break
+    let prior = match old {
+        Some(i) => Some(sea.seats[i].ship.hull.id),
+        None => None,
+    }
+    let opened = world.board(mut sea, caller, name, host.mono_ns(env.clock) + ATTACH_WINDOW_NS,
+        scoped fn(request: berths.Change) -> Result[(berths.Ownership, u64), world.Unsaved] waits {
+        persist(mut link, request)
+    })
+    // A renewed seat moves to a new Room, and a detached seat must lose its
+    // captain. Either way the old Room peer ends here.
+    if let (Some(i), Some(id)) = (old, prior) {
+        let ended = match view opened {
+            Ok(_) => true,
+            Error(_) => sea.seats[i].detached_until != None,
+        }
+        if ended {
+            for p in 0u64 .. list.len(peers) {
+                if peers[p].ship == id {
+                    let retired = list.remove(mut peers, p)
+                    let Connection(task: take worker, alive: take live, ..) = take retired
+                    latest.publish(live, arc.new(false))
+                    let _ = task.join(take worker)
+                    break
+                }
             }
         }
     }
-    let arg = berths.room_key(caller.subject, vessel.generation)
+    let session = opened?
+    let (ship, generation) = (session.ship, session.generation)
+    let arg = berths.room_key(caller.subject, generation)
     let alive = latest.new(arc.new(true))
     let dial = runner.room_client.Dial(tasks: env.tasks, budget: runner.client.worker_cost(
         SocketWorkers), net: env.net, address: env.address, clock: env.clock, random: env.random,
@@ -220,8 +244,8 @@ fn open_seat(mut sea: world.Ocean, mut link: runner.client.Client, env: Environm
     let worker = task.spawn(env.tasks, bytes 8388608, Peer(room: take dial, captain: clone(
         caller.subject), session: take session, alive: latest.handle(alive), errors: env.errors),
         pump)
-    list.push(mut peers, Connection(ship: vessel.ship, alive: take alive, task: take worker))
-    Ok(Opened(captain: clone(caller.subject), ship: vessel.ship, generation: vessel.generation))
+    list.push(mut peers, Connection(ship, alive: take alive, task: take worker))
+    Ok(Opened(captain: clone(caller.subject), ship, generation: generation))
 }
 
 pub fn run(take job: Job) waits {
@@ -250,10 +274,7 @@ pub fn run(take job: Job) waits {
                 let _ = task.join(take worker)
                 for s in 0u64 .. list.len(ocean.seats) {
                     if ocean.seats[s].ship.hull.id == id {
-                        ocean.seats[s].detached_until = Some(now + ATTACH_WINDOW_NS)
-                        ocean.seats[s].ship.helm.anchored = true
-                        ocean.seats[s].ship.hull.speed = 0
-                        ocean.seats[s].ship.following = None
+                        world.detach(mut ocean.seats[s], now + ATTACH_WINDOW_NS)
                         break
                     }
                 }
@@ -284,7 +305,7 @@ pub fn run(take job: Job) waits {
                     let result = world.access(mut ocean, access.captain, access.generation,
                         access.action, scoped fn(request: berths.Change) -> Result[(
                         berths.Ownership, u64), berths.Refusal] waits {
-                        persist(mut link, request)
+                        berth(mut link, request)
                     })
                     let _ = channel.try_send(reply, take result)
                 },
@@ -292,7 +313,7 @@ pub fn run(take job: Job) waits {
             }
             world.advance(mut ocean, scoped fn(request: berths.Change) -> Result[(berths.Ownership,
                 u64), berths.Refusal] waits {
-                persist(mut link, request)
+                berth(mut link, request)
             })
         }
     }

@@ -450,6 +450,22 @@ fn retire_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     Ok(())
 }
 
+fn subject_text(user: String) -> String {
+    match string.from_utf8(ocean.accounts.captain_subject(user)) {
+        Ok(take text) => take text,
+        Error(_) => string.from("boat/?"),
+    }
+}
+
+// One line names the captain by opaque subject and says why capture waits.
+fn waits_on(w: Worker, user: String, why: String) waits {
+    let mut text = string.from("capture for ")
+    string.push(mut text, subject_text(user))
+    string.push(mut text, " waits: ")
+    string.push(mut text, why)
+    note(w.errors, take text)
+}
+
 fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     binding: ocean.berths.Binding, grant: ocean.berths.Grant) -> Result[(), u16] waits {
     if now < binding.next_attempt || !has_scope(grant.scopes, "sandbox.read") || !has_scope(
@@ -470,48 +486,67 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
     let Some(target) = view binding.target else {
         return Error(409)
     }
-    let Target(take subject, owner, previous) = ledger(w.ledger, GetCapture(clone(user)))? else {
+    let Target(take subject, _, _) = ledger(w.ledger, GetCapture(clone(user)))? else {
         return Error(503)
     }
     let principal = ocean.agents.Principal(token: list.new(), captain: take subject,
         requests: channel.sender(w.requests))
-    let image = match ocean.agents.submit(principal, Observe(Some(owner.generation))) {
-        Ok(take snapshot) => take snapshot,
-        Error(problem) => {
-            note(w.errors, match problem {
-                Stale => "capture owner is not attached at the current generation",
-                Forbidden => "capture owner lookup was forbidden",
-                Occupied => "capture owner lookup was busy",
-                ConnectUnavailable => "capture owner lookup could not connect",
-                _ => "capture owner lookup failed",
-            })
-            return Error(409)
-        },
+    // A captain who is not sailing has nothing to pair with; the sandbox is left alone.
+    if let Error(problem) = ocean.agents.submit(principal, Observe(None)) {
+        waits_on(w, user, match problem {
+            Stale => "captain has no open seat",
+            Forbidden => "captain seat lookup was forbidden",
+            Occupied => "captain seat lookup was busy",
+            ConnectUnavailable => "captain seat lookup could not connect",
+            _ => "captain seat lookup failed",
+        })
+        return Ok(())
     }
     let (token, current) = access(p, w, user)?
     if current.epoch != grant.epoch {
         note(w.errors, "capture grant changed before provider verification")
         return Error(409)
     }
-    let Ok(observed) = boat_api.oauth.sandbox(p, token, binding.org, target) else {
-        return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS))
-    }
-    if !eligible(observed.state) {
-        return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS))
-    }
     match boat_api.oauth.desktop_ready(p, token, binding.org, target) {
         Ok(true) => {},
-        Ok(false) => return Ok(()),
-        Error(_) => return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS)),
+        Ok(false) => {
+            waits_on(w, user, "sandbox desktop is still starting")
+            return Ok(())
+        },
+        Error(_) => {
+            waits_on(w, user, "sandbox desktop check failed")
+            return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS))
+        },
     }
     let Some(command) = boat_bootstrap(w.origin, artifact, "", w.capture_ca, None) else {
         return Error(503)
     }
     let Ok(take ready) = boat_api.oauth.capture_digest(p, token, binding.org, target, command,
         artifact) else {
+        waits_on(w, user, "capture helper did not start in the sandbox")
         return advance(w, user, binding.intent, PauseCapture(now + TRANSPORT_RETRY_MS))
     }
     let mut digest = take ready
+    // The sandbox is ready. Read the stored row and the seat last, so the
+    // generation that is paired is the one the captain holds now.
+    let Target(_, owner, previous) = ledger(w.ledger, GetCapture(clone(user)))? else {
+        return Error(503)
+    }
+    let image = match ocean.agents.submit(principal, Observe(None)) {
+        Ok(take snapshot) => take snapshot,
+        Error(_) => {
+            waits_on(w, user, "captain left while the sandbox was prepared")
+            return Ok(())
+        },
+    }
+    if image.generation != owner.generation {
+        let mut why = string.from("stored generation ")
+        string.push_u64(mut why, owner.generation)
+        string.push(mut why, " differs from seat generation ")
+        string.push_u64(mut why, image.generation)
+        waits_on(w, user, take why)
+        return Ok(())
+    }
     if let Some(publication) = view previous {
         if publication.expires_at <= now + 60000 || publication.ship_generation !=
             image.generation || publication.grant_epoch != grant.epoch || publication.target !=
@@ -622,7 +657,9 @@ fn sweep(p: boat_api.oauth.Provider, w: Worker) waits {
     }
     for user in users {
         if let Error(code) = settle_user(p, w, user) {
-            let mut text = string.from("account step deferred ")
+            let mut text = string.from("account step for ")
+            string.push(mut text, subject_text(user))
+            string.push(mut text, " deferred ")
             string.push_u64(mut text, int.widen(code))
             note(w.errors, take text)
         }
