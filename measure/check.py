@@ -58,6 +58,7 @@ def main():
                 ocean.terminate()
             ocean.wait()
         services.callback(stop)
+        browser.wait_listener(ocean, 18004)
         services.enter_context(browser.start([str(ROOT / '.local/sfu')], tmp / 'sfu.log', r'^turn listening (\d+)$', keep=lambda _: False))
         port = services.enter_context(browser.start([str(ROOT / '.local/harbour')], evidence / 'harbour.log', r'^LISTEN 127\.0\.0\.1:(\d+)$'))
         driver = services.enter_context(browser.start([str(chrome / 'chromedriver'), '--port=0'], tmp / 'driver.log', r'started successfully on port (\d+)'))
@@ -139,7 +140,12 @@ def main():
         docs = evidence / 'device-caps.md'
         subprocess.run([sys.executable, HERE / 'report.py', private, '--output', docs], check=True)
         assert run not in docs.read_text()
-        (private / 'measure-references.json').write_text('["Visitor"]')
+        # Production provisions references read-only. Replace the test reference
+        # list as its owner, retaining those permissions on the new file.
+        with tempfile.NamedTemporaryFile(dir=private, delete=False) as refs:
+            os.fchmod(refs.fileno(), 0o400)
+            refs.write(b'["Visitor"]')
+        os.replace(refs.name, private / 'measure-references.json')
         subprocess.run([sys.executable, HERE / 'report.py', private, '--output', docs], check=True)
         assert run in docs.read_text()
         shutil.copyfile(files[0], evidence / files[0].name)

@@ -28,6 +28,17 @@ RELEASE = json.loads((VM / "manifest.json").read_text())
 BASE = f"/vm/assets/{RELEASE['release']}/"
 
 
+def wait_listener(process, port):
+    """Wait for the native listener of a service started by this fixture."""
+    while process.poll() is None:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return
+        except ConnectionRefusedError:
+            time.sleep(.05)
+    raise RuntimeError(f"Service exited before listening on {port} ({process.returncode})")
+
+
 @contextmanager
 def start(command, log, ready, *, cwd=ROOT, keep=None):
     with log.open("w", encoding="utf-8") as out, subprocess.Popen(

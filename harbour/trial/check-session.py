@@ -10,13 +10,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "vm"))
-from check import Chrome, start
+from check import Chrome, start, wait_listener
 
 
 @contextmanager
 def ocean(args):
     with subprocess.Popen([args.ocean], cwd=args.ocean_dir) as process:
         try:
+            wait_listener(process, 18004)
             yield
         finally:
             if process.poll() is None:
@@ -72,6 +73,8 @@ def open_captain(chrome, origin, name):
 def run_pair(a, b, origin, config):
     first = open_captain(a, origin, "north")
     second = open_captain(b, origin, "south")
+    motion = a.guest((ROOT / "sim" / "browser-motion.js").read_text())
+    print("60 and 120 Hz prediction, playout and reconciliation:", motion, flush=True)
     assert first["ship"] != second["ship"]
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"

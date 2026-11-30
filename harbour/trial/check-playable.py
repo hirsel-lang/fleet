@@ -181,7 +181,8 @@ def run(args, driver, origin, stack, profiles, route, browsers):
         c.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
                                             "params": {"source": OBSERVE}})
         c.go(origin)
-        c.evaluate("""document.querySelector('#tcp').checked=arguments[1];
+        c.evaluate("""document.querySelector('#sail-workload').value='glimmer';
+            document.querySelector('#tcp').checked=arguments[1];
             document.querySelector('#name').value=arguments[0]; document.querySelector('#join').requestSubmit()""",
                    name, route == "tcp")
         browsers.append((c, evidence))
