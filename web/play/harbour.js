@@ -12,7 +12,7 @@ const channel = 'BroadcastChannel' in window ? new BroadcastChannel('fleet-accou
 // Ocean link.
 let session = null, media = null, ship = null, generation = null, captain = '';
 let principal = null, openedSignedIn = false, opening = null;
-let helm, sent, course = null, trimRate = 0, busy = false, timer = 0;
+let helm, course = null, trimRate = 0, trimAt = 0, timer = 0;
 // The anchor as it was before your own desktop lashed the helm; restored when you return.
 let lashed = null;
 // Whether your own desktop can open, and why not: { ok, reason }.
@@ -105,7 +105,6 @@ async function enter() {
   el('captain').textContent = captain;
   el('name').value = captain;
   helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
-  sent = JSON.stringify(helm);
   sailingStatus();
   await tick();
   timer = setInterval(() => void tick().catch(error => status(error.message, 'bad')), 100);
@@ -187,7 +186,30 @@ view.onIntent(it => {
       else if (lashed != null) { helm.anchored = lashed; lashed = null; }
       break;
   }
+  steer();
 });
+
+// A changed helm reaches the prediction now and the wire within a frame.
+function steer() {
+  session?.steer(helm)?.catch(error => status(error.message, 'bad'));
+}
+
+// Course keeping and trim run on the frame clock; trim moves 2% per 100 ms.
+function driveHelm(frame, at) {
+  let own = null;
+  for (const s of frame.ships) if (s.isSelf) own = s;
+  if (!own) return;
+  if (course != null) {
+    const delta = Math.atan2(Math.sin(course - own.heading), Math.cos(course - own.heading));
+    helm.turn = Math.abs(delta) < .08 ? 0 : Math.sign(delta);
+  }
+  // The helm's sheet is a whole percent; the displayed trim is fractional.
+  if (trimRate && at - trimAt >= 100) {
+    trimAt = at;
+    helm.sheet = Math.max(0, Math.min(100, Math.round(helm.sheet < 0 ? own.trim * 100 : helm.sheet) + Math.sign(trimRate) * 2));
+  }
+  steer();
+}
 
 // Buoys mark navigable water between the fixed basalt islands on the chart.
 const routes = {
@@ -216,6 +238,7 @@ function waypoint(own) {
 
 function sampleFrame(at) {
   const frame = session?.snapshot(at);
+  if (frame && helm) driveHelm(frame, at);
   if (frame) {
     if (media) media.frame(frame);
     else for (const s of frame.ships) s.lod = s.isSelf ? 'near' : 'pennant';
@@ -227,12 +250,6 @@ async function tick() {
   const frame = session?.snapshot();
   if (!frame) return;
   const own = frame.ships.find(s => s.isSelf);
-  if (course != null) {
-    const delta = Math.atan2(Math.sin(course - own.heading), Math.cos(course - own.heading));
-    helm.turn = Math.abs(delta) < .08 ? 0 : Math.sign(delta);
-  }
-  // The helm's sheet is a whole percent; the displayed trim is fractional.
-  if (trimRate) helm.sheet = Math.max(0, Math.min(100, Math.round(helm.sheet < 0 ? own.trim * 100 : helm.sheet) + Math.sign(trimRate) * 2));
   view.applyAuthority(session.prediction.current);
   authority(frame);
   const hull = session.prediction.current.fleet.find(s => s.hull.id === ship)?.hull;
@@ -241,12 +258,6 @@ async function tick() {
     sheet: helm.sheet, course: course != null, desk, waypoint: waypoint(own),
   });
   fitDeck();
-  const next = JSON.stringify(helm);
-  if (!busy && !own.moored && next !== sent) {
-    busy = true;
-    try { await session.intent({ Steer: JSON.parse(next) }); sent = next; }
-    catch (error) { status(error.message, 'bad'); } finally { busy = false; }
-  }
 }
 
 // The card stops above whichever HUD piece sits below it (minimap, hotbar), at any width.

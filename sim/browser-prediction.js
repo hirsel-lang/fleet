@@ -7,7 +7,7 @@ async page => page.evaluate(async () => {
     hull: { id, x, z: 40000, heading: 0, speed: 6000 },
     helm, berth: null, following: null,
   });
-  const first = { seed: '8004', tick: '10', accepted: '0', generation: '1', ship: 1,
+  const first = { seed: '8004', tick: '10', processed: '0', accepted: '0', generation: '1', ship: 1,
     fleet: [ship(1, 40000), ship(2, 80000)],
     captains: [{ ship: 1, name: 'north', agent: false }, { ship: 2, name: 'south', agent: false }] };
   // Project the two Vee slots onto screen right for each compass quadrant.
@@ -46,7 +46,7 @@ async page => page.evaluate(async () => {
       !(later[1].x > atStart[1].x && later[1].x < 89)) {
     throw new Error('anchor replay or buffered peer interpolation lost the correction');
   }
-  view.correct({ ...next, tick: '40', accepted: '1' }, 1100);
+  view.correct({ ...next, tick: '40', processed: '1', accepted: '1' }, 1100);
   const released = view.frame(1250).ships[0];
   if (released.anchored || released.x <= 41) throw new Error('acknowledged anchor was replayed');
   return 'Predicted anchor, authoritative correction, replay, acknowledgement and peer interpolation passed';

@@ -95,7 +95,7 @@ export class HarbourSession {
     this.prediction.reset();
     if (!old) return;
     old.controller.abort();
-    old.pending?.reject(new Refused(409));
+    this.fail(old, new Refused(409));
     old.room?.leave();
     return old.place?.close();
   }
@@ -103,8 +103,13 @@ export class HarbourSession {
   async reconnect() {
     if (this.link?.opening) throw new Error('Already opening the harbour');
     await this.detach();
+    // `steers` are Steers not yet on the wire, at most two; `queue` holds other actions in order;
+    // `inflight` maps each sent sequence to its command; `discrete` is the non-Steer action
+    // on the wire, which holds back later sends so its own outcome stays exact. `frame` is the
+    // pending animation frame and `sent` says a command already left during this one.
     const link = { opening: true, csrf: this.csrf, controller: new AbortController(), sequence: 0n,
-      principal: this.principal };
+      principal: this.principal, steers: [], queue: [], inflight: new Map(), discrete: undefined,
+      frame: 0, sent: false, helm: undefined };
     this.link = link;
     const signal = link.controller.signal;
     try {
@@ -171,17 +176,19 @@ export class HarbourSession {
             this.refuse(link, new Refused(409, 'Denied'));
           } else {
             link.peer = undefined;
-            link.pending?.reject(new Refused(409));
+            this.fail(link, new Refused(409));
           }
         },
         onFull: reason => this.refuse(link, new Refused(undefined, reason.tag)),
-        onLost: () => link.pending?.reject(new Refused(undefined, 'Room messages lost')),
+        onLost: () => this.fail(link, new Refused(undefined, 'Room messages lost')),
       });
-      link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 250_000 });
+      // The floor covers one 10 Hz snapshot interval plus a little; the jitter estimate adds the rest.
+      link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 120_000 });
       if (this.readRoom(link)) opening.resolve();
       await opening.promise;
       if (link.refusal) throw link.refusal;
       link.rejectOpening = undefined;
+      link.helm = { ...this.prediction.self.helm };
       link.opening = false;
     } catch (error) {
       if (this.link === link) await this.detach();
@@ -193,7 +200,7 @@ export class HarbourSession {
     if (this.link !== link || link.refusal) return;
     link.refusal = error;
     link.rejectOpening?.(error);
-    link.pending?.reject(error);
+    this.fail(link, error);
     if (link.opening) void link.place?.close();
     else this.disconnected(link, error);
   }
@@ -215,11 +222,7 @@ export class HarbourSession {
       const frame = snapshot(state);
       if (state.processed > link.sequence) link.sequence = state.processed;
       this.prediction.correct(frame, arrived);
-      const pending = link.pending;
-      if (pending?.sequence === state.accepted) pending.resolve(frame);
-      else if (pending && state.processed >= pending.sequence) {
-        pending.reject(new Refused(422));
-      }
+      this.settle(link, state, frame);
       if (this.prediction.current === frame) this.onFrame?.(frame);
       return true;
     }
@@ -227,37 +230,114 @@ export class HarbourSession {
     return false;
   }
 
-  async intent(action) {
-    const link = this.link;
-    if (!link) throw new Refused(409);
-    const next = link.commands ? link.commands.then(() => this.sendIntent(link, action)) :
-      this.sendIntent(link, action);
-    const settled = next.catch(() => {});
-    link.commands = settled;
-    void settled.then(() => {
-      if (link.commands === settled) link.commands = undefined;
-    });
-    return next;
+  // The UI helm: a changed helm reaches the prediction now and the wire within a frame.
+  steer(helm) {
+    const link = this.link, last = link?.helm;
+    if (!link || link.opening || link.peer === undefined || this.prediction.self?.berth != null) return;
+    if (last && last.turn === helm.turn && last.sheet === helm.sheet && last.anchored === helm.anchored) return;
+    return this.intent({ Steer: helm });
   }
 
-  async sendIntent(link, action) {
-    if (!link || this.link !== link || link.peer === undefined) throw new Refused(409);
-    const { promise, resolve, reject } = Promise.withResolvers();
-    const sequence = ++link.sequence;
-    link.pending = { sequence, resolve, reject };
-    const timer = setTimeout(() => reject(new Refused(422)), 3000);
-    try {
-      if (action.Steer) this.prediction.helm(sequence, action.Steer);
-      link.room.send({ captain: link.ticket.captain, ship: link.ticket.ship,
-        generation: link.ticket.generation, sequence, action: actionValue(action) }, link.peer);
-      return await promise;
-    } catch (error) {
-      // Remove a prediction whose intent did not reach an accepted snapshot.
-      if (this.link === link) this.prediction.reject(sequence);
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      link.pending = undefined;
+  intent(action) {
+    const link = this.link;
+    if (!link || link.peer === undefined) return Promise.reject(new Refused(409));
+    if (action.Steer) {
+      const helm = { turn: action.Steer.turn, sheet: action.Steer.sheet, anchored: action.Steer.anchored };
+      link.helm = helm;
+      // One send per animation frame. The first change waits behind nothing; a later one in the
+      // same frame goes out on the next. A third unsent change replaces the second, so a tap
+      // shorter than a frame still reaches the wire and the backlog never grows.
+      let command = link.steers.length === 2 ? link.steers[1] : undefined;
+      if (command) command.action.value = helm;
+      else {
+        command = this.command(++link.sequence, { tag: 'Steer', value: helm });
+        link.steers.push(command);
+      }
+      this.prediction.helm(command.sequence, helm);
+      this.flush(link);
+      return command.promise;
+    }
+    const command = this.command(undefined, actionValue(action));
+    link.queue.push(command);
+    this.flush(link);
+    return command.promise;
+  }
+
+  command(sequence, action) {
+    return { sequence, action, timer: 0, ...Promise.withResolvers() };
+  }
+
+  flush(link) {
+    if (this.link !== link || link.peer === undefined || link.discrete) return;
+    if (link.sent) return this.nextFrame(link);
+    // Steers hold lower sequences than any queued action, so they leave first.
+    const steer = link.steers.shift();
+    if (steer) this.send(link, steer);
+    else {
+      const next = link.queue.shift();
+      if (!next) return;
+      next.sequence = ++link.sequence;
+      link.discrete = next;
+      this.send(link, next);
+    }
+    link.sent = true;
+    this.nextFrame(link);
+  }
+
+  nextFrame(link) {
+    link.frame ||= requestAnimationFrame(() => {
+      link.frame = 0;
+      link.sent = false;
+      this.flush(link);
+    });
+  }
+
+  send(link, command) {
+    link.inflight.set(command.sequence, command);
+    command.timer = setTimeout(() => {
+      if (link.inflight.get(command.sequence) !== command) return;
+      link.inflight.delete(command.sequence);
+      this.prediction.reject(command.sequence);
+      command.reject(new Refused(422));
+      if (link.discrete === command) {
+        link.discrete = undefined;
+        this.flush(link);
+      }
+    }, 3000);
+    link.room.send({ captain: link.ticket.captain, ship: link.ticket.ship,
+      generation: link.ticket.generation, sequence: command.sequence, action: command.action }, link.peer);
+  }
+
+  // A processed sequence is accepted when the accepted mark reaches it. A Steer under the mark
+  // was accepted or superseded; a discrete action is never sent behind another, so its answer is exact.
+  settle(link, state, frame) {
+    let released = false;
+    for (const [sequence, command] of link.inflight) {
+      if (sequence > state.processed) continue;
+      link.inflight.delete(sequence);
+      clearTimeout(command.timer);
+      if (sequence <= state.accepted) command.resolve(frame);
+      else command.reject(new Refused(422));
+      if (link.discrete === command) {
+        link.discrete = undefined;
+        released = true;
+      }
+    }
+    if (released) this.flush(link);
+  }
+
+  fail(link, error) {
+    cancelAnimationFrame(link.frame);
+    link.frame = 0;
+    const commands = [...link.inflight.values(), ...link.queue, ...link.steers];
+    link.inflight.clear();
+    link.queue = [];
+    link.steers = [];
+    link.discrete = undefined;
+    link.sent = false;
+    for (const command of commands) {
+      clearTimeout(command.timer);
+      command.reject(error);
     }
   }
 
@@ -266,7 +346,7 @@ export class HarbourSession {
     // Only the frame callback advances Room playout. Untimed reads serve the helm.
     const sample = at === undefined || link?.peer === undefined ? undefined :
       link.room.sample(link.peer, Math.floor(at * 1000));
-    return this.prediction.frame(at, sample);
+    return this.prediction.frame(at, sample, at !== undefined);
   }
 
   async media(admission, action, measure) {

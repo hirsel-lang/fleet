@@ -45,6 +45,9 @@ const ISLES = [
 // The lighthouse berths (sim/sailing.hirsel `mooring`) and the half-width of the square ocean.
 const MOORINGS = [[-1.676, -24.443], [-15.211, -19.206], [-23.409, -7.23], [-23.393, 7.283]];
 const OCEAN_HALF = 500;
+// Palette colours each pass reads: [uniform, palette key].
+const SKY_UNIFORMS = [['uZenith', 'zenith'], ['uMidSky', 'mid'], ['uHorizon', 'horizon'], ['uSunDir', 'sunDir'], ['uSunCol', 'sunCol'], ['uFog', 'fog']];
+const WATER_UNIFORMS = [['uDeep', 'deep'], ['uMid', 'midW'], ['uShoal', 'shoal'], ['uFoam', 'foam'], ['uSunDir', 'sunDir'], ['uSunCol', 'sunCol']];
 const renderIsles = ISLES.map(isle => ({ ...isle, z: -isle.z }));
 const renderMoorings = MOORINGS.map(([east, north]) => [east, -north]);
 // The lighthouse, quay and islets, built once: the renderer draws it and the minimap bakes its
@@ -156,31 +159,31 @@ export function createHarbourView(canvas, opts = {}) {
   gl.bindVertexArray(null);
 
   // ---- sail textures: one array layer per live sail ----
+  // One level with LINEAR filtering: a mip chain would be rebuilt over every layer on each upload.
   let sailTex;
   let layerCount = 0;
   const freeLayers = [];
-  const levels = Math.floor(Math.log2(Math.max(LAYER_W, LAYER_H))) + 1;
-  const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
   const zeros = new Uint8Array(LAYER_W * LAYER_H * 4);
   function reserveSailLayers(count) {
     if (count <= layerCount) return;
     if (sailTex) gl.deleteTexture(sailTex);
     sailTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, LAYER_W, LAYER_H, count);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, LAYER_W, LAYER_H, count);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
     for (let i = count - 1; i >= layerCount; i--) freeLayers.push(i);
     layerCount = count;
     for (const e of sails.values()) { e.dirty = true; e.last = -Infinity; }
   }
-  const staging = document.createElement('canvas');
-  staging.width = LAYER_W;
-  staging.height = LAYER_H;
-  const stagingCtx = staging.getContext('2d', { alpha: false });
+  // A source of another size goes to a scratch texture, then the GPU scales it into its layer.
+  const scratchTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, scratchTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const scratchFbo = gl.createFramebuffer(), layerFbo = gl.createFramebuffer();
   const sails = new Map(); // shipId -> { source, layer, stale, ageMs, ageAt, last, dirty, w, h }
 
   reserveSailLayers(1);
@@ -188,20 +191,21 @@ export function createHarbourView(canvas, opts = {}) {
   function clearLayer(layer) {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    for (let l = 0, w = LAYER_W, h = LAYER_H; l < levels; l++, w = Math.max(1, w >> 1), h = Math.max(1, h >> 1)) {
-      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, l, 0, 0, layer, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, zeros.subarray(0, w * h * 4));
-    }
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, LAYER_W, LAYER_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, zeros);
   }
-  const srcSize = (s) => [s.videoWidth || s.width || 0, s.videoHeight || s.height || 0];
-  const srcReady = (s) => (s instanceof HTMLVideoElement ? s.readyState >= 2 : srcSize(s)[0] > 0);
+  const srcReady = (s) => (s instanceof HTMLVideoElement ? s.readyState >= 2 : (s.width || 0) > 0);
 
   // ---- world state ----
   const ships = new Map();
   let wind = { dir: 0, speed: 6 };
   let timeOfDay = 0;
-  let lastFrameAt;
+  let lastFrameAt, frameStamp = 0;
   const intentCbs = new Set(), focusCbs = new Set();
   const emit = (it) => { for (const cb of intentCbs) cb(it); };
+
+  function selfShip() {
+    for (const st of ships.values()) if (st.data.isSelf) return st;
+  }
 
   function shipState(s) {
     let st = ships.get(s.id);
@@ -222,10 +226,10 @@ export function createHarbourView(canvas, opts = {}) {
     lastFrameAt = now;
     if (frame.wind) wind = frame.wind;
     if (typeof frame.timeOfDay === 'number') timeOfDay = frame.timeOfDay;
-    const seen = new Set();
+    const stamp = ++frameStamp;
     for (const s of frame.ships || []) {
       const st = shipState(s);
-      seen.add(s.id);
+      st.stamp = stamp;
       if (dt > 0) {
         const vx = (s.x - st.x) / dt, vz = (s.z - st.z) / dt;
         if (Math.hypot(vx, vz) < 40) {
@@ -239,7 +243,7 @@ export function createHarbourView(canvas, opts = {}) {
       st.heading = s.heading;
       st.data = s;
     }
-    for (const id of [...ships.keys()]) if (!seen.has(id)) ships.delete(id);
+    for (const [id, st] of ships) if (st.stamp !== stamp) ships.delete(id);
     audio.view(frame);
   }
 
@@ -272,31 +276,47 @@ export function createHarbourView(canvas, opts = {}) {
     if (e.stale) e.dirty = true;
   }
 
+  // At most one sail per frame: the most overdue one.
   function uploadSails(now) {
-    let any = false;
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+    let next = null;
     for (const e of sails.values()) {
       if (e.layer < 0 || !srcReady(e.source)) continue;
       const due = e.stale ? e.dirty : now - e.last >= 1000 / sailFps - 2 && (e.dirty || !(e.source instanceof HTMLVideoElement));
-      if (!due) continue;
-      const [w, h] = srcSize(e.source);
-      e.w = w; e.h = h;
-      let src = e.source;
-      if (w !== LAYER_W || h !== LAYER_H) {
-        stagingCtx.drawImage(e.source, 0, 0, LAYER_W, LAYER_H);
-        src = staging;
-      }
-      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, e.layer, LAYER_W, LAYER_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, src);
-      e.last = now;
-      e.dirty = false;
-      any = true;
+      if (due && (!next || e.last < next.last)) next = e;
     }
-    if (any) gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    if (!next) return;
+    const src = next.source, w = src.videoWidth || src.width || 0, h = src.videoHeight || src.height || 0;
+    next.w = w; next.h = h;
+    if (w === LAYER_W && h === LAYER_H) {
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, next.layer, LAYER_W, LAYER_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, scratchTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, scratchFbo);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, scratchTex, 0);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, layerFbo);
+      gl.framebufferTextureLayer(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, sailTex, 0, next.layer);
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, LAYER_W, LAYER_H, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+    next.last = now;
+    next.dirty = false;
   }
 
   // ---- waves on the CPU, matching WATER_VS ----
+  const dirs = WAVES.map(([, amp, len]) => [0, 0, amp, len]);
+  const waveU = new Float32Array(WAVES.length * 4);
   function waveDirs() {
-    return WAVES.map(([off, amp, len]) => [Math.sin(wind.dir + off), Math.cos(wind.dir + off), amp, len]);
+    for (let i = 0; i < WAVES.length; i++) {
+      const off = WAVES[i][0], d = dirs[i];
+      d[0] = waveU[4 * i] = Math.sin(wind.dir + off);
+      d[1] = waveU[4 * i + 1] = Math.cos(wind.dir + off);
+      waveU[4 * i + 2] = d[2];
+      waveU[4 * i + 3] = d[3];
+    }
+    return dirs;
   }
   function waveHeight(dirs, x, z, t, cam) {
     const fade = 1 - smooth(clamp((Math.hypot(x - cam[0], z - cam[2]) - 140) / 240, 0, 1));
@@ -379,7 +399,7 @@ export function createHarbourView(canvas, opts = {}) {
   }
 
   function updateCamera(dt, now) {
-    const self = [...ships.values()].find((s) => s.data.isSelf);
+    const self = selfShip();
     let want;
     if (self) want = chasePose(self, now);
     else {
@@ -452,7 +472,7 @@ export function createHarbourView(canvas, opts = {}) {
     view: {
       pick, seaPoint, enterFocus, exitFocus,
       entering: () => F.mode === 'entering',
-      self: () => [...ships.values()].find((s) => s.data.isSelf) || null,
+      self: () => selfShip() || null,
     },
   });
   const octx = controls.overlay.getContext('2d');
@@ -469,7 +489,7 @@ export function createHarbourView(canvas, opts = {}) {
     audio: audio.controls,
     minimap: minimap.controls,
     graphics: { apply: applyQuality },
-    captain: () => [...ships.values()].find((s) => s.data.isSelf)?.data.owner ?? null,
+    captain: () => selfShip()?.data.owner ?? null,
     blocked: () => controls.spyglass || F.id != null,
   });
 
@@ -518,6 +538,12 @@ export function createHarbourView(canvas, opts = {}) {
 
   const nearArr = new Float32Array(MAX_SHIPS * INST), farArr = new Float32Array(MAX_SHIPS * INST), sailArr = new Float32Array(MAX_SHIPS * INST);
   const cloudArr = new Float32Array(clouds.length * INST);
+  // Clouds keep their height, yaw, scale and white tint; each frame moves x and z.
+  clouds.forEach((c, i) => cloudArr.set([0, c[1], 0, c[3], 0, 0, 0, c[7], 1, 1, 1], i * INST));
+  const list = [], byDist = [];
+  // Cel draw lists in outline order: harbour, near ships, far ships, clouds.
+  const drawMeshes = [harbourMesh, shipNear, shipFar, cloudMesh], drawCounts = [1, 0, 0, clouds.length];
+  const nearer = (a, b) => a.dist - b.dist;
   const shipU = new Float32Array(WATER_SHIPS * 4);
   const isleU = new Float32Array(12 * 4);
   renderIsles.forEach((s, i) => isleU.set([s.x, s.z, s.r, 0], i * 4));
@@ -578,28 +604,33 @@ export function createHarbourView(canvas, opts = {}) {
 
     // Instances.
     let nn = 0, nf = 0, ns = 0;
-    const list = [...ships.values()];
+    list.length = 0;
+    for (const st of ships.values()) list.push(st);
     for (const st of list) {
       const tier = tierOf(st);
       const lamp = lampOf(st);
-      const base = [st.x, st.y, st.z, st.heading, st.roll, st.pitch, st.pose, 1, ...st.hue, st.luff, st.awa, st.wstr, 0, 0, ...lamp, st.swing];
-      if (tier <= 1) nearArr.set(base, INST * nn++);
-      else farArr.set(base, INST * nf++);
+      const near = tier <= 1, arr = near ? nearArr : farArr, o = INST * (near ? nn++ : nf++);
+      arr[o] = st.x; arr[o + 1] = st.y; arr[o + 2] = st.z; arr[o + 3] = st.heading;
+      arr[o + 4] = st.roll; arr[o + 5] = st.pitch; arr[o + 6] = st.pose; arr[o + 7] = 1;
+      arr[o + 8] = st.hue[0]; arr[o + 9] = st.hue[1]; arr[o + 10] = st.hue[2]; arr[o + 11] = st.luff;
+      arr[o + 12] = st.awa; arr[o + 13] = st.wstr; arr[o + 14] = 0; arr[o + 15] = 0;
+      arr[o + 16] = lamp[0]; arr[o + 17] = lamp[1]; arr[o + 18] = lamp[2]; arr[o + 19] = st.swing;
       const e = sails.get(st.id);
       const live = e && e.layer >= 0 && e.w;
-      sailArr.set([
-        st.x, st.y, st.z, st.heading, st.roll, st.pitch, 0, 1,
-        live ? e.layer : -1, st.billow, st.luff, tier,
-        e && e.stale ? 1 : 0, st.pattern, live ? e.w / e.h : 4 / 3, st.swing,
-        ...st.hue, 0,
-      ], INST * ns++);
+      const q = INST * ns++;
+      sailArr[q] = st.x; sailArr[q + 1] = st.y; sailArr[q + 2] = st.z; sailArr[q + 3] = st.heading;
+      sailArr[q + 4] = st.roll; sailArr[q + 5] = st.pitch; sailArr[q + 6] = 0; sailArr[q + 7] = 1;
+      sailArr[q + 8] = live ? e.layer : -1; sailArr[q + 9] = st.billow; sailArr[q + 10] = st.luff; sailArr[q + 11] = tier;
+      sailArr[q + 12] = e && e.stale ? 1 : 0; sailArr[q + 13] = st.pattern; sailArr[q + 14] = live ? e.w / e.h : 4 / 3;
+      sailArr[q + 15] = st.swing;
+      sailArr[q + 16] = st.hue[0]; sailArr[q + 17] = st.hue[1]; sailArr[q + 18] = st.hue[2]; sailArr[q + 19] = 0;
     }
-    clouds.forEach((c, i) => {
-      const drift = ((now / 1000) * 1.2 * motion) % 1400;
-      const x = ((c[0] + Math.sin(wind.dir) * drift + 700) % 1400 + 1400) % 1400 - 700;
-      const z = ((c[2] + Math.cos(wind.dir) * drift + 700) % 1400 + 1400) % 1400 - 700;
-      cloudArr.set([x, c[1], z, c[3], 0, 0, 0, c[7], 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], i * INST);
-    });
+    const drift = ((now / 1000) * 1.2 * motion) % 1400;
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i], o = i * INST;
+      cloudArr[o] = ((c[0] + Math.sin(wind.dir) * drift + 700) % 1400 + 1400) % 1400 - 700;
+      cloudArr[o + 2] = ((c[2] + Math.cos(wind.dir) * drift + 700) % 1400 + 1400) % 1400 - 700;
+    }
 
     gl.viewport(0, 0, W, H);
     gl.clearColor(...pal.fog, 1);
@@ -611,7 +642,7 @@ export function createHarbourView(canvas, opts = {}) {
     gl.useProgram(skyP.p);
     gl.uniformMatrix4fv(skyP.u.uInvVP, false, cam.inv);
     gl.uniform3fv(skyP.u.uCamPos, cam.eye);
-    for (const [k, v] of [['uZenith', pal.zenith], ['uMidSky', pal.mid], ['uHorizon', pal.horizon], ['uSunDir', pal.sunDir], ['uSunCol', pal.sunCol], ['uFog', pal.fog]]) gl.uniform3fv(skyP.u[k], v);
+    for (const [k, v] of SKY_UNIFORMS) gl.uniform3fv(skyP.u[k], pal[v]);
     gl.uniform1f(skyP.u.uSunSize, pal.sunSize);
     gl.bindVertexArray(null);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -630,11 +661,13 @@ export function createHarbourView(canvas, opts = {}) {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, farArr, 0, nf * INST);
     gl.bindBuffer(gl.ARRAY_BUFFER, cloudBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, cloudArr);
-    const draws = [[harbourMesh, 1], [shipNear, nn], [shipFar, nf], [cloudMesh, clouds.length]];
-    for (const pass of [0, 1]) {
+    drawCounts[1] = nn;
+    drawCounts[2] = nf;
+    for (let pass = 0; pass < 2; pass++) {
       gl.cullFace(pass ? gl.FRONT : gl.BACK);
       gl.uniform1f(celP.u.uOutline, pass ? 1 : 0);
-      for (const [m, n] of pass ? draws.slice(0, quality.outlined) : draws) {
+      for (let d = 0, end = pass ? quality.outlined : drawMeshes.length; d < end; d++) {
+        const m = drawMeshes[d], n = drawCounts[d];
         if (!n) continue;
         gl.bindVertexArray(m.vao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, m.count, n);
@@ -649,15 +682,22 @@ export function createHarbourView(canvas, opts = {}) {
     const R = 900;
     gl.uniform2f(u.uCenter, Math.round(cam.eye[0] / 16) * 16, Math.round(cam.eye[2] / 16) * 16);
     gl.uniform1f(u.uRadius, R);
-    gl.uniform4fv(u.uWaves, dirs.flat());
+    gl.uniform4fv(u.uWaves, waveU);
     gl.uniform1f(u.uWaveScale, motion);
-    for (const [k, v] of [['uDeep', pal.deep], ['uMid', pal.midW], ['uShoal', pal.shoal], ['uFoam', pal.foam], ['uSunDir', pal.sunDir], ['uSunCol', pal.sunCol]]) gl.uniform3fv(u[k], v);
+    for (const [k, v] of WATER_UNIFORMS) gl.uniform3fv(u[k], pal[v]);
     gl.uniform1f(u.uGolden, pal.golden);
     gl.uniform2f(u.uWindDir, Math.sin(wind.dir), Math.cos(wind.dir));
-    const byDist = list.map((s) => [Math.hypot(s.x - cam.eye[0], s.z - cam.eye[2]), s]).sort((a, b) => a[0] - b[0]).slice(0, quality.waterShips);
-    byDist.forEach(([, s], i) => shipU.set([s.x, s.z, s.heading, s.data.moored || s.data.anchored ? 0 : Math.hypot(s.vx, s.vz)], i * 4));
+    byDist.length = 0;
+    for (const s of list) { s.dist = Math.hypot(s.x - cam.eye[0], s.z - cam.eye[2]); byDist.push(s); }
+    byDist.sort(nearer);
+    const wet = Math.min(byDist.length, quality.waterShips);
+    for (let i = 0; i < wet; i++) {
+      const s = byDist[i];
+      shipU[4 * i] = s.x; shipU[4 * i + 1] = s.z; shipU[4 * i + 2] = s.heading;
+      shipU[4 * i + 3] = s.data.moored || s.data.anchored ? 0 : Math.hypot(s.vx, s.vz);
+    }
     gl.uniform4fv(u.uShips, shipU);
-    gl.uniform1i(u.uShipCount, byDist.length);
+    gl.uniform1i(u.uShipCount, wet);
     gl.uniform4fv(u.uIsles, isleU);
     gl.uniform1i(u.uIsleCount, ISLES.length);
     gl.disable(gl.CULL_FACE);
