@@ -57,7 +57,6 @@ export function createHarbourView(canvas, opts = {}) {
   const root = opts.hudRoot || canvas.parentElement;
   if (getComputedStyle(root).position === 'static') root.style.position = 'relative';
   const reducedMotion = opts.reducedMotion ?? matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const touch = opts.touch ?? matchMedia('(pointer: coarse)').matches;
   const sailFps = opts.sailFps ?? 15;
   const motion = reducedMotion ? 0.25 : 1;
 
@@ -321,6 +320,7 @@ export function createHarbourView(canvas, opts = {}) {
     F.id = id;
     F.t = 0;
     F.camFrom = { eye: cam.eye.slice(), at: cam.at.slice(), fov: cam.fov };
+    controls.releaseHelm();
     const st = ships.get(id);
     if (st.data.isSelf) emit({ kind: 'lash', on: true });
     for (const cb of focusCbs) cb({ shipId: id, focused: true, reason });
@@ -447,16 +447,18 @@ export function createHarbourView(canvas, opts = {}) {
   }
 
   const controls = createControls({
-    canvas, root, emit, touch, reducedMotion,
+    canvas, root, emit, reducedMotion,
+    horn: () => audio.controls.horn(),
     view: {
       pick, seaPoint, enterFocus, exitFocus,
+      entering: () => F.mode === 'entering',
       self: () => [...ships.values()].find((s) => s.data.isSelf) || null,
     },
   });
   const octx = controls.overlay.getContext('2d');
   const audio = createAudio({ root });
   const minimap = createMinimap({
-    root, isles: renderIsles, moorings: renderMoorings, land: HARBOUR_MESH, bound: OCEAN_HALF, touch,
+    root, isles: renderIsles, moorings: renderMoorings, land: HARBOUR_MESH, bound: OCEAN_HALF,
     ships: () => ships.values(),
     wind: () => wind,
     camera: () => cam,
@@ -711,6 +713,8 @@ export function createHarbourView(canvas, opts = {}) {
         access: access.get(F.id),
       });
     }
+    const self = list.find((st) => st.data.isSelf);
+    if (self) controls.nav({ heading: self.heading, vx: self.vx, vz: self.vz, wind });
     minimap.tick(now);
     onFrame?.(performance.now() - t0);
   }
@@ -774,6 +778,10 @@ export function createHarbourView(canvas, opts = {}) {
     setSailAccess(shipId, value) { if (value) access.set(shipId, value); else access.delete(shipId); },
     get focused() { return F.mode === 'focused' || F.mode === 'entering' ? F.id : null; },
     focusExtra: controls.focusExtra,
+    // The hotbar's overflow menu: the page adds its own rows (the charted route).
+    hotbarMenu: controls.hotbarMenu,
+    // { anchored, moored, canMoor, sheet, course, desk: { ok, reason }, waypoint } for the hotbar.
+    setHelm: (state) => controls.setHelm(state),
     reserveSailLayers,
     requestedSailLayer(id) {
       if (F.id === id || spyTarget === id) return 2;

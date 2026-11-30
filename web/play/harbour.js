@@ -13,6 +13,10 @@ const channel = 'BroadcastChannel' in window ? new BroadcastChannel('fleet-accou
 let session = null, media = null, ship = null, generation = null, captain = '';
 let principal = null, openedSignedIn = false, opening = null;
 let helm, sent, course = null, trimRate = 0, busy = false, timer = 0;
+// The anchor as it was before your own desktop lashed the helm; restored when you return.
+let lashed = null;
+// Whether your own desktop can open, and why not: { ok, reason }.
+let desk = { ok: false, reason: 'Sign in with boat' };
 let pendingName = null, retryTimer = 0, backoff = 1000;
 // Desktop authority.
 let input = null, ownLive = false, takeBack = null, lastAction = null, options = null, optionsOrg = null, pollTimer = 0;
@@ -147,21 +151,20 @@ el('rejoin').onclick = () => openMedia().catch(error => { el('media-state').text
 
 // ---------------------------------------------------------------- helm
 
-el('moor').onclick = async () => {
+async function moor() {
   try {
     const hull = session.prediction.current.fleet.find(s => s.hull.id === ship).hull;
-    const limits = { steps: 1000000n, bytes: 1048576n };
-    for (let ring = 0; ring < 4; ring++) {
-      if (session.prediction.compute.sailing.can_moor(hull, ring, limits).value) {
-        await session.intent({ Moor: ring });
-        return;
-      }
-    }
-    status('Approach a free lighthouse ring and drop anchor to moor.');
+    const ring = mooringRing(hull);
+    if (ring == null) status('Reach a free lighthouse ring to moor.');
+    else await session.intent({ Moor: ring });
   } catch (error) { status(error.message, 'bad'); }
-};
-el('cast').onclick = () => session?.intent('CastOff').catch(error => status(error.message, 'bad'));
-el('anchor').onclick = () => { if (helm) helm.anchored = !helm.anchored; };
+}
+const LIMITS = { steps: 1000000n, bytes: 1048576n };
+function mooringRing(hull) {
+  for (let ring = 0; ring < 4; ring++)
+    if (session.prediction.compute.sailing.can_moor(hull, ring, LIMITS).value) return ring;
+  return null;
+}
 
 view.onIntent(it => {
   if (it.kind.startsWith('sail-')) {
@@ -172,10 +175,17 @@ view.onIntent(it => {
   switch (it.kind) {
     case 'helm': course = null; helm.turn = -Math.sign(it.steer); break;
     case 'trim': trimRate = it.rate; break;
-    case 'trim-set': helm.sheet = Math.round(it.value * 100); break;
+    case 'trim-auto': trimRate = 0; helm.sheet = -1; break;
     case 'anchor': helm.anchored = !helm.anchored; break;
-    case 'lash': if (it.on) { helm.anchored = true; helm.turn = 0; course = null; } break;
+    case 'moor': void moor(); break;
+    case 'cast-off': session.intent('CastOff').catch(error => status(error.message, 'bad')); break;
     case 'course': course = it.heading; helm.anchored = false; break;
+    case 'course-cancel': course = null; helm.turn = 0; break;
+    // Your own desktop holds the ship still while you work; returning restores the anchor.
+    case 'lash':
+      if (it.on) { lashed = helm.anchored; helm.anchored = true; helm.turn = 0; course = null; trimRate = 0; }
+      else if (lashed != null) { helm.anchored = lashed; lashed = null; }
+      break;
   }
 });
 
@@ -185,16 +195,23 @@ const routes = {
   north: [[-45, 38, 'Basalt channel'], [-22, 105, 'North reach'], [66, 137, 'Outer islets']],
   east: [[-30, -34, 'Quay approach'], [48, -64, 'Copper passage'], [114, -34, 'East reach']],
 };
+// The charted route lives in the hotbar's overflow menu.
+const route = document.createElement('select');
+route.id = 'route';
+route.append(new Option('Lighthouse berth', 'home'), new Option('Northern islets', 'north'), new Option('Eastern passage', 'east'));
+const routeLabel = document.createElement('label');
+routeLabel.append('Charted route', route);
+view.hotbarMenu.append(routeLabel);
 let leg = 0;
-el('route').onchange = () => { leg = 0; };
-function showWaypoint(own) {
-  const route = routes[el('route').value];
-  const [x, north, name] = route[leg];
+route.onchange = () => { leg = 0; };
+function waypoint(own) {
+  const legs = routes[route.value];
+  const [x, north, name] = legs[leg];
   const z = -north;
   const distance = Math.hypot(x - own.x, z - own.z);
-  if (distance < 5 && leg + 1 < route.length) leg++;
+  if (distance < 5 && leg + 1 < legs.length) leg++;
   const bearing = Math.round((Math.atan2(x - own.x, own.z - z) * 180 / Math.PI + 360) % 360);
-  el('waypoint').textContent = distance < 5 ? name + ' reached' : `${name} · ${bearing}° · ${Math.round(distance)} m`;
+  return distance < 5 ? name + ' reached' : `${name} · ${bearing}° · ${Math.round(distance)} m`;
 }
 
 function sampleFrame(at) {
@@ -210,7 +227,6 @@ async function tick() {
   const frame = session?.snapshot();
   if (!frame) return;
   const own = frame.ships.find(s => s.isSelf);
-  showWaypoint(own);
   if (course != null) {
     const delta = Math.atan2(Math.sin(course - own.heading), Math.cos(course - own.heading));
     helm.turn = Math.abs(delta) < .08 ? 0 : Math.sign(delta);
@@ -218,10 +234,12 @@ async function tick() {
   // The helm's sheet is a whole percent; the displayed trim is fractional.
   if (trimRate) helm.sheet = Math.max(0, Math.min(100, Math.round(helm.sheet < 0 ? own.trim * 100 : helm.sheet) + Math.sign(trimRate) * 2));
   view.applyAuthority(session.prediction.current);
-  el('anchor').textContent = helm.anchored ? 'Weigh anchor' : 'Drop anchor';
-  el('position').textContent = own.moored ? 'Moored' : (own.anchored ? 'Anchored' : 'Under sail') +
-    ' · ' + own.x.toFixed(0) + ', ' + (-own.z).toFixed(0) + ' m';
   authority(frame);
+  const hull = session.prediction.current.fleet.find(s => s.hull.id === ship)?.hull;
+  view.setHelm({
+    anchored: helm.anchored, moored: own.moored, canMoor: !own.moored && !!hull && mooringRing(hull) != null,
+    sheet: helm.sheet, course: course != null, desk, waypoint: waypoint(own),
+  });
   fitDeck();
   const next = JSON.stringify(helm);
   if (!busy && !own.moored && next !== sent) {
@@ -231,12 +249,12 @@ async function tick() {
   }
 }
 
-// The card stops above whichever HUD piece sits below it (minimap, touch helm), at any width.
+// The card stops above whichever HUD piece sits below it (minimap, hotbar), at any width.
 function fitDeck() {
   const deck = el('deck');
   const box = deck.getBoundingClientRect();
   let floor = innerHeight - 16;
-  for (const node of document.querySelectorAll('.mm-root, .hv-touch')) {
+  for (const node of document.querySelectorAll('.mm-root, .hv-hotbar')) {
     if (node.hidden || node.closest('[hidden]')) continue;
     const r = node.getBoundingClientRect();
     if (r.height && r.left < box.right && r.right > box.left && r.top > box.top) floor = Math.min(floor, r.top - 12);
@@ -278,6 +296,8 @@ function authority(frame) {
   if (st.signedIn && mine.live !== ownLive) { ownLive = mine.live; void refreshAccount(); }
   const ownerLive = st.signedIn && mine.live;
   const ownerHolds = ownerLive && (mine.controller == null || mine.controller === ship);
+  desk = !st.signedIn ? { ok: false, reason: 'Sign in with boat' } : ownerLive ? { ok: true } :
+    { ok: false, reason: 'Attach or create a desktop from the ship’s desk' };
   view.setSailAccess(ship, { canType: ownerHolds, empty: !st.signedIn ?
     'Sign in with boat to bring a desktop onto this sail.' : ownerLive ? 'Waiting for your desktop’s first frame…' :
       'Attach or create a desktop from the ship’s desk.' });

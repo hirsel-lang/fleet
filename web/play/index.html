@@ -4,7 +4,7 @@
 <title>Fleet · Ocean</title><link rel="stylesheet" href="./harbour.css"></head>
 <body>
 <main id="harbour">
-<canvas id="water" aria-label="The ocean. Steer with A and D or the arrow keys, trim with W and S, Space anchors, Enter opens your sail."></canvas>
+<canvas id="water"></canvas>
 
 <section id="deck" class="deck" aria-label="Your ship">
   <div class="deck-top">
@@ -91,20 +91,6 @@
       <h2 id="nearby-h">Desktops nearby</h2>
       <div id="nearby-list" class="stack"></div>
     </section>
-
-    <details class="panel fold" id="helm-panel">
-      <summary><h2 id="helm-h">Helm</h2><span id="position" class="meta"></span></summary>
-      <div class="stack">
-        <div class="helm-row"><button id="moor" class="secondary" type="button">Moor</button>
-          <button id="cast" class="secondary" type="button">Cast off</button>
-          <button id="anchor" class="secondary" type="button">Drop anchor</button></div>
-        <label for="route">Charted route</label>
-        <select id="route"><option value="home">Lighthouse berth</option><option value="north">Northern islets</option>
-          <option value="east">Eastern passage</option></select>
-        <p id="waypoint" class="meta"></p>
-        <p class="hint">A/D steer. W/S trim. Space anchors. Enter opens your sail. Press Shift twice to return to the helm.</p>
-      </div>
-    </details>
 
     <details class="panel fold" id="link-panel">
       <summary><h2 id="link-h">Connection</h2><span id="media-state" class="meta" role="status"></span></summary>

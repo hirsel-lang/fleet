@@ -1,0 +1,86 @@
+/* The hotbar: bottom centre on every device. Tokens come from controls.css (.hv-root). */
+.hv-hotbar{position:absolute;left:50%;bottom:max(12px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:6;
+  box-sizing:border-box;max-width:calc(100% - 32px);display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
+.hb-card{pointer-events:auto;display:flex;flex-direction:column;max-width:100%;background:var(--hv-panel);border:1px solid var(--hv-line);
+  border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.32);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);overflow:hidden}
+.hv-hotbar [hidden]{display:none!important}
+
+/* Status strip. */
+.hb-strip{display:flex;align-items:center;gap:6px 16px;flex-wrap:wrap;justify-content:center;padding:6px 12px;
+  border-bottom:1px solid var(--hv-line);font-size:13px;color:var(--hv-dim);white-space:nowrap}
+.hb-state{font-weight:750;letter-spacing:.06em;font-size:12px;color:var(--hv-live)}
+.hb-state[data-state="anchored"]{color:var(--hv-accent)}
+.hb-state[data-state="moored"]{color:#9CC8FF}
+.hb-state[data-state="at-desk"]{color:var(--hv-text)}
+.hb-num{font-variant-numeric:tabular-nums;color:var(--hv-text)}
+.hb-num.stale{color:var(--hv-stale)}
+.hb-wind{color:var(--hv-dim)}
+.hb-way{overflow:hidden;text-overflow:ellipsis;max-width:22em}
+.hb-who b{color:var(--hv-accent)}
+.hb-course{display:inline-flex;align-items:center;gap:4px;padding:0 0 0 8px;border-radius:999px;background:rgba(255,216,74,.14);color:var(--hv-accent)}
+.hb-x{min-height:26px;min-width:26px;padding:0;border:0;border-radius:50%;background:transparent;color:inherit;cursor:pointer}
+.hb-x:hover{background:rgba(255,216,74,.2)}
+
+/* Slots. */
+.hb-row{display:flex;align-items:stretch;justify-content:center}
+.hb-slot{position:relative;flex:1 1 0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  min-width:64px;min-height:64px;padding:6px 4px;margin:0;border:0;border-left:1px solid var(--hv-line);border-radius:0;
+  background:transparent;color:var(--hv-text);cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;
+  -webkit-touch-callout:none;font:inherit}
+.hb-row>.hb-slot:first-child{border-left:0}
+.hb-slot.hb-gap{border-left:3px double var(--hv-line)}
+.hb-slot:hover{background:rgba(244,251,255,.07)}
+.hb-slot.down,.hb-slot.held,.hb-slot:active{background:rgba(244,251,255,.16)}
+.hb-slot:focus-visible{outline:3px solid var(--hv-accent);outline-offset:-3px}
+.hb-icon{font-size:20px;line-height:1}
+.hb-label{font-size:12.5px;font-weight:650;white-space:nowrap}
+.hb-key{font:600 10.5px/1 ui-monospace,monospace;color:var(--hv-dim);white-space:nowrap}
+.hb-slot.on{background:var(--hv-accent);color:var(--hv-ink)}
+.hb-slot.on .hb-key{color:rgba(14,22,48,.7)}
+.hb-slot.blocked{color:rgba(244,251,255,.42)}
+.hb-slot.blocked .hb-icon{opacity:.5}
+.hb-more{flex:0 0 auto;min-width:48px}
+.hb-meter{position:absolute;left:8px;right:8px;bottom:3px;height:3px;border-radius:2px;background:rgba(244,251,255,.16)}
+.hb-meter i{display:block;height:100%;border-radius:2px;background:var(--hv-accent)}
+.hb-meter.auto i{width:100%;background:var(--hv-live);opacity:.5}
+.hb-slot[data-slot="ease"] .hb-meter::after{content:attr(data-text);position:absolute;right:-4px;bottom:49px;font:700 9px/1 system-ui,sans-serif;color:var(--hv-dim)}
+
+/* Desktop row. */
+.hb-desk{flex-wrap:wrap;gap:6px;padding:6px;align-items:center}
+.hb-desk .hv-btn{min-height:44px}
+.hb-desk .hb-sep{width:1px;align-self:stretch;background:var(--hv-line);margin:0 2px}
+.hb-return{background:var(--hv-accent);color:var(--hv-ink);font-weight:750;border-color:transparent}
+.hb-return:hover{background:#FFE37A}
+.hb-return kbd{font:600 11px/1 ui-monospace,monospace;opacity:.7;margin-left:6px}
+.hb-type{position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none;font-size:16px}
+
+/* Overflow menu and toast sit above the card. */
+.hb-menu{pointer-events:auto;align-self:flex-end;display:flex;flex-direction:column;gap:8px;min-width:220px;max-width:100%;box-sizing:border-box;
+  padding:10px;background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.32)}
+.hb-menu label{display:flex;flex-direction:column;gap:4px;color:var(--hv-dim);font-size:12.5px}
+.hb-menu select{pointer-events:auto;font:inherit;color:var(--hv-text);min-height:40px;padding:4px 8px;border-radius:9px;border:1px solid var(--hv-line);background:var(--hv-ink)}
+.hb-narrow{display:none;gap:6px}
+.hb-narrow .hv-btn{flex:1 1 0;min-height:48px}
+.hb-toast{pointer-events:none;padding:6px 14px;border-radius:10px;background:var(--hv-panel);border:1px solid var(--hv-accent);
+  color:var(--hv-accent);font-weight:650}
+
+@media (prefers-reduced-motion:no-preference){
+  .hb-slot.shake{animation:hb-shake .36s ease-in-out}
+}
+@media (prefers-reduced-motion:reduce){
+  .hb-slot.shake{outline:3px solid var(--hv-accent);outline-offset:-3px}
+}
+@keyframes hb-shake{0%,100%{transform:none}20%{transform:translateX(-5px)}40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(3px)}}
+
+/* Phones: Port, Stbd, Ease, Haul, Anchor, Desk and More; the rest move into More. */
+@media (max-width:480px){
+  .hv-hotbar{left:16px;right:16px;transform:none;max-width:none;bottom:max(8px,env(safe-area-inset-bottom))}
+  .hb-card{width:100%}
+  .hb-slot{min-width:48px;padding:6px 2px}
+  .hb-slot.hb-wide{display:none}
+  .hb-key{display:none}
+  .hb-narrow{display:flex}
+  .hb-strip{gap:4px 10px;font-size:12px;padding:5px 8px}
+  .hb-way{display:none}
+  .hb-desk .hb-sep{display:none}
+}

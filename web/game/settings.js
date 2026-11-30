@@ -10,6 +10,7 @@
 //   blocked   () => true while Esc belongs to something else (spyglass, a focused sail)
 
 import { TRACKS } from './audio.js';
+import { BINDINGS, HELM_CODES, keyHint } from './controls.js';
 
 const STORE = 'fleet.graphics';
 export const QUALITIES = [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']];
@@ -18,17 +19,11 @@ const QUALITY_NOTE = {
   medium: 'Sharper picture, more wakes and outlines, finer water.',
   high: 'Full resolution, every wake and outline, finest water.',
 };
-const KEYS = [
-  ['A / D', 'Steer'], ['W / S', 'Trim the sail'], ['Space', 'Drop or weigh anchor'],
-  ['Enter', 'Open your sail screen'], ['Shift Shift', 'Back to the helm'], ['Z', 'Spyglass'],
-  ['H', 'Horn'], ['M', 'Mute'], ['N', 'Minimap'], ['Esc', 'Settings'],
-];
 const TOUCH = [
   ['Tap the sea', 'Set a course'], ['Drag', 'Look around'], ['Tap a sail', 'Open its screen'],
-  ['Trim slider', 'Trim the sail'], ['Tap the minimap', 'Name a ship'],
+  ['Hold Port · Stbd', 'Steer'], ['Hold Ease · Haul', 'Trim the sail'], ['Double tap Ease or Haul', 'Auto trim'],
+  ['Tap the minimap', 'Name a ship'],
 ];
-const HUSH = new Set(['Space', 'Enter', 'KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyZ', 'KeyH', 'KeyN',
-  'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
 
 // Low on small-memory or few-core devices, medium on touch, high elsewhere.
 export function deviceQuality(nav = navigator, coarse = matchMedia('(pointer: coarse)').matches) {
@@ -113,6 +108,9 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   // ---- controls ----
   const captainName = el('dd', {});
   const list = (rows) => el('dl', { class: 'fs-keys' }, rows.flatMap(([k, v]) => [el('dt', {}, [el('kbd', { text: k })]), el('dd', { text: v })]));
+  // Rebuilt on open: key hints follow the keyboard layout once the browser reports it.
+  const keyList = () => list(BINDINGS.map((b) => [keyHint(b), b.does]));
+  let keys = keyList();
 
   const title = el('h2', { id: `${id}-title`, text: 'Settings' });
   const close = el('button', { class: 'fs-close', type: 'button', 'aria-label': 'Close settings', title: 'Close (Esc)', text: '✕' });
@@ -133,7 +131,7 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
       section('map', [mapRow('Minimap', mapShow), mapRow('Heading', mapUp)]),
       section('controls', [
         el('dl', { class: 'fs-keys fs-captain' }, [el('dt', { text: 'Captain' }), captainName]),
-        el('h4', { text: 'Keyboard' }), list(KEYS),
+        el('h4', { text: 'Keyboard' }), keys,
         el('h4', { text: 'Touch' }), list(TOUCH),
       ]),
     ]),
@@ -186,6 +184,9 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   function open() {
     if (!panel.hidden) return;
     captainName.textContent = captain() || 'Not aboard yet';
+    const fresh = keyList();
+    keys.replaceWith(fresh);
+    keys = fresh;
     paintAudio();
     panel.hidden = false;
     gear.setAttribute('aria-expanded', 'true');
@@ -211,9 +212,14 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   }
   window.addEventListener('keydown', onKey);
   // Keys pressed on the gear or inside the panel operate them, never the helm.
-  box.addEventListener('keydown', (e) => { if (HUSH.has(e.code)) e.stopPropagation(); });
-  // A press on the scene closes the panel.
-  function onOutside(e) { if (!panel.hidden && (e.target === box || !box.contains(e.target))) shut(false); }
+  box.addEventListener('keydown', (e) => { if (HELM_CODES.has(e.code)) e.stopPropagation(); });
+  // A press outside closes the panel and stops there: it never also sets a course or presses a slot.
+  function onOutside(e) {
+    if (panel.hidden || (e.target !== box && box.contains(e.target))) return;
+    shut(false);
+    e.stopPropagation();
+    e.preventDefault();
+  }
   window.addEventListener('pointerdown', onOutside, true);
 
   const hook = { get open() { return !panel.hidden; }, get quality() { return quality; } };

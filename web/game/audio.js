@@ -201,6 +201,7 @@ export function createAudio({ root }) {
     get settings() { return { ...settings }; },
     get current() { return current; },
     setMuted(on) { settings.muted = !!on; changed(); },
+    horn() { shot('horn'); },
     setLevel(bus, value) { settings[bus] = Math.min(1, Math.max(0, Number(value))); changed(); },
     // 'auto' hands the music back to the scene; a track key holds that track on loop.
     setTrack(key) {

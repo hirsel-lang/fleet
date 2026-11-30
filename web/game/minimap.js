@@ -8,7 +8,7 @@
 // The chart is a top-down view of that frame centred on your ship: +x to the right and -z up
 // (north). Heading-up turns it so your heading points up.
 //
-// createMinimap({ root, isles, moorings, land, bound, ships, wind, camera, hidden, touch })
+// createMinimap({ root, isles, moorings, land, bound, ships, wind, camera, hidden })
 //   isles     [{ x, z, r }] — the first is the lighthouse island; r is the radius the water
 //             shader rings its shallows from
 //   moorings  [[x, z]] — the lighthouse berths
@@ -19,7 +19,6 @@
 //   wind      () => { dir, speed } (dir: radians the wind blows toward)
 //   camera    () => { eye, at, fov, aspect } — the renderer's camera
 //   hidden    () => true while the chart should stay out of the way (focus mode)
-//   touch     the touch controls are showing
 import { CEL_STRIDE } from './gl.js';
 import { PAL } from './meshes.js';
 
@@ -142,7 +141,7 @@ function load() {
 
 const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 
-export function createMinimap({ root, isles, moorings = [], land, bound, ships, wind, camera = () => null, hidden = () => false, touch = false }) {
+export function createMinimap({ root, isles, moorings = [], land, bound, ships, wind, camera = () => null, hidden = () => false }) {
   const settings = load();
   const coast = bakeCoast(land, isles);
   const listeners = new Set();
@@ -159,18 +158,18 @@ export function createMinimap({ root, isles, moorings = [], land, bound, ships, 
   root.append(sheet, box);
   const ctx = canvas.getContext('2d');
 
-  // Sit above the touch bar whenever the two would share a column (it wraps on phones).
+  // Sit above the hotbar whenever the two would share a column (it spans phones).
   const BASE = 16, GAP = 10;
   function dodge() {
-    const bar = touch ? root.querySelector('.hv-touch:not([hidden])') : null;
+    const bar = root.querySelector('.hv-hotbar');
     box.style.bottom = '';
     if (!bar) return;
     const a = bar.getBoundingClientRect(), m = box.getBoundingClientRect();
-    if (a.left < m.right && m.left < a.right) box.style.bottom = `${BASE + a.height + GAP}px`;
+    if (a.left < m.right && m.left < a.right) box.style.bottom = `${innerHeight - a.top + GAP}px`;
   }
   const watch = new ResizeObserver(dodge);
   watch.observe(root);
-  const bar0 = root.querySelector('.hv-touch');
+  const bar0 = root.querySelector('.hv-hotbar');
   if (bar0) watch.observe(bar0);
 
   let last = -Infinity, size = 0, dpr = 1, shown = null, marks = [], pointer = null, pinned = null;
@@ -435,10 +434,13 @@ export function createMinimap({ root, isles, moorings = [], land, bound, ships, 
     refreshTip();
     e.stopPropagation();
   });
+  // The press that clears a pinned name stops there: it never also sets a course.
   function onOutside(e) {
     if (pinned == null || canvas.contains(e.target)) return;
     pinned = null;
     refreshTip();
+    e.stopPropagation();
+    e.preventDefault();
   }
   document.addEventListener('pointerdown', onOutside, true);
 

@@ -7,14 +7,13 @@ and reports input; it never touches the network.
 
 ```js
 import { createHarbourView } from './harbour.js';
-const view = createHarbourView(canvas, { hudRoot, reducedMotion, touch, sailFps: 15, onFrame });
+const view = createHarbourView(canvas, { hudRoot, reducedMotion, sailFps: 15, onFrame });
 ```
 
 | opt | default | meaning |
 |---|---|---|
 | `hudRoot` | `canvas.parentElement` | element that receives the HUD, label overlay and focus view |
 | `reducedMotion` | `prefers-reduced-motion` | instant focus cuts, quarter-strength bob and sway, no luff flutter, slow lighthouse beam |
-| `touch` | `pointer: coarse` | shows the trim slider, Anchor and Sail-screen buttons |
 | `sailFps` | `15` | max sail texture upload rate |
 | `onFrame(cpuMs)` | — | per-frame CPU time callback (for perf capture) |
 
@@ -25,6 +24,8 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, touch, sailFps:
 | `applyFrame(frame)` | display a sampled pose, in metres and radians. Supply `sampleFrame(rafTimestamp)` in the view options for continuous motion |
 | `setSailSource(shipId, source \| null, {stale, ageMs})` | `source` is a canvas or video (any size; drawn 4:3, letterboxed in the 16:10 sail). `null` withdraws it and clears the texture layer. `stale` desaturates the sail, hatches it amber and shows the age |
 | `focusSail(shipId \| null)` | enter focus mode on that sail; `null` returns to the helm |
+| `setHelm({ anchored, moored, canMoor, sheet, course, desk, waypoint })` | the page's helm state for the hotbar: `sheet` −1 is auto, `course` whether a click-to-course is active, `desk` `{ ok, reason }` for your own desktop, `waypoint` a line of text |
+| `hotbarMenu` | the hotbar's overflow menu element; the page adds its own rows |
 | `onIntent(cb)` | input intents (below); returns an unsubscribe |
 | `onFocusChange(cb)` | `cb({ shipId, focused, reason, previous? })`; returns an unsubscribe |
 | `dispose()` | removes listeners, DOM and GL resources |
@@ -53,22 +54,38 @@ A focused or spyglassed ship is always drawn `near`.
 
 | kind | fields | from |
 |---|---|---|
-| `helm` | `steer` (−1..1) | A/D, gamepad stick |
-| `trim` | `rate` (−1..1) | W/S, gamepad triggers |
-| `trim-set` | `value` (0..1) | touch trim slider |
-| `anchor` | — | Space, gamepad A, touch button |
+| `helm` | `steer` (−1..1) | Port/Stbd (A/D), gamepad stick |
+| `trim` | `rate` (−1..1, + eases) | Ease/Haul (S/W), gamepad triggers |
+| `trim-auto` | — | double tap on Ease or Haul |
+| `anchor` | — | Anchor (Space), gamepad A |
+| `moor` / `cast-off` | — | Moor (F) when `canMoor` / while moored |
 | `course` | `heading` | tap/click on the sea |
+| `course-cancel` | — | ✕ on the course chip |
 | `spyglass` | `shipId \| null` | Z |
 | `lash` | `on` | entering/leaving focus on your own sail |
 | `sail-key` | `shipId, code, key, down` | keys while focused (sticky palette modifiers wrap the next key) |
 | `sail-pointer` | `shipId, type, x, y, buttons, dy` | pointer on the focused screen, normalized 0..1 |
 | `sail-release-all` | `shipId, reason` | blur, hidden tab, pointer-lock loss, focus exit |
 
+### Hotbar
+
+`hotbar.js` is the one ship-control surface, bottom centre on every device: a status strip
+(UNDER SAIL / ANCHORED / MOORED / AT DESK, heading, speed, wind, waypoint, course chip) over
+the slots Port, Stbd, Ease, Haul │ Anchor, Moor, Desk, Glass, Horn and ⋯. `BINDINGS` in
+`controls.js` is the one key table: it drives the slots (also on 1–9), the Settings key list
+and the canvas label; key hints follow `navigator.keyboard.getLayoutMap()` where it exists.
+Port, Stbd, Ease and Haul are press-and-hold; at anchor or moored they refuse with a shake of
+the Anchor slot and "Weigh anchor first" / "Cast off first". At 480 px or less Moor, Glass and
+Horn move into ⋯. Keys with Ctrl or Meta held never reach the helm, held keys clear on blur,
+hidden tab and entering a desktop, and Enter or Space on a focused button operate that button.
+
 Focus mode: the tiller is lashed, the penguin moves to the desk, the sail flattens and the
-camera settles in front of it; then a native-resolution, keyboard-focusable screen is shown
-with the active-captain label, a live/stale status and a persistent Helm button. Exit with
-Double-Shift, a click on the sea, gamepad B or the Helm/touch button. Enter with a tap on a
-sail, Enter (own sail) or gamepad Y.
+camera settles in front of it; then a native-resolution, keyboard-focusable screen is shown and
+the hotbar becomes Return to ship │ sticky Ctrl Alt Shift Super │ Esc Tab ← ↑ ↓ → │ ⌨ (opens
+the on-screen keyboard) │ who holds input. Exit with Double-Shift, holding Esc for 600 ms (a
+short press goes to the desktop; view only, Esc returns at once), a click on the sea, gamepad B
+or Return to ship. Enter with a tap on a sail, Desk (Enter) or gamepad Y. The page restores the
+anchor it had before the lash when you return.
 
 ## Audio
 
@@ -93,7 +110,7 @@ and ocean.
 ## Settings
 
 `settings.js` puts a gear button in the HUD's top-right corner (also `Esc`, except while the
-spyglass is up or a sail screen has focus). It opens one panel, a bottom sheet below 560 px:
+spyglass is up or a sail screen has focus; the press that closes the panel goes no further). It opens one panel, a bottom sheet below 560 px:
 
 - **Audio:** Sound on/off (`M`), Music and Effects volume, the music choice (Auto or a fixed
   track) and Next track. Under Auto, Next plays the following track until the scene next
@@ -108,13 +125,13 @@ spyglass is up or a sail screen has focus). It opens one panel, a bottom sheet b
   | High | 2 | 48 nearest | ships and clouds | 160² |
 
 - **Map:** Minimap on/off (`N`) and North up / Heading up. Saved under `fleet.minimap`.
-- **Controls:** the captain's name and the keyboard and touch reference.
+- **Controls:** the captain's name and the keyboard (from `BINDINGS`) and touch reference.
 
 Every change applies at once. `window.__fleetSettings` exposes `open` and `quality`.
 
 ## Minimap
 
-`minimap.js` draws a chart in the HUD's bottom-left corner (lifted above the touch bar whenever
+`minimap.js` draws a chart in the HUD's bottom-left corner (lifted above the hotbar whenever
 they would share a column), hidden while a sail screen has focus. The chart is a top-down view of
 the world frame (+x right, −z up) 160 m across, centred on your ship; Heading up turns it so your
 heading points up and adds an N marker on the rim.
