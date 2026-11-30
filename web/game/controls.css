@@ -26,10 +26,18 @@
 .hv-keys{pointer-events:auto;display:flex;flex-wrap:wrap;gap:6px;justify-content:center;background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:12px;padding:6px}
 .hv-key{min-width:44px}
 .hv-key[aria-pressed="true"]{background:var(--hv-accent);color:var(--hv-ink);border-color:transparent}
-.hv-touch{position:absolute;right:16px;bottom:16px;display:flex;gap:8px;align-items:center;background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:12px;padding:8px 10px}
+.hv-touch{position:absolute;right:16px;bottom:16px;box-sizing:border-box;max-width:calc(100% - 32px);display:flex;flex-wrap:wrap;
+  justify-content:flex-end;gap:8px;align-items:center;background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:12px;padding:8px 10px}
 .hv-touch[hidden]{display:none}
-.hv-touch label{display:flex;gap:8px;align-items:center;pointer-events:auto}
-.hv-touch input[type=range]{width:min(40vw,180px);accent-color:var(--hv-accent)}
+.hv-touch label{display:flex;flex:1 1 auto;min-width:0;gap:8px;align-items:center;pointer-events:auto}
+.hv-touch input[type=range]{flex:1 1 180px;width:180px;min-width:0;height:44px;margin:0;accent-color:var(--hv-accent)}
+.hv-touch .hv-btn{min-height:44px;white-space:nowrap}
+/* Phones: the trim slider takes the whole top row and the two buttons share the row below. */
+@media (max-width:480px){
+  .hv-touch{left:16px}
+  .hv-touch label{flex-basis:100%}
+  .hv-touch .hv-btn{flex:1 1 0}
+}
 .hv-note{position:absolute;left:50%;top:12px;transform:translateX(-50%);background:var(--hv-panel);border:1px solid var(--hv-line);border-radius:10px;padding:5px 12px;color:var(--hv-dim)}
 .hv-note[hidden]{display:none}
 @media (prefers-reduced-motion:no-preference){.hv-focus{animation:hv-in .18s ease-out}}

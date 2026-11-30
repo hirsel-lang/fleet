@@ -2,7 +2,8 @@
 and desktop widths, Esc and M, each music choice, Auto handing music back to the scene, and
 volume and graphics quality applying at once and surviving a reload; and the minimap: clear of
 every other control at each width (touch on for phone and tablet), oriented like the camera,
-naming ships on hover and tap, N and its Settings switches persisting, and its frame cost."""
+naming ships on hover and tap, N and its Settings switches persisting, and its frame cost; and the
+touch bar: every control on screen, unclipped and at least 44 px tall at 320, 360 and 390 px."""
 import argparse
 import json
 import sys
@@ -70,6 +71,26 @@ SCENE = """
     moor(false);
     await new Promise(r => setTimeout(r, 300));
     return { settings: __fleetAudio.settings, quality: __fleetSettings.quality };
+"""
+
+
+# Phone widths the touch bar must fit at.
+PHONES = [320, 360, 390]
+
+# Every touch-bar control (the bar, its label, the trim slider and both buttons) lies inside the
+# viewport, shows its whole text, and is at least 44 px tall; the page has no sideways scroll.
+TOUCH_FIT = """
+    const bar = document.querySelector('.hv-touch:not([hidden])');
+    if (!bar) return { bar: false };
+    const parts = [bar, ...bar.querySelectorAll('label, input, button')];
+    const name = el => el.tagName + (el.textContent ? ' ' + el.textContent : '');
+    const out = parts.map(el => { const r = el.getBoundingClientRect(); return { el: name(el),
+      rect: [r.left, r.top, r.right, r.bottom].map(Math.round),
+      inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+      clipped: el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth,
+      short: el !== bar && el.tagName !== 'LABEL' && r.height < 44 }; });
+    return { bar: true, bad: out.filter(o => !o.inside || o.clipped || o.short),
+      rect: out[0].rect, scroll: document.documentElement.scrollWidth > innerWidth };
 """
 
 
@@ -219,6 +240,21 @@ def check(args):
                   + (f" Gear meets the start flow's entry panel: {closed['page_clash']}" if closed["page_clash"] else "")
                   + f" Minimap {chart['rect']} clear{' of the touch bar' if mobile else ''}.",
                   flush=True)
+
+        # 1b. The touch bar fits whole at each phone width, and the minimap still clears it.
+        for width in PHONES:
+            metrics(chrome, width, 780, 2, True)
+            chrome.go(origin + "/")
+            chrome.wait_js("document.querySelector('.fs-gear')")
+            time.sleep(1)
+            fit = chrome.guest(TOUCH_FIT)
+            chart = chrome.guest(MAP_LAYOUT)
+            chrome.screenshot(shots / f"touch-{width}.png")
+            results["layout"][f"touch-{width}"] = {"bar": fit, "minimap": chart}
+            assert fit["bar"] and not fit["bad"] and not fit["scroll"], (width, fit)
+            assert chart["shown"] and chart["inside"] and not chart["clash"], (width, chart)
+            print(f"Touch bar {width}px: {fit['rect']}, every control on screen, whole and 44 px tall;"
+                  f" minimap {chart['rect']} clear of it.", flush=True)
 
         # 2. Esc opens and closes; M mutes from the helm.
         metrics(chrome, 1280, 800, 1, False)
