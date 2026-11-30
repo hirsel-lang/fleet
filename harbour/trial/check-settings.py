@@ -1,6 +1,8 @@
 """Check the settings panel in real Chromium against a local harbour: layout at phone, tablet
 and desktop widths, Esc and M, each music choice, Auto handing music back to the scene, and
-volume and graphics quality applying at once and surviving a reload."""
+volume and graphics quality applying at once and surviving a reload; and the minimap: clear of
+every other control at each width (touch on for phone and tablet), oriented like the camera,
+naming ships on hover and tap, N and its Settings switches persisting, and its frame cost."""
 import argparse
 import json
 import sys
@@ -36,8 +38,10 @@ LAYOUT = """
       .filter(([, h]) => h);
     const box = el => el.getBoundingClientRect();
     const meet = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    // The phone bottom sheet is modal (a backdrop covers the scene), so it may cover the touch bar.
+    const modal = !panel.hidden && getComputedStyle(panel).position === 'fixed';
     const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-touch, .hv-note')]
-      .filter(el => !mine(el) && visible(el));
+      .filter(el => !mine(el) && visible(el) && !(modal && el.closest('.hv-touch')));
     const front = panel.hidden ? [root.querySelector('.fs-gear')] : [panel];
     const meets = list => list.filter(o => front.some(f => meet(box(f), box(o))))
       .map(o => o.tagName + '#' + o.id + '.' + o.className);
@@ -67,9 +71,91 @@ SCENE = """
 """
 
 
+# The minimap is shown, inside the viewport, topmost at its centre, and meets no other visible
+# control, the touch bar, the status note, the name bar of the focus view or the captain's log.
+MAP_LAYOUT = """
+    const root = document.querySelector('.mm-root');
+    const chart = root.querySelector('.mm-chart');
+    const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const box = el => el.getBoundingClientRect();
+    const meet = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    const r = box(chart);
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-touch, .hv-note, .hv-bar, .fs-gear')]
+      .filter(el => !root.contains(el) && visible(el));
+    return { shown: visible(chart), covered: top === chart ? null : (top ? top.tagName + '.' + top.className : 'none'),
+      clash: others.filter(o => meet(r, box(o))).map(o => o.tagName + '#' + o.id + '.' + o.className),
+      inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+      touch: !!document.querySelector('.hv-touch:not([hidden])'),
+      rect: [r.left, r.top, r.right, r.bottom].map(Math.round) };
+"""
+
+# Three named captains around the harbour. `place` puts the other two where the chart has a known
+# answer: north up, Bram 200 m along +x (right of centre) and Tove 200 m along -z (above centre).
+# Heading up, Tove is 120 m dead ahead (straight up) and Bram 120 m to the camera's right, which
+# lookAt puts along forward x up = (-cos h, sin h) for heading h (right of centre).
+MAP_SCENE = """
+    const { createHarbourView } = await import('/game/harbour.js');
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh';
+    const hud = document.createElement('main');
+    hud.style.cssText = 'position:fixed;inset:0;margin:0;padding:0;max-width:none;width:auto;height:auto';
+    hud.append(canvas);
+    document.body.replaceChildren(hud);
+    window.__ft = [];
+    window.sea = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true,
+      onFrame: ms => __ft.push([performance.now(), ms, !document.querySelector('.mm-root').hidden]) });
+    const self = { x: 30, z: -20, h: 0.4 };
+    const ship = (id, owner, x, z, heading, isSelf) => ({ id, x, z, heading, heel: 0, trim: 0.5,
+      anchored: false, moored: false, isSelf, isAgent: false, owner, lod: isSelf ? 'near' : 'mid' });
+    window.place = mode => {
+      const f = Math.sin(self.h), g = Math.cos(self.h);
+      const [bram, tove] = mode === 'heading'
+        ? [[self.x - 120 * g, self.z + 120 * f], [self.x + 120 * f, self.z + 120 * g]]
+        : [[200, 0], [0, -200]];
+      sea.applyFrame({ tick: Date.now(), timeOfDay: 0.2, wind: { dir: 2.2, speed: 6 }, ships: [
+        ship(7, 'Marlinspike', self.x, self.z, self.h, true),
+        ship(8, 'Bram', bram[0], bram[1], 1.9, false),
+        ship(9, 'Tove', tove[0], tove[1], -2.4, false)] });
+      return { bram, tove };
+    };
+    place('north');
+    await new Promise(r => setTimeout(r, 800));
+"""
+
+# Where the chart should draw a world-frame offset (dx right, dy down, in metres at `span` half-width).
+CHART_AT = """
+    const c = document.querySelector('.mm-chart'), r = c.getBoundingClientRect();
+    const s = c.clientWidth / (2 * arguments[2]);
+    return [r.left + c.clientLeft + c.clientWidth / 2 + arguments[0] * s,
+            r.top + c.clientTop + c.clientWidth / 2 + arguments[1] * s];
+"""
+
+
 def metrics(chrome, width, height, scale, mobile):
     chrome.call("POST", "/goog/cdp/execute", {"cmd": "Emulation.setDeviceMetricsOverride", "params": {
         "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile}})
+    chrome.call("POST", "/goog/cdp/execute", {"cmd": "Emulation.setTouchEmulationEnabled", "params": {
+        "enabled": mobile, "maxTouchPoints": 5 if mobile else 1}})
+
+
+def point(chrome, x, y, touch):
+    """Hover with the mouse, or tap with a finger, at viewport point (x, y)."""
+    kind = "touch" if touch else "mouse"
+    steps = [{"type": "pointerMove", "x": round(x), "y": round(y), "duration": 0}]
+    if touch:
+        steps += [{"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]
+    chrome.call("POST", "/actions", {"actions": [{"type": "pointer", "id": kind,
+        "parameters": {"pointerType": kind}, "actions": steps}]})
+    chrome.call("DELETE", "/actions")
+
+
+def named(chrome, dx, dy, span, touch):
+    x, y = chrome.evaluate(CHART_AT, dx, dy, span)
+    point(chrome, x, y, touch)
+    return chrome.wait_js("(() => { const t = document.querySelector('.mm-tip');"
+                          " return !t.hidden && t.textContent; })()")
 
 
 def press(chrome, x, y):
@@ -118,12 +204,17 @@ def check(args):
             time.sleep(0.4)
             opened = chrome.guest(LAYOUT)
             chrome.screenshot(shots / f"{name}-open.png")
-            results["layout"][name] = {"closed": closed, "open": opened}
+            chrome.guest("document.querySelector('.fs-close').click()")
+            chart = chrome.guest(MAP_LAYOUT)
+            results["layout"][name] = {"closed": closed, "open": opened, "minimap": chart}
+            assert chart["shown"] and chart["inside"] and not chart["covered"] and not chart["clash"], (name, chart)
+            assert chart["touch"] == mobile, (name, chart)
             for state in (closed, opened):
                 assert not state["page_clash"] and not state["covered"] and not state["clash"] and not state["scroll"], (name, state)
             assert opened["open"] and not closed["open"]
             print(f"{name} {width}px: gear {closed['rect']}, panel {opened['rect']}, nothing covered."
-                  + (f" Gear meets the start flow's entry panel: {closed['page_clash']}" if closed["page_clash"] else ""),
+                  + (f" Gear meets the start flow's entry panel: {closed['page_clash']}" if closed["page_clash"] else "")
+                  + f" Minimap {chart['rect']} clear{' of the touch bar' if mobile else ''}.",
                   flush=True)
 
         # 2. Esc opens and closes; M mutes from the helm.
@@ -212,9 +303,94 @@ def check(args):
         print(f"Low quality dropped the canvas from {high} to {applied['canvas']} px at DPR 2; volumes "
               "and quality applied at once and survived a reload.", flush=True)
         chrome.guest("sea.dispose()")
+        results["minimap"] = check_minimap(chrome, origin, shots)
         chrome.capture(args.evidence)
     (args.evidence / "results.json").write_text(json.dumps(results, indent=2))
     print("Settings ending check passed.", flush=True)
+
+
+def check_minimap(chrome, origin, shots):
+    out = {"widths": {}}
+    # 5. Three captains at each width: layout, names on hover (desktop) or tap (touch), north up.
+    for name, width, height, scale, mobile in SIZES:
+        metrics(chrome, width, height, scale, mobile)
+        chrome.go(origin + "/licenses")
+        chrome.guest("localStorage.removeItem('fleet.minimap')")
+        chrome.guest(MAP_SCENE)
+        chart = chrome.guest(MAP_LAYOUT)
+        assert chart["shown"] and chart["inside"] and not chart["covered"] and not chart["clash"], (name, chart)
+        assert chart["touch"] == mobile, (name, chart)
+        names = {"Bram": named(chrome, 200, 0, 360, mobile), "Tove": named(chrome, 0, -200, 360, mobile),
+                 "Marlinspike": named(chrome, 30, -20, 360, mobile)}
+        assert names == {"Bram": "Bram", "Tove": "Tove", "Marlinspike": "Marlinspike (you)"}, (name, names)
+        point(chrome, 4, height / 2, False)
+        chrome.wait_js("document.querySelector('.mm-tip').hidden || null") if not mobile else None
+        chrome.screenshot(shots / f"minimap-{name}.png")
+        out["widths"][name] = {"layout": chart, "names": names}
+        print(f"Minimap {name} {width}px: {chart['rect']}, clear of every control; "
+              f"{'tapping' if mobile else 'hovering'} named Bram (east), Tove (north) and you.", flush=True)
+        chrome.guest("sea.dispose()")
+
+    # 6. Heading up turns the chart with the camera; N and both switches persist across a reload.
+    metrics(chrome, 1280, 800, 1, False)
+    chrome.go(origin + "/licenses")
+    chrome.guest(MAP_SCENE)
+    chrome.guest("document.querySelector('.fs-gear').click()")
+    switches = "[...document.querySelectorAll('.fs-panel section')].find(s => s.querySelector('h3').textContent === 'Map').querySelectorAll('.fs-switch')"
+    chrome.guest(f"{switches}[1].click(); document.querySelector('.fs-close').click(); place('heading');"
+                 " await new Promise(r => setTimeout(r, 800))")
+    turned = {"Tove": named(chrome, 0, -120, 240, False), "Bram": named(chrome, 120, 0, 240, False),
+              "Marlinspike": named(chrome, 0, 0, 240, False)}
+    assert turned == {"Tove": "Tove", "Bram": "Bram", "Marlinspike": "Marlinspike (you)"}, turned
+    chrome.screenshot(shots / "minimap-heading-up.png")
+    chrome.guest("document.activeElement.blur()")
+    chrome.key("n")
+    hidden = chrome.wait_js("document.querySelector('.mm-root').hidden && localStorage.getItem('fleet.minimap')")
+    assert json.loads(hidden) == {"show": False, "headingUp": True}, hidden
+    chrome.guest("sea.dispose()")
+    chrome.go(origin + "/licenses")
+    chrome.guest(MAP_SCENE)
+    restored = chrome.guest(f"""const [show, up] = {switches};
+        return {{ hidden: document.querySelector('.mm-root').hidden, show: show.getAttribute('aria-checked'),
+          up: up.getAttribute('aria-checked') }}""")
+    assert restored == {"hidden": True, "show": "false", "up": "true"}, restored
+    chrome.guest(f"{switches}[0].click(); {switches}[1].click(); await new Promise(r => setTimeout(r, 300))")
+    shown = chrome.guest("return { hidden: document.querySelector('.mm-root').hidden,"
+                         " label: document.querySelector('.mm-chart').getAttribute('aria-label') }")
+    assert shown == {"hidden": False, "label": "Minimap, north up: 3 ships"}, shown
+    out["heading_up"] = turned
+    out["persist"] = {"after_n": hidden, "reloaded": restored, "switched_back": shown}
+    print("Heading up put Tove ahead at the top and Bram on the camera's right; N hid the chart;"
+          " hidden and heading up survived a reload; the switches brought north up back.", flush=True)
+
+    # 7. Frame cost: alternate 2 s with and without the chart (N) and compare render CPU time.
+    chrome.guest("__ft.length = 0")
+    toggles = []
+    for i in range(12):
+        chrome.key("n")
+        toggles.append(chrome.guest("return performance.now()"))
+        time.sleep(2)
+    samples = chrome.guest("return __ft")
+    settle = 250
+    on, off = [], []
+    for at, ms, shown in samples:
+        if any(0 <= at - t < settle for t in toggles):
+            continue
+        (on if shown else off).append(ms)
+    med = lambda xs: sorted(xs)[len(xs) // 2]
+    mean = lambda xs: sum(xs) / len(xs)
+    cost = {"frames_on": len(on), "frames_off": len(off), "median_on_ms": med(on), "median_off_ms": med(off),
+            "mean_on_ms": mean(on), "mean_off_ms": mean(off)}
+    cost["median_delta_ms"] = cost["median_on_ms"] - cost["median_off_ms"]
+    cost["mean_delta_ms"] = cost["mean_on_ms"] - cost["mean_off_ms"]
+    assert len(on) > 30 and len(off) > 30, cost
+    assert cost["median_delta_ms"] <= 0.5, cost
+    out["frame_cost"] = cost
+    print(f"Render CPU per frame: median {cost['median_on_ms']:.2f} ms with the minimap, "
+          f"{cost['median_off_ms']:.2f} ms without (delta {cost['median_delta_ms']:+.2f} ms, "
+          f"mean delta {cost['mean_delta_ms']:+.2f} ms; {len(on)}/{len(off)} frames).", flush=True)
+    chrome.guest("sea.dispose()")
+    return out
 
 
 if __name__ == "__main__":

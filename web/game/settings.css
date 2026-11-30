@@ -53,4 +53,6 @@
   .fs-root.open::before{content:"";position:fixed;inset:0;background:rgba(14,22,48,.45);pointer-events:auto}
   .fs-gear[aria-expanded="true"]{visibility:hidden}
 }
+/* On touch screens wider than a phone the popover stops above the touch bar (bottom-right). */
+@media (min-width:561px) and (pointer:coarse){.fs-panel{max-height:calc(100dvh - 160px)}}
 @media (prefers-reduced-motion:reduce){.fs-gear svg{transition:none}}

@@ -2,8 +2,9 @@
 // (a bottom sheet on phones). Audio, graphics quality and the controls reference.
 // Every change applies at once and is saved per browser.
 //
-// createSettings({ root, audio, graphics, captain, blocked })
+// createSettings({ root, audio, graphics, minimap, captain, blocked })
 //   audio     audio.controls from createAudio
+//   minimap   minimap.controls from createMinimap
 //   graphics  { apply(level) } — the renderer's quality hook; level is 'low' | 'medium' | 'high'
 //   captain   () => the captain's name, or null before joining
 //   blocked   () => true while Esc belongs to something else (spyglass, a focused sail)
@@ -20,13 +21,13 @@ const QUALITY_NOTE = {
 const KEYS = [
   ['A / D', 'Steer'], ['W / S', 'Trim the sail'], ['Space', 'Drop or weigh anchor'],
   ['Enter', 'Open your sail screen'], ['Shift Shift', 'Back to the helm'], ['Z', 'Spyglass'],
-  ['H', 'Horn'], ['M', 'Mute'], ['Esc', 'Settings'],
+  ['H', 'Horn'], ['M', 'Mute'], ['N', 'Minimap'], ['Esc', 'Settings'],
 ];
 const TOUCH = [
   ['Tap the sea', 'Set a course'], ['Drag', 'Look around'], ['Tap a sail', 'Open its screen'],
-  ['Trim slider', 'Trim the sail'],
+  ['Trim slider', 'Trim the sail'], ['Tap the minimap', 'Name a ship'],
 ];
-const HUSH = new Set(['Space', 'Enter', 'KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyZ', 'KeyH',
+const HUSH = new Set(['Space', 'Enter', 'KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyZ', 'KeyH', 'KeyN',
   'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
 
 // Low on small-memory or few-core devices, medium on touch, high elsewhere.
@@ -68,7 +69,7 @@ function gearIcon() {
 }
 const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 
-export function createSettings({ root, audio, graphics, captain = () => null, blocked = () => false }) {
+export function createSettings({ root, audio, graphics, minimap, captain = () => null, blocked = () => false }) {
   const id = `fs-${++serial}`;
   const sheet = el('link', { rel: 'stylesheet', href: new URL('./settings.css', import.meta.url).href });
 
@@ -104,6 +105,11 @@ export function createSettings({ root, audio, graphics, captain = () => null, bl
   });
   const qualityGroup = el('div', { class: 'fs-seg', role: 'radiogroup', 'aria-label': 'Graphics quality' }, qualityInputs.flat());
 
+  // ---- map ----
+  const mapShow = el('button', { class: 'fs-switch', type: 'button', role: 'switch', 'aria-keyshortcuts': 'N' });
+  const mapUp = el('button', { class: 'fs-switch', type: 'button', role: 'switch' });
+  const mapRow = (label, sw) => el('div', { class: 'fs-row' }, [el('span', { text: label }), sw]);
+
   // ---- controls ----
   const captainName = el('dd', {});
   const list = (rows) => el('dl', { class: 'fs-keys' }, rows.flatMap(([k, v]) => [el('dt', {}, [el('kbd', { text: k })]), el('dd', { text: v })]));
@@ -124,6 +130,7 @@ export function createSettings({ root, audio, graphics, captain = () => null, bl
         el('div', { class: 'fs-row fs-now' }, [playing, next]),
       ]),
       section('graphics', [qualityGroup, qualityNote]),
+      section('map', [mapRow('Minimap', mapShow), mapRow('Heading', mapUp)]),
       section('controls', [
         el('dl', { class: 'fs-keys fs-captain' }, [el('dt', { text: 'Captain' }), captainName]),
         el('h4', { text: 'Keyboard' }), list(KEYS),
@@ -148,6 +155,14 @@ export function createSettings({ root, audio, graphics, captain = () => null, bl
       ? `Playing: ${trackName(current)}${s.track === 'auto' ? ' (auto)' : ''}`
       : 'Music starts on your first click or key.';
   }
+  function paintMap(m = minimap.settings) {
+    mapShow.textContent = m.show ? 'On' : 'Off';
+    mapShow.setAttribute('aria-checked', String(m.show));
+    mapShow.setAttribute('aria-label', m.show ? 'Minimap is on (N)' : 'Minimap is off (N)');
+    mapUp.textContent = m.headingUp ? 'Heading up' : 'North up';
+    mapUp.setAttribute('aria-checked', String(m.headingUp));
+    mapUp.setAttribute('aria-label', m.headingUp ? 'Minimap turns with your heading' : 'Minimap keeps north up');
+  }
   function paintQuality() {
     for (const [input] of qualityInputs) input.checked = input.value === quality;
     qualityNote.textContent = QUALITY_NOTE[quality];
@@ -159,10 +174,14 @@ export function createSettings({ root, audio, graphics, captain = () => null, bl
     paintQuality();
   }
   const unlisten = audio.onChange(paintAudio);
+  const unlistenMap = minimap.onChange(paintMap);
+  mapShow.addEventListener('click', () => minimap.set({ show: !minimap.settings.show }));
+  mapUp.addEventListener('click', () => minimap.set({ headingUp: !minimap.settings.headingUp }));
   mute.addEventListener('click', () => audio.setMuted(!audio.settings.muted));
   graphics.apply(quality);
   paintAudio();
   paintQuality();
+  paintMap();
 
   function open() {
     if (!panel.hidden) return;
@@ -206,6 +225,7 @@ export function createSettings({ root, audio, graphics, captain = () => null, bl
     get isOpen() { return !panel.hidden; },
     dispose() {
       unlisten();
+      unlistenMap();
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onOutside, true);
       box.remove();

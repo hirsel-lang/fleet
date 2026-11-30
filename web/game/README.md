@@ -106,9 +106,22 @@ spyglass is up or a sail screen has focus). It opens one panel, a bottom sheet b
   | Medium | 1.5 | 24 nearest | all ships | 112² |
   | High | 2 | 48 nearest | ships and clouds | 160² |
 
+- **Map:** Minimap on/off (`N`) and North up / Heading up. Saved under `fleet.minimap`.
 - **Controls:** the captain's name and the keyboard and touch reference.
 
 Every change applies at once. `window.__fleetSettings` exposes `open` and `quality`.
+
+## Minimap
+
+`minimap.js` draws a chart in the HUD's bottom-left corner (lifted above the touch bar whenever
+they would share a column), hidden while a sail screen has focus. It shows the islands and the lighthouse with its
+berths, the ocean's edge, every ship in the last frame in its owner's colour (yours as the large
+yellow arrow, clamped to the rim when off the chart) and a wind vane pointing where the wind
+blows. Hover or tap a ship to see its captain. North up is a top-down view of the world frame:
++x right, −z up, 720 m across centred on the lighthouse (every island). Heading up shows 480 m
+centred on your ship, turned so your heading points up, with an N marker on the rim. It reads
+the scene's smoothed ship state and draws into one 2D canvas at most 15 times a second, inside
+the frame (so `onFrame` includes it).
 
 ## Scene viewer
 

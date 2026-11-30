@@ -10,6 +10,7 @@ import { paletteAt } from './palette.js';
 import { createControls } from './controls.js';
 import { createAudio } from './audio.js';
 import { createSettings } from './settings.js';
+import { createMinimap } from './minimap.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
@@ -41,6 +42,9 @@ const ISLES = [
   { x: -60, z: -230, r: 22, h: 32, lean: 2.0, seed: 83 },
   { x: 250, z: -210, r: 26, h: 36, lean: 4.4, seed: 97 },
 ];
+// The lighthouse berths (sim/sailing.hirsel `mooring`) and the half-width of the square ocean.
+const MOORINGS = [[-1.676, -24.443], [-15.211, -19.206], [-23.409, -7.23], [-23.393, 7.283]];
+const OCEAN_HALF = 500;
 
 export function createHarbourView(canvas, opts = {}) {
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -438,9 +442,16 @@ export function createHarbourView(canvas, opts = {}) {
   });
   const octx = controls.overlay.getContext('2d');
   const audio = createAudio({ root });
+  const minimap = createMinimap({
+    root, isles: ISLES, moorings: MOORINGS, bound: OCEAN_HALF, touch,
+    ships: () => ships.values(),
+    wind: () => wind,
+    hidden: () => F.mode !== 'helm',
+  });
   const settings = createSettings({
     root,
     audio: audio.controls,
+    minimap: minimap.controls,
     graphics: { apply: applyQuality },
     captain: () => [...ships.values()].find((s) => s.data.isSelf)?.data.owner ?? null,
     blocked: () => controls.spyglass || F.id != null,
@@ -687,6 +698,7 @@ export function createHarbourView(canvas, opts = {}) {
         stale: !!e?.stale, ageMs: e ? e.ageMs + (e.stale ? now - e.ageAt : 0) : 0,
       });
     }
+    minimap.tick(now);
     onFrame?.(performance.now() - t0);
   }
 
@@ -768,6 +780,7 @@ export function createHarbourView(canvas, opts = {}) {
       cancelAnimationFrame(raf);
       controls.dispose();
       settings.dispose();
+      minimap.dispose();
       audio.dispose();
       sails.clear();
       intentCbs.clear();
