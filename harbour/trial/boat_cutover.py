@@ -23,7 +23,8 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 
 from boat_oauth import (FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Browser, Processes,
                         lifecycle, mock_tls, private_file, provision, wait_for)
-from boat_media import Edge, ORIGIN as GUEST_ORIGIN, KEY_A, X_KEY_A, dominant, service, tls
+from boat_media import (CAPTURE_SLICE, Edge, ORIGIN as GUEST_ORIGIN, KEY_A, X_KEY_A,
+                        capture_driver, capture_slice, dominant, service, tls)
 from browser import Chrome, start, wait_listener
 from room_browser import edge
 
@@ -130,8 +131,8 @@ def deployed_room(origin, prior_profile):
     """
     with tempfile.TemporaryDirectory(prefix="fleet-live-room-") as temporary, ExitStack() as stack:
         work = Path(temporary)
-        port = stack.enter_context(start([str(browser_dir / "chromedriver"), "--port=0"],
-            work / "chromedriver.log", r"started successfully on port (\d+)"))
+        stack.enter_context(capture_slice())
+        port = capture_driver(stack, browser_dir / "chromedriver", work / "chromedriver.log")
         browsers = []
         for index in range(2):
             browser = Chrome(port, args, work, work / f"guest-{index}", netlog=False)
@@ -283,7 +284,8 @@ class Capture:
         assert str(self.ca) in command and "sha256sum -c --quiet" in command
         scope = f"hirsel-8031-integrated-capture-{os.getpid()}-{len(self.scopes)}.scope"
         self.scopes.append(scope)
-        argv = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}",
+        argv = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+                f"--unit={scope}",
                 sys.executable, str(helper), GUEST_ORIGIN, "--display", self.display,
                 "--chrome", str(self.chrome), "--ca", str(self.ca)]
         if rotate := re.search(r" --rotate ([a-f0-9]{64})\n$", command):
@@ -317,10 +319,10 @@ def install_inner(root):
     profile = root / "device-profile"
     evidence = root / "logs"
     with ExitStack() as stack:
+        stack.enter_context(capture_slice())
         origin = stack.enter_context(edge(HARBOUR_PORT, 8080))
         assert origin == PUBLIC_ORIGIN
-        driver = stack.enter_context(start([str(browser_dir / "chromedriver"), "--port=0"],
-            evidence / "chromedriver.log", r"started successfully on port (\d+)"))
+        driver = capture_driver(stack, browser_dir / "chromedriver", evidence / "chromedriver.log")
         browser = Chrome(driver, SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[]),
                          evidence, profile, netlog=False)
         stack.callback(browser.quit)
@@ -381,8 +383,9 @@ def install_inner(root):
                                                           "params": {"source": PIXEL_PROBE}})
             owner.go(origin + "/blank.html")
             for name, value in account.cookies.items():
-                owner.call("POST", "/cookie", {"cookie": {"name": name, "value": value,
-                           "path": "/", "httpOnly": True, "sameSite": "Lax"}})
+                cookie = {"name": name, "value": value, "path": "/", "httpOnly": True,
+                          "sameSite": "Lax", "expiry": account.cookie_expiry[name]}
+                owner.call("POST", "/cookie", {"cookie": cookie})
             owner.go(origin + "/")
             browser.go(origin + "/")
             owner.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(view['name'])}")

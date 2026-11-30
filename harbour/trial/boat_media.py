@@ -41,6 +41,7 @@ OCEAN_WIRE = 18006
 KEY_A = 38
 X_KEY_A = KEY_A + 8  # The desk logs X keycodes, which are evdev codes plus 8.
 SAIL_CAP = 4
+CAPTURE_SLICE = "hirsel-8031.slice"
 DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
             "yellow": [255, 208, 0], "white": [255, 255, 255]}
 
@@ -78,6 +79,41 @@ def own_process(proc, *names):
     name = subprocess.run(["ps", "-o", "comm=", "-p", str(proc.pid)], capture_output=True,
                           text=True, check=False).stdout.strip()
     return any(n.startswith(name) for n in names) if name else False
+
+
+def capture_units():
+    rows = subprocess.check_output(["systemctl", "--user", "list-units", "hirsel-8031*",
+                                    "--all", "--plain", "--no-legend"], text=True)
+    return [row.split()[0] for row in rows.splitlines() if row.strip()]
+
+
+@contextmanager
+def capture_slice():
+    # These unit names belong to this lane's local checks.
+    stale = [unit for unit in capture_units() if unit.startswith((
+        "hirsel-8031-browsers-", "hirsel-8031-desktop-", "hirsel-8031-guest-",
+        "hirsel-8031-integrated-capture-")) and unit.endswith(".scope")]
+    if stale:
+        subprocess.run(["systemctl", "--user", "stop", *stale], check=True)
+    subprocess.run(["systemctl", "--user", "start", CAPTURE_SLICE], check=True)
+    try:
+        subprocess.run(["systemctl", "--user", "set-property", "--runtime", CAPTURE_SLICE,
+                        "CPUQuota=600%"], check=True)
+        yield
+    finally:
+        subprocess.run(["systemctl", "--user", "stop", CAPTURE_SLICE], check=True)
+        assert not capture_units(), "Fleet capture scopes remain after their check"
+        print("PASS no Fleet capture scopes remain", flush=True)
+
+
+def capture_driver(stack, binary, log):
+    scope = f"hirsel-8031-browsers-{os.getpid()}.scope"
+    stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope],
+                   check=False, capture_output=True)
+    return stack.enter_context(service(
+        ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+         f"--unit={scope}", "-p", "MemoryMax=12G", str(binary), "--port=0"], log,
+        r"started successfully on port (\d+)", names=("chromedriver",)))[0]
 
 
 @contextmanager
@@ -525,6 +561,7 @@ def capture_suite(args, evidence):
         "details": "{}"}))
     env = dict(os.environ, PATH=str(Path(shutil.which(HIRSEL)).parent) + ":/usr/bin:/bin")
     with ExitStack() as stack:
+        stack.enter_context(capture_slice())
         stack.enter_context(service([HIRSEL, "dev", ".", "--member", "harbour/ocean", "--member", "harbour/sfu", "--fresh"], evidence / "dev.log",
                                     r"hirsel dev harbour/sfu: (Activated)", env=env,
                                     names=("hirsel",)))
@@ -552,18 +589,12 @@ def capture_suite(args, evidence):
         def paint(color):
             os.write(painter, color.encode() + b"\n")
 
-        scope = f"hirsel-8029-browsers-{os.getpid()}"
-        driver = stack.enter_context(service(
-            ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}", "-p", "CPUQuota=1600%",
-             "-p", "MemoryMax=12G", str(args.chromedriver), "--port=0"],
-            evidence / "driver.log", r"started successfully on port (\d+)", names=("chromedriver",)))
-        stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope + ".scope"],
-                       check=False, capture_output=True)
+        driver = capture_driver(stack, args.chromedriver, evidence / "driver.log")
         browsers = {}
         for name, tcp in (("owner", False), ("north", False), ("relay", True), ("stranger", False)):
             profile = work / ("profile-" + name)
             extra = ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] if tcp else []
-            c = Chrome(driver[0], args.chrome, profile, extra, spki)
+            c = Chrome(driver, args.chrome, profile, extra, spki)
             stack.callback(c.quit)
             browsers[name] = c
         captains = {name: join(c, "trial-" + name + str(os.getpid() % 1000), name == "relay")
@@ -574,7 +605,8 @@ def capture_suite(args, evidence):
 
         guest_scope = f"hirsel-8031-desktop-{os.getpid()}.scope"
         helper = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", f"--unit={guest_scope}",
+            ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+             f"--unit={guest_scope}",
              sys.executable, str(ROOT / "web/guest/desktop.py"), ORIGIN, "--display", display,
              "--chrome", str(args.chrome), "--ca", str(ca)], capture_output=True, text=True,
             timeout=60, env=dict(os.environ, DISPLAY=display))
@@ -841,7 +873,8 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
     stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope],
                    check=False, capture_output=True)
     helper = subprocess.run(
-        ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}",
+        ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+         f"--unit={scope}",
          "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "web/guest/desktop.py"),
          ORIGIN, "--display", display, "--chrome", str(args.chrome), "--ca", str(ca)],
         capture_output=True, text=True, timeout=90, env=dict(os.environ, DISPLAY=display))

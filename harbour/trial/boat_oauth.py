@@ -383,6 +383,7 @@ class Browser:
         self.origin = origin
         self.port = port
         self.cookies = {}
+        self.cookie_expiry = {}
 
     def request(self, method, path, *, body=None, headers=None, same_origin=True):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
@@ -402,7 +403,11 @@ class Browser:
         for line in set_cookies:
             name, _, rest = line.partition("=")
             value = rest.split(";", 1)[0]
-            self.cookies[name.strip()] = value
+            name = name.strip()
+            self.cookies[name] = value
+            age = re.search(r";\s*max-age=(\d+)", rest, re.IGNORECASE)
+            if age:
+                self.cookie_expiry[name] = int(time.time()) + int(age[1])
         conn.close()
         return response.status, response.headers, data, set_cookies
 
