@@ -50,6 +50,14 @@ pub type Session: codec + send {
     user: Option[String],
     epoch: u64,
     expires_at: u64,
+    cleanup: Option[CleanupWatch],
+}
+
+// A guest session minted at disconnect can read the outcome of that cleanup.
+pub type CleanupWatch: codec + send {
+    user: String,
+    fence: u64,
+    target: Option[(String, Provenance)],
 }
 
 pub type Staged: codec + send {

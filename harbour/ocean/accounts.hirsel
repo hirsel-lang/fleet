@@ -57,10 +57,15 @@ pub type View: codec + send {
     provenance: Option[berths.Provenance],
     org: Option[String],
     target: Option[String],
-    cleanup: Option[String],
+    cleanup: Option[CleanupView],
     fence: u64,
     epoch: u64,
     expires_at: u64,
+}
+
+pub type CleanupView: codec + send {
+    state: Option[String],
+    provider_revoked: Option[bool],
 }
 
 pub type Exchange: codec + send {
@@ -172,7 +177,8 @@ fn target_key(org: String, id: String) -> Bytes {
 }
 
 fn fresh_session(mut tx: store.Tx, t: berths.Private, f: Fresh, subject: Bytes, device: Option[
-    Bytes], user: Option[String], fence: u64, at: u64) -> Result[berths.Session, Fault] {
+    Bytes], user: Option[String], fence: u64, at: u64, cleanup: Option[berths.CleanupWatch]) ->
+    Result[berths.Session, Fault] {
     if string.byte_len(f.id) != 22 || list.len(f.digest) != 32 || list.len(f.csrf) != 32 {
         return Error(Invalid)
     }
@@ -180,7 +186,8 @@ fn fresh_session(mut tx: store.Tx, t: berths.Private, f: Fresh, subject: Bytes, 
         return Error(Conflict)
     }
     let row = berths.Session(digest: clone(f.digest), csrf: clone(f.csrf), subject: clone(subject),
-        device: clone(device), user: clone(user), epoch: fence, expires_at: at + SESSION_MS)
+        device: clone(device), user: clone(user), epoch: fence, expires_at: at + SESSION_MS,
+        cleanup: clone(cleanup))
     store.put(mut tx, t.sessions, f.id, row) ?=> |_| Storage
     Ok(row)
 }
@@ -214,6 +221,37 @@ fn retire(mut tx: store.Tx, t: berths.Private, id: String) -> Result[(), Fault] 
     Ok(())
 }
 
+fn cleanup_state(phase: berths.BindingPhase) -> Option[String] {
+    match phase {
+        Unresolved(_) => Some(string.from("blocked")),
+        Retiring => Some(string.from("pending")),
+        Deleting => Some(string.from("pending")),
+        _ => None,
+    }
+}
+
+fn cleanup_view(tx: store.Tx, t: berths.Private, watch: berths.CleanupWatch) -> Result[Option[
+    CleanupView], Fault] {
+    let Some(grant) = store.fetch(tx, t.grants, watch.user) ?=> |_| Storage else {
+        return Ok(None)
+    }
+    if grant.fence != watch.fence || standing(grant.standing) != 2 {
+        return Ok(None)
+    }
+    let mut state: Option[String] = None
+    if let Some((intent, provenance)) = view watch.target {
+        state = match store.fetch(tx, t.bindings, watch.user) ?=> |_| Storage {
+            Some(b) if b.intent == intent => cleanup_state(b.phase),
+            _ => Some(string.from(if owned(provenance) {
+                "deleted"
+            } else {
+                "detached"
+            })),
+        }
+    }
+    Ok(Some(CleanupView(state: take state, provider_revoked: Some(!grant.revoke_pending))))
+}
+
 fn view_of(tx: store.Tx, tables: berths.Tables, row: berths.Session) -> Result[View, Fault] {
     let t = view tables.account
     let mut out = View(subject: clone(row.subject), csrf: clone(row.csrf), device: clone(
@@ -236,13 +274,13 @@ fn view_of(tx: store.Tx, tables: berths.Tables, row: berths.Session) -> Result[V
             out.provenance = Some(clone(binding.provenance))
             out.target = clone(binding.target)
             out.org = Some(clone(binding.org))
-            out.cleanup = match view binding.phase {
-                Unresolved(reason) => Some(clone(reason)),
-                Retiring => Some(string.from("pending")),
-                Deleting => Some(string.from("deleting")),
-                _ => None,
+            if let Some(take state) = cleanup_state(binding.phase) {
+                out.cleanup = Some(CleanupView(state: Some(take state), provider_revoked: None))
             }
         }
+    }
+    if let Some(watch) = view row.cleanup {
+        out.cleanup = cleanup_view(tx, t, watch)?
     }
     Ok(out)
 }
@@ -412,7 +450,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 Some(d) => clone(d),
                 None => list.new(),
             }
-            let row = fresh_session(mut tx, t, f, subject, take device, None, 0, at)?
+            let row = fresh_session(mut tx, t, f, subject, take device, None, 0, at, None)?
             Ok(Viewed(view_of(tx, tables, row)?))
         },
         Look(take c) => Ok(Viewed(view_of(tx, tables, session(tx, t, c, at)?)?)),
@@ -561,7 +599,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
             retire(mut tx, t, row.session)?
             let session_row = fresh_session(mut tx, t, f, subject, device, Some(clone(user)), fence,
-                at)?
+                at, None)?
             row.phase = Finished
             store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
             reschedule(mut tx, t, user)?
@@ -570,15 +608,24 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
         Disconnect(take c, take f) => {
             let row = session(tx, t, c, at)?
             retire(mut tx, t, c.id)?
+            let mut cleanup: Option[berths.CleanupWatch] = clone(row.cleanup)
             if let Some(user) = view row.user {
                 fence_all(mut tx, t, user, at)?
                 reschedule(mut tx, t, user)?
+                let target: Option[(String, berths.Provenance)] = match store.fetch(tx, t.bindings,
+                    user) ?=> |_| Storage {
+                    Some(b) => Some((clone(b.intent), clone(b.provenance))),
+                    None => None,
+                }
+                cleanup = Some(berths.CleanupWatch(user: clone(user), fence: row.epoch + 1,
+                    target: take target))
             }
             let subject: Bytes = match view row.device {
                 Some(d) => clone(d),
                 None => list.new(),
             }
-            let next = fresh_session(mut tx, t, f, subject, clone(row.device), None, 0, at)?
+            let next = fresh_session(mut tx, t, f, subject, clone(row.device), None, 0, at,
+                take cleanup)?
             Ok(Viewed(view_of(tx, tables, next)?))
         },
         Attach(take c, take org, take id, epoch) => {

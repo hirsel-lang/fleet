@@ -521,13 +521,16 @@ function renderAccount() {
 function renderCleanup(st) {
   const c = st.cleanup;
   const ref = c?.reference ? ` (reference ${c.reference})` : '';
-  const text = !c ? '' : {
-    pending: `Remote cleanup pending${ref}. Boat is deleting the desktop Fleet created; Fleet keeps trying until boat confirms.`,
+  const remote = !c ? '' : {
+    pending: `Remote cleanup pending${ref}. Fleet is waiting for boat to confirm.`,
     deleted: 'The desktop Fleet created was permanently deleted at boat.',
     detached: 'Fleet stopped using your sandbox. It is still running at boat.',
     blocked: `Cleanup needs you${ref}: Fleet lost the authority to delete the desktop it created. Delete it at boat.dev.`,
     revoked: 'Fleet’s access to your boat account was revoked.',
   }[c.state] ?? '';
+  const provider = c?.provider_revoked === true ? 'Boat confirmed Fleet’s access was revoked.' :
+    c?.provider_revoked === false ? 'Boat has not yet confirmed revocation.' : '';
+  const text = [remote, provider].filter(Boolean).join(' ');
   el('cleanup').textContent = text;
   el('cleanup').hidden = !text;
   if (!st.signedIn && text) notice(text, c.state === 'deleted' || c.state === 'detached' ? 'good' : '');
@@ -682,7 +685,8 @@ async function refreshAccount() {
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
   const st = account.state;
-  const delay = ms ?? (PENDING.has(st.binding.phase) || takeBack || st.cleanup?.state === 'pending' ? 2000 : 20000);
+  const waitingForCleanup = st.cleanup?.state === 'pending' || st.cleanup?.provider_revoked === false;
+  const delay = ms ?? (PENDING.has(st.binding.phase) || takeBack || waitingForCleanup ? 2000 : 20000);
   pollTimer = setTimeout(() => { if (!document.hidden) void refreshAccount(); else schedulePoll(); }, delay);
 }
 channel?.addEventListener('message', () => void refreshAccount());

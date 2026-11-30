@@ -43,7 +43,7 @@ type SessionReply: codec + send {
     provenance: Option[String],
     org: Option[String],
     target: Option[String],
-    cleanup: Option[String],
+    cleanup: Option[ocean.accounts.CleanupView],
     attach: bool,
     create: bool,
     control: bool,

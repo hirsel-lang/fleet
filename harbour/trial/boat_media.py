@@ -129,13 +129,14 @@ def service(command, log, ready=None, *, cwd=ROOT, env=None, timeout=900, names=
 class Edge(threading.Thread):
     """The public TLS edge: /ocean/wire to the ocean Place, everything else to the harbour."""
 
-    def __init__(self, cert, key, harbour_port, bind="127.0.0.1", helper=None):
+    def __init__(self, cert, key, harbour_port, bind="127.0.0.1", helper=None, observe=None):
         super().__init__(daemon=True)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(cert, key)
         self.harbour = harbour_port
         # Stands in for the public helper route of the deployed harbour.
         self.helper = helper.read_bytes() if helper else None
+        self.observe = observe
         self.listener = socket.create_server((bind, EDGE_PORT), reuse_port=False)
         self.closed = False
         # When armed, the next guest reply that carries input events is lost in transit.
@@ -181,6 +182,8 @@ class Edge(threading.Thread):
         if path == b"/ocean/boat-guest" and self.drop_events.is_set():
             return self.lossy(client, upstream)
         pair = {client: upstream, upstream: client}
+        status_line = b""
+        observe = self.observe
         try:
             while True:
                 ready = [client] if client.pending() else select.select(list(pair), [], [], 120)[0]
@@ -190,6 +193,13 @@ class Edge(threading.Thread):
                     block = source.recv(65536)
                     if not block:
                         return
+                    if observe is not None and source is upstream:
+                        status_line += block[:128 - len(status_line)]
+                        if b"\r\n" in status_line or len(status_line) == 128:
+                            status = re.match(rb"HTTP/1\.[01] (\d{3}) ", status_line)
+                            if status:
+                                observe(method, path, int(status[1]))
+                            observe = None
                     pair[source].sendall(block)
         except (OSError, ssl.SSLError):
             return

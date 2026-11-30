@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qualify the Fleet cutover without following a real Boat authorization URL."""
 import argparse
+from collections import Counter
 from contextlib import ExitStack
 import hashlib
 import http.cookiejar
@@ -19,9 +20,9 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
-from boat_oauth import (FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Processes,
+from boat_oauth import (FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Browser, Processes,
                         lifecycle, mock_tls, private_file, provision, wait_for)
-from boat_media import Edge, ORIGIN as GUEST_ORIGIN, dominant, service, tls
+from boat_media import Edge, ORIGIN as GUEST_ORIGIN, KEY_A, X_KEY_A, dominant, service, tls
 from browser import Chrome, start, wait_listener
 from room_browser import edge
 
@@ -190,8 +191,6 @@ def main():
 
 
 def install(args):
-    # Do the real build before entering the private loopback namespace. Its
-    # interpreter may not fetch packages.
     with tempfile.TemporaryDirectory(prefix="fleet-cutover-") as directory:
         root = Path(directory)
         pem = mock_tls(root)
@@ -226,13 +225,20 @@ class Capture:
     def __init__(self, root, stack, chrome):
         self.root = root
         self.chrome = chrome
-        self.scope = f"hirsel-8031-integrated-capture-{os.getpid()}.scope"
+        self.scopes = []
         self.display = f":{191 + os.getpid() % 50}"
         work = root / "guest-tls"
         work.mkdir()
         self.ca, cert, key, _ = tls(work)
-        edge = Edge(cert, key, HARBOUR_PORT)
+        counts = Counter()
+
+        def observe(method, path, status):
+            if path in (b"/guest/publisher.js", b"/net/media.js", b"/ocean/boat-guest"):
+                counts[f"{method.decode()} {path.decode()} {status}"] += 1
+
+        edge = Edge(cert, key, HARBOUR_PORT, observe=observe)
         edge.start()
+        stack.callback(lambda: print("Capture edge responses " + json.dumps(dict(counts)), flush=True))
         stack.callback(edge.close)
         private = root / "ocean-volume/harbour-private"
         private_file(private / "mock-capture-origin", GUEST_ORIGIN.encode())
@@ -249,8 +255,11 @@ class Capture:
             names=("python3", "python")))
         wait_for(lambda: self.events.is_file() and "ready" in self.events.read_text(),
                  "capture test window did not map", timeout=20)
-        stack.callback(subprocess.run, ["systemctl", "--user", "stop", self.scope],
-                       check=False, capture_output=True)
+        stack.callback(self.close)
+
+    def close(self):
+        for scope in self.scopes:
+            subprocess.run(["systemctl", "--user", "stop", scope], check=False, capture_output=True)
 
     def command(self, payload):
         helper = self.root / "web/guest/desktop.py"
@@ -260,10 +269,14 @@ class Capture:
         # source and never interprets network input as a shell program.
         assert GUEST_ORIGIN + "/guest/desktop.py" in command and digest in command
         assert str(self.ca) in command and "sha256sum -c --quiet" in command
-        result = subprocess.run(["systemd-run", "--user", "--scope", "--quiet",
-            f"--unit={self.scope}", sys.executable, str(helper), GUEST_ORIGIN,
-            "--display", self.display, "--chrome", str(self.chrome), "--ca", str(self.ca)],
-            capture_output=True, text=True, timeout=30)
+        scope = f"hirsel-8031-integrated-capture-{os.getpid()}-{len(self.scopes)}.scope"
+        self.scopes.append(scope)
+        argv = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}",
+                sys.executable, str(helper), GUEST_ORIGIN, "--display", self.display,
+                "--chrome", str(self.chrome), "--ca", str(self.ca)]
+        if rotate := re.search(r" --rotate ([a-f0-9]{64})\n$", command):
+            argv += ["--rotate", rotate[1]]
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
             (self.root / "logs/capture-start.log").write_text(result.stderr)
         return {"exitCode": result.returncode, "stdout": result.stdout}
@@ -357,57 +370,49 @@ def install_inner(root):
             for name, value in account.cookies.items():
                 owner.call("POST", "/cookie", {"cookie": {"name": name, "value": value,
                            "path": "/", "httpOnly": True, "sameSite": "Lax"}})
-            opened = open_captain(owner, origin, None)
-            row = next(row for row in opened["captains"] if row["ship"] == opened["ship"])
-            assert opened["ship"] == view["ship"] and row["name"] == view["name"]
-            assert opened["ship"] != berthed["ship"], "Boat account reused the device's ship"
-            owner.guest("await session.close(); sea.dispose()")
             owner.go(origin + "/")
             browser.go(origin + "/")
             owner.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(view['name'])}")
             browser.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(berthed['name'])}")
+            attached = account.session()
+            assert attached["ship"] == view["ship"] and int(attached["generation"]) > 0
+            assert attached["ship"] != berthed["ship"], "Boat account reused the device's ship"
             print("PASS mock OAuth account opened a distinct captain through the watched Place",
                   flush=True)
 
-        def pixels():
+        def pixels(account):
             initial = {"owner": watch_pixels(owner, "green"), "guest": watch_pixels(browser, "green")}
-            guest = browser.guest("""
-                const { Account } = await import('/play/account.js');
-                const account = new Account();
-                return account.refresh();
-            """)
-            targets = owner.guest("""
-                const { Account } = await import('/play/account.js');
-                const account = new Account();
-                const own = await account.refresh();
-                const {data} = await account.grant(args[0]);
-                return {target: {ship: own.ship, generation: own.generation}, ...data};
-            """, {"ship": guest["ship"], "generation": guest["generation"]})
-            packet = {"target": targets["target"], "publish_epoch": targets["publish_epoch"],
-                      "input_epoch": targets["input_epoch"], "sequence": "1",
-                      "events": [{"Key": [38, True]}]}
-            browser.guest("""
-                const { Account } = await import('/play/account.js');
-                const account = new Account();
-                await account.refresh();
-                await account.input(args[0]);
-            """, packet)
+            guest = Browser(origin, HARBOUR_PORT)
+            guest.cookies = {row["name"]: row["value"] for row in browser.call("GET", "/cookie")}
+            own, controller = (client.session() for client in (account, guest))
+            target = {name: own[name] for name in ("ship", "generation")}
+            member = {name: controller[name] for name in ("ship", "generation")}
+
+            def hold_key():
+                status, grant = account.json("POST", "/boat/control/grant", {"controller": member})
+                assert status == 200, f"controller grant returned {status}"
+                packet = {"target": target, "publish_epoch": grant["publish_epoch"],
+                          "input_epoch": grant["input_epoch"], "sequence": "1",
+                          "events": [{"Key": [KEY_A, True]}]}
+                mark = len(capture.events.read_text())
+                status, _ = guest.json("POST", "/boat/input", packet)
+                assert status == 200, f"granted input returned {status}"
+                wait_for(lambda: f"key {X_KEY_A} down" in capture.events.read_text()[mark:],
+                         "the guest desktop did not receive the controller's key")
+                return packet, mark
+
+            _, first = hold_key()
             changed = {"owner": watch_pixels(owner, "blue"), "guest": watch_pixels(browser, "blue")}
-            owner.guest("""
-                const { Account } = await import('/play/account.js');
-                const account = new Account();
-                await account.refresh();
-                await account.revoke(args[0]);
-            """, targets["input_epoch"])
-            refused = browser.guest("""
-                const { Account } = await import('/play/account.js');
-                const account = new Account();
-                await account.refresh();
-                try { await account.input({...args[0], sequence:'2'}); } catch (e) { return e.status; }
-                return 200;
-            """, packet)
+            wait_for(lambda: f"key {X_KEY_A} up" in capture.events.read_text()[first:],
+                     "the first key did not reach its deadman release")
+            packet, mark = hold_key()
+            status, revoked = account.json("POST", "/boat/control/revoke",
+                                           {"input_epoch": packet["input_epoch"]})
+            assert status == 200 and revoked["controller"] is None, f"revoke returned {status}"
+            refused, _ = guest.json("POST", "/boat/input", {**packet, "sequence": "2"})
             assert refused in (403, 409), f"retired controller sent input, status {refused}"
-            wait_for(lambda: "key 38 up" in capture.events.read_text(), "guest did not release the key")
+            wait_for(lambda: f"key {X_KEY_A} up" in capture.events.read_text()[mark:],
+                     "guest did not release the key")
             print("PASS owner and second viewer decoded changed X pixels " +
                   json.dumps({"before": initial, "after": changed, "retiredInput": refused}),
                   flush=True)

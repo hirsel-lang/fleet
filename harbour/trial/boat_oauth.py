@@ -217,6 +217,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             ]})
         target = re.fullmatch(r"/api/v1/sandboxes/([^/]+)", url.path)
         if target:
+            self.boat.count(user, "sandbox")
             sandbox = self.boat.sandboxes.get(target.group(1))
             org = query.get("org", [""])[0]
             if not sandbox or user not in sandbox["visible"] or sandbox["org"] != org:
@@ -311,6 +312,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                     or user not in sandbox["visible"] or sandbox["org"] != org):
                 return self.fail(403, "forbidden")
             if operation == "desktop":
+                self.boat.count(user, "desktop")
                 return self.reply(200, {"desktopUrl": "https://desktop.invalid"})
             self.boat.count(user, "capture")
             return self.reply(200, self.boat.capture(json.loads(raw)))
@@ -849,7 +851,7 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         alice_target = bound["target"]
         law("two tabs, two orgs, lost 202 and 409 in progress charge one sandbox")
         if pixels is not None:
-            pixels()
+            pixels(alice)
 
         # Gateway crash while a create is outstanding, then an Ocean restart.
         erin = sign_in("u-erin")
@@ -867,7 +869,9 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         bound = wait_for(lambda: (lambda v: v if v.get("phase") == "bound" else None)(
             erin.session()), "erin's create did not recover after restarts", timeout=60)
         check(boat.n("u-erin", "charged") == 1, "a crash charged a second sandbox")
-        check(alice.session()["target"] == alice_target, "a restart lost alice's binding")
+        reopened = alice.session()
+        check(reopened["target"] == alice_target and reopened["ship"] == view["ship"],
+              "a restart lost alice's captain or binding")
         law("gateway crash mid-create and Store restart replay one frozen create")
 
         # Borrowed target survives disconnect; owned target is deleted once, forged labels ignored.
@@ -883,16 +887,25 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         status, body = carol.json("POST", "/boat/attach", {"org": "personal", "id": "sbx_lent"})
         check(status == 200 and body["provenance"] == "borrowed", f"attach gave {status}")
         boat.arm("delete-drop")
-        for who, b in (("u-carol", carol), ("u-erin", erin)):
+        retired = (("u-carol", carol, "detached"), ("u-erin", erin, "deleted"),
+                   ("u-alice", alice, "deleted"))
+        for who, b, _ in retired:
             status, body = b.json("POST", "/auth/boat/disconnect", {})
             check(status == 200 and not body["signed_in"], f"{who} disconnect gave {status}")
-        wait_for(lambda: boat.n("u-erin", "revoke") == 1 and boat.n("u-carol", "revoke") == 1,
+            check(body["cleanup"] == {"state": "pending", "provider_revoked": False},
+                  f"{who} guest session lost the outstanding cleanup receipt")
+        wait_for(lambda: all(boat.n(who, "revoke") == 1 for who, _, _ in retired),
                  "disconnect cleanup never revoked", timeout=60)
         check(boat.sandboxes["sbx_lent"]["state"] == "running", "a borrowed sandbox was deleted")
         check(boat.sandboxes["sbx_forged"]["state"] == "running", "a forged label was deleted")
         check(boat.sandboxes[bound["target"]]["state"] == "deleted", "the owned sandbox remains")
+        check(boat.sandboxes[alice_target]["state"] == "deleted", "the captured owned sandbox remains")
         check(boat.n("u-carol", "delete") == 0, "a borrowed target received a delete")
         check(boat.n("u-erin", "charged") == 1, "cleanup created a sandbox")
+        for _, browser, state in retired:
+            wait_for(lambda: browser.session()["cleanup"] == {"state": state, "provider_revoked": True},
+                     f"guest session did not confirm {state} and provider revoke")
+        check(not Browser(origin, port).session()["cleanup"], "cleanup leaked into a fresh session")
         status, _ = erin.json("POST", "/boat/create", {"org": "personal"})
         check(status == 401, f"create after disconnect gave {status}")
         law("disconnect deletes only the owned sandbox, then revokes")
@@ -909,8 +922,9 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         check(status in (403, 409), f"create without scope gave {status}")
         check(boat.n("u-dave", "create-request") == 0, "a paid action followed scope loss")
         law("rotation is single-use and scope loss stops paid actions")
-    except Fail:
+    except (Fail, AssertionError, RuntimeError):
         print("  provider paths: " + " ".join(boat.paths[-12:]), flush=True)
+        print(f"  mock provider call counts: {boat.counts}", flush=True)
         raise
     finally:
         procs.close()
