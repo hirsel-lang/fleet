@@ -468,14 +468,22 @@ class Desktop:
         req = urllib.request.Request(self.origin + "/ocean/boat-guest", json.dumps(packet).encode(),
                                      {"Authorization": "Bearer " + ticket, "Origin": self.origin,
                                       "Content-Type": "application/json"})
-        try:
-            with self.http.open(req, timeout=5) as response:
-                reply = json.loads(response.read(65536))
-        except urllib.error.HTTPError as error:
-            with self.lock:
-                if ticket == self.ticket and self.active and error.code in (404, 409):
-                    self.retired.set()
-            raise
+        # A Pulse changes nothing until its ack is read, so a lost reply is resent once
+        # with the same ack and the harbour redelivers the unacknowledged input.
+        attempts = 2 if set(packet.get("action") or {}) == {"Pulse"} else 1
+        for attempt in range(attempts):
+            try:
+                with self.http.open(req, timeout=5) as response:
+                    reply = json.loads(response.read(65536))
+                break
+            except urllib.error.HTTPError as error:
+                with self.lock:
+                    if ticket == self.ticket and self.active and error.code in (404, 409):
+                        self.retired.set()
+                raise
+            except OSError:
+                if attempt + 1 == attempts:
+                    raise
         with self.lock:
             if ticket != self.ticket or self.retired.is_set():
                 raise RuntimeError("guest admission retired")

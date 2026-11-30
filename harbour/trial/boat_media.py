@@ -644,7 +644,12 @@ def capture_suite(args, evidence):
             time.sleep(1 / 30)
         end = north.js("return await inbound()")
         busy = (end["frames"] - start["frames"]) / 5
-        law(results, "damage-driven capture capped at 15 Hz", 8 <= busy <= 16.5, {"fps": round(busy, 2)})
+        # Each simulcast encoding caps its own rate (160: 5, 320: 10, 640: 15 fps), so
+        # 30 Hz damage must reach the viewer at its layer's cap and no faster.
+        cap = {160: 5, 320: 10, 640: 15}[end["width"]]
+        law(results, "damage-driven capture reaches and holds the layer's frame cap",
+            0.7 * cap <= busy <= cap + 1.5, {"fps": round(busy, 2), "width": end["width"],
+                                             "cap": cap})
         paint("green")
 
         time.sleep(3)
@@ -657,7 +662,7 @@ def capture_suite(args, evidence):
             {"before": keyframes, "fresh": fresh})
 
         for kind in ("Desktop", "Measurement"):
-            refused = north.js("""try { await session.media(0, {Join: [true, args[0]]});
+            refused = north.js("""try { await session.media('0', {Join: [true, args[0]]});
                 return 'accepted'; } catch (e) { return String(e.status || e.message || e); }""", kind)
             law(results, f"browser publish refused ({kind})", refused == "403", {"reply": refused})
 
