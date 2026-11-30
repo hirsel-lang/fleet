@@ -52,7 +52,7 @@ def harbour_command(package):
             "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
             "--grant", "Stderr", "--grant",
             "Net=Listen 127.0.0.1/32 1024-65535;Connect 127.0.0.1/32 18004-18005",
-            "--set", "build.root_limit=536870912", "--", "0", "0"]
+            "--", "0", "0"]
 
 
 HARBOUR_READY = r"^LISTEN 127\.0\.0\.1:(\d+) TRIAL 127\.0\.0\.1:(\d+)$"
@@ -917,6 +917,34 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
                 return true;""", i, os.getpid() % 1000, device)
         if opened is not True:
             raise Failed(f"sail owner {i} did not open: {opened}")
+        if i == 0:
+            # Offer admission needs only one session; run it before the load-heavy sail stage.
+            host.until("owners[0].prediction.current", 60, "first sail owner placed")
+            probe = host.js("""const s = owners[0];
+                const joined = await s.media('0', {Join: [false, 'Desktop']});
+                const offer = async (n, pad) => {
+                  const pc = new RTCPeerConnection();
+                  const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter(
+                    c => ['video/vp8', 'video/rtx'].includes(c.mimeType.toLowerCase()));
+                  for (let i = 0; i < n; i++) {
+                    pc.addTransceiver('video', {direction: 'recvonly'}).setCodecPreferences(codecs);
+                  }
+                  let sdp = (await pc.createOffer()).sdp;
+                  pc.close();
+                  while (sdp.length < pad) sdp += 'a=x-fleet-pad:' + 'p'.repeat(80) + '\\r\\n';
+                  return sdp;
+                };
+                const attempt = async sdp => {
+                  try { await s.media(joined.admission, {Offer: ['1', sdp]}); return 200; }
+                  catch (e) { return e.status ?? String(e.message || e); }
+                };
+                const result = {bytes: await attempt(await offer(1, 32100)),
+                                sections: await attempt(await offer(17, 0)),
+                                control: await attempt(await offer(1, 31800))};
+                await s.media(joined.admission, 'Leave').catch(() => {});
+                return result;""")
+            law(results, "offers over 32000 bytes or 16 sections are refused",
+                probe == {"bytes": 422, "sections": 422, "control": 200}, probe)
     host.until("owners.every(s => s.prediction.current)", 60, "sail owners placed")
     ships = host.js("return owners.map(s => s.prediction.current.ship)")
     expected = {str(ship): DESK_RGB[c] for ship, c in zip(ships, colors)}
@@ -1026,31 +1054,6 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         {"count": len(offers), "max_sections": max((o["sections"] for o in offers), default=0),
          "max_bytes": max((o["bytes"] for o in offers), default=0)})
 
-    probe = host.js("""const s = owners.at(-1);
-        const joined = await s.media('0', {Join: [false, 'Desktop']});
-        const offer = async (n, pad) => {
-          const pc = new RTCPeerConnection();
-          const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter(
-            c => ['video/vp8', 'video/rtx'].includes(c.mimeType.toLowerCase()));
-          for (let i = 0; i < n; i++) {
-            pc.addTransceiver('video', {direction: 'recvonly'}).setCodecPreferences(codecs);
-          }
-          let sdp = (await pc.createOffer()).sdp;
-          pc.close();
-          while (sdp.length < pad) sdp += 'a=x-fleet-pad:' + 'p'.repeat(80) + '\\r\\n';
-          return sdp;
-        };
-        const attempt = async sdp => {
-          try { await s.media(joined.admission, {Offer: ['1', sdp]}); return 200; }
-          catch (e) { return e.status ?? String(e.message || e); }
-        };
-        const result = {bytes: await attempt(await offer(1, 32100)),
-                        sections: await attempt(await offer(17, 0)),
-                        control: await attempt(await offer(1, 31800))};
-        await s.media(joined.admission, 'Leave').catch(() => {});
-        return result;""")
-    law(results, "offers over 32000 bytes or 16 sections are refused",
-        probe == {"bytes": 422, "sections": 422, "control": 200}, probe)
     steer(0)
     viewer.until(f"sailSamples({json.dumps(ships)}).every(s => s.meters >= 280)", 180,
                  "viewer sailed outside every source AOI")
