@@ -22,8 +22,9 @@ pub type Tables: shareable + send {
     triggers: runner.triggers.Tables,
 }
 
-// Private account state. No Room slot, query slot or browser entry names
-// these tables; only the gateway's recovered transactions read or write them.
+// Private account state. No Room slot or query slot names these tables, so no
+// row is published. The gateway's recovered transactions write them; the
+// `accounts.look` and `accounts.own` queries publish only projected values.
 pub type Private: shareable + send {
     sessions: store.Table[String, Session],
     ceremonies: store.Table[Bytes, Ceremony],

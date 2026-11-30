@@ -1,12 +1,16 @@
+// Each dev member serves the page origin of `captain up --local` (launcher/up.hirsel
+// LOCAL_PORT).
 pkg_v1.Workspace(
     dev: Some([
         ("harbour", DevPlace(workdir: Some("."), arguments: Some([Literal("0"), Peer(
-            "harbour/ocean"), Peer("harbour/sfu")]))),
+            "harbour/ocean"), Peer("harbour/sfu"), Literal("--origin"), Literal(
+            "http://localhost:8040")]))),
         ("harbour/ocean", DevPlace(workdir: Some(".local/captain"), arguments: Some([Literal(
-            "--listen"), Literal("127.0.0.1:0")]), sdk: Some([Ts("web/net/sdk/ocean")]))),
+            "--listen"), Literal("127.0.0.1:0"), Literal("--origin"), Literal(
+            "http://localhost:8040")]), sdk: Some([Ts("web/net/sdk/ocean")]))),
         ("harbour/sfu", DevPlace(workdir: Some(".local/captain"), arguments: Some([Literal(
             "127.0.0.1:0"), Literal("127.0.0.1"), Literal("127.0.0.1"), Literal("127.0.0.1"),
-            Literal("0"), Literal("0")]))),
+            Literal("0"), Literal("0"), Literal("--origin"), Literal("http://localhost:8040")]))),
     ]),
     members: ["harbour/trial/boat_ui", "harbour/boat_api", "harbour/boat_api/probe", "harbour",
         "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/media", "harbour/sfu",

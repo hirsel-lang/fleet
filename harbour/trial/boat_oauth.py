@@ -28,7 +28,11 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from contextlib import ExitStack
+from types import SimpleNamespace
 
+from browser import Chrome, start
+from room_browser import edge
 from workspace import gateway_fixture
 
 FLEET = Path(__file__).resolve().parents[2]
@@ -491,9 +495,10 @@ def private_file(path, data):
 
 class Processes:
     # Each service first binds port 0 and keeps the port it was given across restarts.
-    def __init__(self, hirsel, root, mock_port, digest, harbour_port=0):
+    def __init__(self, hirsel, root, origin, mock_port, digest, harbour_port=0):
         self.hirsel = hirsel
         self.root = root
+        self.origin = origin
         self.mock_port = mock_port
         self.port = harbour_port
         self.ocean_address = "127.0.0.1:0"
@@ -534,7 +539,7 @@ class Processes:
         path.write_bytes(b"")
         log = open(path, "ab")
         self.sfu = subprocess.Popen([self.root / "bin/sfu", "127.0.0.1:0", "127.0.0.1",
-            "127.0.0.1", "127.0.0.1", "0", "0"], env=self.env, cwd=self.root,
+            "127.0.0.1", "127.0.0.1", "0", "0", "--origin", self.origin], env=self.env, cwd=self.root,
             stdout=log, stderr=log)
         self.sfu_address = logged_address(self.sfu, path, r"SFU listening (\S+)", "sfu")
         if self.sfu_address is None:
@@ -546,7 +551,7 @@ class Processes:
             mark = path.stat().st_size if path.exists() else 0
             log = open(path, "ab")
             self.ocean = subprocess.Popen([str(self.root / "bin/ocean"), "--listen",
-                                           self.ocean_address], cwd=self.root,
+                                           self.ocean_address, "--origin", self.origin], cwd=self.root,
                                           env=self.env, stdout=log, stderr=log)
             deadline = time.monotonic() + 60
             while self.ocean.poll() is None and time.monotonic() < deadline:
@@ -559,7 +564,8 @@ class Processes:
             if status == 78 and attempt == 0:
                 log.write(b"Ocean mock fixture starting one standalone install\n")
                 log.flush()
-                subprocess.run([str(self.root / "bin/ocean"), "--listen", "127.0.0.1:0", "--hirsel-install"], cwd=self.root,
+                subprocess.run([str(self.root / "bin/ocean"), "--listen", "127.0.0.1:0", "--origin",
+                                self.origin, "--hirsel-install"], cwd=self.root,
                                env=self.env, check=True, stdout=log, stderr=log)
                 continue
             raise Fail(f"ocean did not listen (status {status})")
@@ -586,7 +592,7 @@ class Processes:
         command[1] = "run"
         command += ["--", str(self.port), self.ocean_address,
                     self.sfu_address or f"127.0.0.1:{free_port()}",
-                    "--boat-mock", f"https://localhost:{self.mock_port}"]
+                    "--origin", self.origin, "--boat-mock", f"https://localhost:{self.mock_port}"]
         self.harbour = subprocess.Popen(command, cwd=self.root, env=env,
                                         stdout=log, stderr=log)
         deadline = time.monotonic() + 600
@@ -643,7 +649,7 @@ class Processes:
             self.sfu.wait()
 
 
-def provision(root, origin, pem):
+def provision(root, pem):
     for d in ("ocean-config", "ocean-volume/harbour-private", "web", "bin", "keys"):
         (root / d).mkdir(parents=True, exist_ok=True)
     for d in ("ocean-config", "ocean-volume", "ocean-volume/harbour-private"):
@@ -654,9 +660,7 @@ def provision(root, origin, pem):
     private_file(config / "world.token", secrets.token_bytes(32))
     private_file(config / "sfu.token", secrets.token_bytes(32))
     private_file(config / "gateway.token", gateway)
-    private_file(config / "origin", origin.encode())
     private_file(private / "gateway.token", gateway)
-    private_file(private / "origin", origin.encode())
     private_file(private / "boat-mock.pem", pem)
     private_file(root / "boat-wrap.key", secrets.token_bytes(32))
     # The gateway signs Place credentials; Ocean holds only the public key.
@@ -712,15 +716,56 @@ def prepare(hirsel):
     store_laws(hirsel)
     root = Path(tempfile.mkdtemp(prefix="boat-oauth-", dir=os.environ.get("TMPDIR")))
     pem = mock_tls(root)
+    provision(root, pem)
     # The lifecycle drives the gateway directly; this origin only names the page.
-    provision(root, f"http://localhost:{free_port()}", pem)
+    origin = f"http://localhost:{free_port()}"
     print("building ocean and harbour", flush=True)
-    Processes(hirsel, root, 0, hashlib.sha256(pem).hexdigest()).build()
-    return root
+    Processes(hirsel, root, origin, 0, hashlib.sha256(pem).hexdigest()).build()
+    return root, origin
 
 
-def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, revoked=None,
-              harbour_port=0):
+# Logs each /auth/ request the page makes and whether the page showed a signed-in
+# account when it made it.
+AUTH_REQUESTS = """
+window.__auth = [];
+const pageFetch = window.fetch;
+window.fetch = function (input, init) {
+  const path = new URL(String(input?.url ?? input), location.href).pathname;
+  if (path.startsWith('/auth/'))
+    window.__auth.push({ path, signedIn: !!document.body?.classList.contains('signed-in') });
+  return pageFetch.call(this, input, init);
+};
+"""
+
+
+def pushed_sign_out(chrome, origin, account):
+    """A sign-out committed by another client reaches the open page before the page asks."""
+    chrome.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
+                                              "params": {"source": AUTH_REQUESTS}})
+    chrome.go(origin + "/blank.html")
+    for name, value in account.cookies.items():
+        chrome.call("POST", "/cookie", {"cookie": {
+            "name": name, "value": value, "path": "/", "httpOnly": True, "sameSite": "Lax",
+            "expiry": account.cookie_expiry[name]}})
+    view = account.session()
+    chrome.go(origin + "/")
+    chrome.call("POST", "/timeouts", {"script": 60000})
+    chrome.wait_js("document.body.classList.contains('signed-in') && "
+                   f"document.querySelector('#captain')?.textContent === {json.dumps(view['name'])}")
+    mark = chrome.evaluate("return window.__auth.length")
+    status, body = account.json("POST", "/auth/boat/disconnect", {})
+    check(status == 200 and not body["signed_in"], f"frank disconnect gave {status}")
+    chrome.call("POST", "/timeouts", {"script": 10000})
+    try:
+        chrome.wait_js("!document.body.classList.contains('signed-in')")
+    except RuntimeError as error:
+        raise Fail(f"the page still shows the account 10 s after its sign-out: {error}")
+    asked = [r["path"] for r in chrome.evaluate("return window.__auth")[mark:] if r["signedIn"]]
+    check(not asked, f"the page asked {asked} before showing its sign-out")
+
+
+def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=None, revoked=None,
+              harbour_port=0, page=None):
     boat = Boat()
     boat.capture = capture
     boat.users = {
@@ -741,8 +786,7 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, rev
     httpd.socket = server_tls.wrap_socket(httpd.socket, server_side=True)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
-    origin = (root / "ocean-config/origin").read_text()
-    procs = Processes(os.environ["BOAT_OAUTH_HIRSEL"], root, httpd.server_port,
+    procs = Processes(os.environ["BOAT_OAUTH_HIRSEL"], root, origin, httpd.server_port,
                       hashlib.sha256(pem).hexdigest(), harbour_port)
     port = None
     passed = []
@@ -774,6 +818,10 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, rev
         check(boat.n("u-alice", "exchange") == 1 and boat.n("u-alice", "me") == 1,
               "alice's ceremony made unexpected provider calls")
         law("ceremony with PKCE and reserved form characters signs in once")
+
+        if page is not None:
+            page(sign_in("u-frank"))
+            law("a server-side sign-out reaches the open page without a request")
 
         # Duplicate and raced callbacks never mint a second session.
         b = Browser(origin, port)
@@ -1046,13 +1094,25 @@ def main():
         parser.error("pinned Hirsel CLI not found")
     os.umask(0o077)
     try:
-        root = prepare(str(Path(hirsel).resolve()))
+        root, origin = prepare(str(Path(hirsel).resolve()))
     except Fail as error:
         print(f"FAIL {error}", flush=True)
         return 1
     os.environ["BOAT_OAUTH_HIRSEL"] = str(Path(hirsel).resolve())
+    browsers = Path.home() / ".local/share/hirsel-browser/current"
     try:
-        lifecycle(root)
+        with ExitStack() as stack:
+            harbour_port = free_port()
+            site = stack.enter_context(edge(harbour_port, "127.0.0.1:9", int(origin.rsplit(":", 1)[1])))
+            driver = stack.enter_context(start([str(browsers / "chromedriver"), "--port=0"],
+                                               root / "logs/chromedriver.log",
+                                               r"started successfully on port (\d+)"))
+            chrome = Chrome(driver, SimpleNamespace(chrome=str(browsers / "chrome"), chrome_arg=[]),
+                            root / "logs", root / "chrome-profile", netlog=False)
+            stack.callback(chrome.quit)
+            lifecycle(root, origin, started=lambda procs: site.route(procs.ocean_address),
+                      harbour_port=harbour_port,
+                      page=lambda account: pushed_sign_out(chrome, origin, account))
         status = 0
     except Fail as error:
         print(f"FAIL {error}", flush=True)

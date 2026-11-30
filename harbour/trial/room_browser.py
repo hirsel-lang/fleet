@@ -53,11 +53,12 @@ def logged_port(process, log, mark, pattern, what, timeout=120):
 
 
 @contextmanager
-def ocean(binary, directory, log, port=0):
-    """The ocean Place on 127.0.0.1:port (0 takes a free one). Yields its port and requires
-    a clean exit on SIGTERM."""
+def ocean(binary, directory, log, origin, port=0):
+    """The ocean Place on 127.0.0.1:port (0 takes a free one) serving the page at origin.
+    Yields its port and requires a clean exit on SIGTERM."""
     mark = log.stat().st_size if log.exists() else 0
-    with log.open("ab") as out, subprocess.Popen([binary, "--listen", f"127.0.0.1:{port}"],
+    with log.open("ab") as out, subprocess.Popen([binary, "--listen", f"127.0.0.1:{port}",
+                                                                    "--origin", origin],
                                                  cwd=directory, stdout=out, stderr=out) as process:
         try:
             yield logged_port(process, log, mark, rb"Ocean listening 127\.0\.0\.1:(\d+)", "ocean")

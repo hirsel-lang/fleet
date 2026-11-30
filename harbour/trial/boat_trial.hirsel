@@ -307,14 +307,17 @@ fn trial_listener(net: Net, port: u16) -> Result[(Listener, u16), Exit] waits {
 
 pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args,
     web: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
-    if args.len(argv) != 4 {
+    if args.len(argv) != 6 || args.get(argv, 4) != Some("--origin") {
+        return Error(Exit(status: 2))
+    }
+    let Some(origin_text) = args.get(argv, 5) else {
         return Error(Exit(status: 2))
     }
     let peers = peer_addresses(argv, 2)?
     let (harbour_listener, harbour_port) = trial_listener(net, trial_port(argv, 0)?)?
     let (fixture_listener, fixture_port) = trial_listener(net, trial_port(argv, 1)?)?
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let origin = std.file.read_string_bounded(private_dir, "origin", 512) ?=> |_| Exit(status: 1)
+    let origin = string.from(origin_text)
     let token = std.file.read_bounded(private_dir, "gateway.token", 32) ?=> |_| Exit(status: 1)
     let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
         runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {

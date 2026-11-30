@@ -44,13 +44,13 @@ DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
             "yellow": [255, 208, 0], "white": [255, 255, 255]}
 
 
-def harbour_command(package, ocean, sfu):
+def harbour_command(package, ocean, sfu, origin):
     return [HIRSEL, "run", str(package), "--locked", "--entry", "hirsel.ai/fleet/harbour@1/main/trial",
             "--dir", "web", "--dir", ".local/captain/ocean-volume/harbour-private",
             "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
             "--grant", "Stderr", "--grant",
             "Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535",
-            "--", "0", "0", ocean, sfu]
+            "--", "0", "0", ocean, sfu, "--origin", origin]
 
 
 HARBOUR_READY = r"^LISTEN 127\.0\.0\.1:(\d+) TRIAL 127\.0\.0\.1:(\d+)$"
@@ -580,8 +580,19 @@ def desk_events(path, since=0):
     return lines[since:], len(lines)
 
 
-def dev_stack(stack, evidence, env):
-    """Serve the ocean and SFU Places under hirsel dev; returns their public addresses."""
+# The page origin the workspace dev members take as --origin (hirsel.hcfg).
+DEV_ORIGIN = 'Literal("http://localhost:8040")'
+
+
+def dev_stack(stack, evidence, env, origin):
+    """Serve the ocean and SFU Places under hirsel dev for the page at origin; returns their
+    public addresses. The workspace manifest is restored on exit."""
+    manifest = ROOT / "hirsel.hcfg"
+    original = manifest.read_text()
+    if original.count(DEV_ORIGIN) != 3:
+        raise Failed("root dev origin arguments changed; update boat_media.DEV_ORIGIN")
+    manifest.write_text(original.replace(DEV_ORIGIN, f'Literal("{origin}")'))
+    stack.callback(manifest.write_text, original)
     members = ("harbour/ocean", "harbour/sfu")
     for member in members:
         (ROOT / member / ".hirsel-dev/addresses.json").unlink(missing_ok=True)
@@ -615,7 +626,7 @@ def capture_suite(args, evidence):
         (state / name).mkdir(parents=True)
     # Four viewer browsers plus six sail owners exceed the default nine-seat ocean.
     (state / "ocean-config/ocean-cap").write_text("16\n")
-    subprocess.run([sys.executable, "-B", "measure/install.py", str(state), ORIGIN], cwd=ROOT,
+    subprocess.run([sys.executable, "-B", "measure/install.py", str(state)], cwd=ROOT,
                    check=True)
     # A measured desktop decoder cap of four, so a fifth source must stay a pennant.
     measured = state / "ocean-volume/harbour-private/receiver-results"
@@ -626,9 +637,9 @@ def capture_suite(args, evidence):
     env = dict(os.environ, PATH=str(Path(shutil.which(HIRSEL)).parent) + ":/usr/bin:/bin")
     with ExitStack() as stack:
         stack.enter_context(capture_slice())
-        ocean, sfu = dev_stack(stack, evidence, env)
+        ocean, sfu = dev_stack(stack, evidence, env, ORIGIN)
         ports = stack.enter_context(service(harbour_command(gateway_fixture(work / "fixture", capture=True),
-                                                            ocean, sfu),
+                                                            ocean, sfu, ORIGIN),
                                             evidence / "harbour.log", HARBOUR_READY, env=env,
                                             names=("hirsel", "program")))
         edge = Edge(cert, key, int(ports[0]), ocean)

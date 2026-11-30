@@ -41,6 +41,10 @@ pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[()
     runner.transact_recovered(mut entries, code.describe(accounts.wake), 65536,
         runner.DEFAULT_STEPS)?
     runner.query_as(mut entries, code.describe(accounts.posted), runner.slots(), 65536,
+        runner.DEFAULT_STEPS)?
+    runner.query_as(mut entries, code.describe(accounts.look), runner.slots(), 65536,
+        runner.DEFAULT_STEPS)?
+    runner.query_as(mut entries, code.describe(accounts.own), runner.slots(), 65536,
         runner.DEFAULT_STEPS)
 }
 
@@ -177,8 +181,10 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         let token = std.file.read_bounded(config, "world.token", 32) ?=> |_| Usage(Exit(status: 64))
         let gateway = std.file.read_bounded(config, "gateway.token", 32) ?=> |_| Usage(Exit(
             status: 64))
-        let origin = std.file.read_string_bounded(config, "origin", 512) ?=> |_| Usage(Exit(
-            status: 64))
+        let Some(origin) = ocean_route.origin(args) else {
+            let _ = stderr.write(errors, "ocean: --origin URL is required\n")
+            return Error(Usage(Exit(status: 64)))
+        }
         let place_key = std.file.read_bounded(config, "place.pub", 32) ?=> |_| Usage(Exit(
             status: 64))
         if list.len(place_key) != 32 {

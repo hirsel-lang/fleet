@@ -1,4 +1,5 @@
-// argv: LISTEN BIND ADVERTISE TCP MEDIA_PORT TURN_PORT. LISTEN is the private signaling
+// argv: LISTEN BIND ADVERTISE TCP MEDIA_PORT TURN_PORT --origin URL. URL is the browser
+// origin the deployment serves Fleet from. LISTEN is the private signaling
 // Room's loopback address (port 0 takes the listener hirsel dev hands over). UDP sockets
 // and advertised candidates share their ports; TURN/TCP listens on TCP at the TURN port.
 // A media or TURN port of 0 takes a free port before the relay plan is built.
@@ -7,10 +8,14 @@ pub type Resolved {
     media: webrtc_sfu.signal.Endpoint,
     turn: webrtc_sfu.signal.Endpoint,
     tcp: Ip,
+    origin: String,
 }
 
 pub fn resolve(argv: Args, parent: Net) -> Result[Resolved, Exit] waits {
-    if args.len(argv) != 6 {
+    if args.len(argv) != 8 || args.get(argv, 6) != Some("--origin") {
+        return Error(Exit(status: 2))
+    }
+    let Some(origin) = args.get(argv, 7) else {
         return Error(Exit(status: 2))
     }
     let Some(listen_text) = args.get(argv, 0) else {
@@ -31,7 +36,8 @@ pub fn resolve(argv: Args, parent: Net) -> Result[Resolved, Exit] waits {
     let turn_port = free_port(parent, bind, port_arg(argv, 5)?)?
     Ok(Resolved(listen, media: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind,
         port: media_port), advertise: Some(advertise)), turn: webrtc_sfu.signal.Endpoint(
-        bind: Addr(ip: bind, port: turn_port), advertise: Some(advertise)), tcp))
+        bind: Addr(ip: bind, port: turn_port), advertise: Some(advertise)), tcp,
+        origin: string.from(origin)))
 }
 
 fn ip_arg(argv: Args, i: u64) -> Option[Ip] {

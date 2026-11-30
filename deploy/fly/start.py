@@ -41,9 +41,9 @@ class InstallRefused(Exception):
     pass
 
 
-def start_ocean(start, remove, stopping):
+def start_ocean(start, remove, stopping, origin):
     def open_ocean():
-        ocean = start(["bin/ocean", "--listen", OCEAN], native_user=True)
+        ocean = start(["bin/ocean", "--listen", OCEAN, "--origin", origin], native_user=True)
         while (status := ocean.poll()) is None and not stopping():
             try:
                 with socket.create_connection(("127.0.0.1", int(OCEAN.rsplit(":", 1)[1])), timeout=0.1):
@@ -58,7 +58,8 @@ def start_ocean(start, remove, stopping):
 
     remove(ocean)
     print("Ocean release changed. Running bin/ocean --hirsel-install.", flush=True)
-    installer = start(["bin/ocean", "--listen", OCEAN, "--hirsel-install"], native_user=True)
+    installer = start(["bin/ocean", "--listen", OCEAN, "--origin", origin, "--hirsel-install"],
+                      native_user=True)
     status = installer.wait()
     remove(installer)
     if stopping():
@@ -99,7 +100,7 @@ def main():
     config = Path("ocean-config")
     os.chown(config, fleet.pw_uid, fleet.pw_gid)
     config.chmod(0o700)
-    prepare_measurement(config, fleet, origin=origin)
+    prepare_measurement(config, fleet)
 
     stopping = False
     processes = {}
@@ -142,7 +143,7 @@ def main():
 
         try:
             try:
-                ocean, status = start_ocean(start, remove, lambda: stopping)
+                ocean, status = start_ocean(start, remove, lambda: stopping, origin)
             except InstallRefused as error:
                 # Fly's on-failure policy must not retry an explicit install refusal.
                 print(error, file=sys.stderr, flush=True)
@@ -152,8 +153,9 @@ def main():
             if status is not None:
                 print(f"{ocean.args[0]} exited with status {status}", file=sys.stderr)
                 return 1
-            start(["bin/sfu", SFU, *media, MEDIA_PORT, TURN_PORT], native_user=True)
-            start(["/opt/hirsel/hirsel", "launcher", "run", "bin/harbour", "--", HARBOUR_PORT, OCEAN, SFU],
+            start(["bin/sfu", SFU, *media, MEDIA_PORT, TURN_PORT, "--origin", origin], native_user=True)
+            start(["/opt/hirsel/hirsel", "launcher", "run", "bin/harbour", "--", HARBOUR_PORT, OCEAN, SFU,
+                   "--origin", origin],
                   native_user=True, gateway_only=True)
             start(["/usr/sbin/nginx", "-c", "/etc/nginx/fleet.conf", "-g", "daemon off;"])
             exited = watch.select()

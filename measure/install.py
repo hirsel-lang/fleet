@@ -43,8 +43,7 @@ def persistent_file(path, generate, owner, *, size=None):
         raise ValueError(f"Invalid private file {path.name}")
 
 
-def provision(config, owner=None, *, root=Path("."), origin):
-    write_private(config / "origin", origin.encode(), owner)
+def provision(config, owner=None, *, root=Path(".")):
     for name in ("world", "sfu", "gateway"):
         write_private(config / (name + ".token"), secrets.token_bytes(32), owner)
 
@@ -79,8 +78,7 @@ def provision(config, owner=None, *, root=Path("."), origin):
              "measure-sources.json": json.dumps(sources).encode()}
     for name in ('measure.js', 'measure.html'):
         files[name] = Path(__file__).with_name(name).read_bytes()
-    for name in ('origin', 'gateway.token'):
-        files[name] = (config / name).read_bytes()
+    files['gateway.token'] = (config / 'gateway.token').read_bytes()
     for name, data in files.items():
         # The native processes start after provisioning.
         write_private(private / name, data, owner)
@@ -89,9 +87,8 @@ def provision(config, owner=None, *, root=Path("."), origin):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("origin")
     args = parser.parse_args()
     os.umask(0o077)
     for name in ("ocean-config", "ocean-volume"):
         (args.root / name).chmod(0o700)
-    provision(args.root / "ocean-config", root=args.root, origin=args.origin)
+    provision(args.root / "ocean-config", root=args.root)

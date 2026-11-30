@@ -28,6 +28,7 @@ function project(raw) {
     .filter(scope => !s.scopes?.includes(scope));
   return {
     signedIn: s.signed_in ?? s.status === 'signed-in',
+    session: String(s.session ?? ''),
     principal: String(s.principal ?? ''),
     name: s.name ?? null,
     ship: s.ship ?? null,
@@ -44,9 +45,34 @@ function project(raw) {
   };
 }
 
+const some = option => option?.tag === 'Some' ? option.value : null;
+
 export class Account {
   constructor() {
     this.state = project(null);
+  }
+
+  // A pushed `accounts.own` Page for this session. It carries no CSRF token or principal,
+  // so those stay from the session reply.
+  apply(page) {
+    const cleanup = some(page.cleanup);
+    const generation = some(page.generation);
+    this.state = project({
+      signed_in: page.signed_in, session: this.state.session, principal: this.state.principal,
+      csrf: this.state.csrf, epoch: Number(page.epoch), name: some(page.name), ship: some(page.ship),
+      generation: generation === null ? null : Number(generation), scopes: [...page.scopes],
+      standing: some(page.standing), phase: some(page.phase), provenance: some(page.provenance),
+      org: some(page.org), target: some(page.target),
+      cleanup: cleanup && { state: some(cleanup.state), provider_revoked: some(cleanup.provider_revoked) },
+      attach: page.attach, create: page.create, control: page.control,
+    });
+    return this.state;
+  }
+
+  // The session ended on the server: show a visitor until the session reply says more.
+  ended() {
+    this.state = project({ notice: this.state.notice });
+    return this.state;
   }
 
   async refresh(signal) {
@@ -73,7 +99,7 @@ export class Account {
   async placeCredential(device) {
     const { data } = await this.send('POST', '/auth/place-credential', device ? { device } : {});
     if (typeof data.credential !== 'string' || !data.credential) throw new AccountError(503, null);
-    return data.credential;
+    return { credential: data.credential, lifetimeMs: Number(data.lifetime_ms) };
   }
 
   async options(org) {

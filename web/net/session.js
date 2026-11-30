@@ -64,7 +64,7 @@ export class HarbourSession {
     if (!options.credential) {
       const account = new Account();
       await account.refresh();
-      options = { principal: account.state.principal,
+      options = { principal: account.state.principal, account: account.state.session,
         credential: async () => account.placeCredential(await deviceProof()),
         csrf: () => account.state.csrf, ...options };
     }
@@ -73,12 +73,37 @@ export class HarbourSession {
     return session;
   }
 
-  // credential: async () => a fresh Fleet Place credential string, called on every Hello.
+  // credential: async () => a fresh Fleet Place credential, called on every Hello: a string, or
+  // { credential, lifetimeMs } when the credential stops binding after lifetimeMs.
   // principal: the session's public principal key; SDK durable state is kept per principal.
-  constructor({ name = null, credential, principal = 'guest', csrf = () => '',
-    onQueue, onError, onFrame } = {}, prediction) {
-    Object.assign(this, { name, credential, principal, csrf, onQueue, onError, onFrame, prediction });
+  // account: the browser session id. The link subscribes to its `accounts.own` view and hands
+  // each value to onAccount (a Page, or null once the session is no longer live). A captain's
+  // link is bound to that session, so the Place closes it with 4401 when the session is
+  // retired, fenced or expired; onAccount(null) reports that too, without a request.
+  constructor({ name = null, credential, principal = 'guest', csrf = () => '', account = null,
+    onAccount, onQueue, onError, onFrame } = {}, prediction) {
+    Object.assign(this, { name, credential, principal, csrf, account, onAccount, onQueue, onError,
+      onFrame, prediction });
     this.link = null;
+  }
+
+  // Watch another session id on the open link (a new visitor session after sign-out).
+  follow(account) {
+    this.account = account;
+    const link = this.link;
+    if (!link?.place) return;
+    link.account?.unsubscribe();
+    link.account = account ? link.place.subscribeDecoded.accounts.own(account) : undefined;
+  }
+
+  readAccount(link) {
+    if (this.link !== link || !link.account) return;
+    const seen = link.account.value();
+    if (seen.tag === 'Pending') return;
+    if (seen.tag === 'Ready' && seen.value.tag === 'Ok') return this.onAccount?.(seen.value.value);
+    // Only a session that is no longer live ends the view. `Ended` means this subscription
+    // stopped (link closed, fenced, Store unavailable); the next link subscribes again.
+    if (seen.tag === 'Ready' && seen.value.value.tag === 'Unauthorized') this.onAccount?.(null);
   }
 
   // Forget the SDK work a principal left pending (sign-out, identity change).
@@ -109,7 +134,7 @@ export class HarbourSession {
     // pending animation frame and `sent` says a command already left during this one.
     const link = { opening: true, csrf: this.csrf, controller: new AbortController(), sequence: 0n,
       principal: this.principal, steers: [], queue: [], inflight: new Map(), discrete: undefined,
-      frame: 0, sent: false, helm: undefined };
+      frame: 0, sent: false, helm: undefined, bindsUntil: 0 };
     this.link = link;
     const signal = link.controller.signal;
     try {
@@ -119,7 +144,20 @@ export class HarbourSession {
         // Each Hello and refresh mints a fresh short-lived credential; it is never stored.
         credential: async () => {
           if (this.link !== link) throw new Refused(409, 'Identity changed');
-          return encoder.encode(await this.credential());
+          if (link.principal !== 'guest' && link.place?.lastCloseCode === 4401 &&
+            performance.now() < link.bindsUntil) {
+            // The Place closed a captain's link (4401) while its credential still bound, so the
+            // session ended. Say so and stop; the page re-reads its session instead of minting a
+            // credential for a dead one. A 4401 at the credential's end is a renewal.
+            this.onAccount?.(null);
+            throw new Refused(401, 'Session ended');
+          }
+          const issued = await this.credential();
+          const text = typeof issued === 'string' ? issued : issued.credential;
+          // Leave a second for the Place's own clock to retire the credential first.
+          link.bindsUntil = typeof issued === 'string' || !(issued.lifetimeMs > 0) ? 0 :
+            performance.now() + issued.lifetimeMs - 1000;
+          return encoder.encode(text);
         },
         socket: (address, protocol) => new WebSocket(address, protocol),
         onState: (state, closeCode) => {
@@ -131,6 +169,7 @@ export class HarbourSession {
           }
         },
         onPublication: unit => {
+          if (link.account && unit.handle === link.account.id) return this.readAccount(link);
           if (!link.room || unit.tag !== 'Ended' || unit.handle !== link.room.id) return;
           const reason = unit.reason;
           this.refuse(link, new Refused(undefined,
@@ -143,6 +182,7 @@ export class HarbourSession {
       }
       link.place = place;
       if (link.refusal) throw link.refusal;
+      if (this.account) link.account = place.subscribeDecoded.accounts.own(this.account);
       let ticket;
       while (!signal.aborted) {
         const asked = performance.now();

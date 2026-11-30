@@ -16,14 +16,9 @@ fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Respo
 
 fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
     random: Random, errors: Stderr, take cfg: std.http.Config, take routing: std.router.Router[
-    Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, port: u16, peers: Peers,
-    take boat: BoatConfig, take helper: Option[String]) -> Result[(), std.http.ServeError] waits {
-    let mut loopback = string.from("http://127.0.0.1:")
-    string.push_u64(mut loopback, int.widen(port))
-    let origin = match std.file.read_string_bounded(private_dir, "origin", 512) {
-        Ok(take external) => take external,
-        Error(_) => take loopback,
-    }
+    Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, take origin: String,
+    peers: Peers, take boat: BoatConfig, take helper: Option[String]) -> Result[(),
+    std.http.ServeError] waits {
     let (take guest_origin, take capture_ca): (String, Option[String]) =
         match view boat.mock_capture {
         Some((guest, ca)) => (clone(guest), Some(clone(ca))),
@@ -69,7 +64,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 random, errors), token: take gateway_seed, calls: take ledger_calls), serve_ledger)
             let (verify, checks): (Sender[BoatVerify], Receiver[BoatVerify]) = channel.new(16)
             let verifier = task.spawn(tasks, bytes 8388608, MediaVerifier(ledger: channel.sender(
-                ledger_to), calls: take checks), verify_media)
+                ledger_to), clock, calls: take checks), verify_media)
             let (worker_to, worker_calls): (Sender[WorkerCall], Receiver[WorkerCall]) = channel.new(
                 32)
             let BoatConfig(vars, client_secret: take client_secret, wrapping_key: take wrapping_key,

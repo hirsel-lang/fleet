@@ -174,12 +174,12 @@ def check(args):
         path = Path(scratch)
         site_port = closed_port()
         origin = f"http://localhost:{site_port}"
-        (config / "origin").write_text(origin)
         log = path / "ocean.log"
         # Harbour takes the ocean's address at start, and both ocean runs below listen there.
         ocean_port = closed_port()
         wire = f"127.0.0.1:{ocean_port}"
-        port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}"],
+        port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
+                                          "--origin", origin],
                                          path / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$"))
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                           r"started successfully on port (\d+)"))
@@ -192,10 +192,10 @@ def check(args):
             stack.callback(chrome.quit)
             return chrome
 
-        with ocean(args.ocean, args.ocean_dir, log, ocean_port):
+        with ocean(args.ocean, args.ocean_dir, log, origin, ocean_port):
             north, south = browser("north"), browser("south")
             last = run_pair(north, south, origin, config)
-        with ocean(args.ocean, args.ocean_dir, log, ocean_port):
+        with ocean(args.ocean, args.ocean_dir, log, origin, ocean_port):
             recovered = open_captain(south, origin, "south")
             assert recovered["ship"] == last["ship"] and int(recovered["generation"]) > int(last["generation"])
             assert any(s["hull"]["id"] == last["ship"] and s["berth"] == 3 and

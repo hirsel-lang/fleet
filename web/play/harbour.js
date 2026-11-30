@@ -7,7 +7,6 @@ import { BoatInput } from './boat.js';
 const el = id => document.getElementById(id);
 const view = createHarbourView(el('water'), { hudRoot: el('harbour'), sampleFrame });
 const account = new Account();
-const channel = 'BroadcastChannel' in window ? new BroadcastChannel('fleet-account') : null;
 
 // Ocean link.
 let session = null, media = null, ship = null, generation = null, captain = '';
@@ -19,11 +18,11 @@ let lashed = null;
 let desk = { ok: false, reason: 'Sign in with boat' };
 let pendingName = null, retryTimer = 0, backoff = 1000;
 // Desktop authority.
-let input = null, ownLive = false, takeBack = null, lastAction = null, options = null, optionsOrg = null, pollTimer = 0;
+let input = null, ownLive = false, takeBack = null, lastAction = null, options = null, optionsOrg = null;
+// The session id whose end this page already acted on.
+let endedSession = null;
 
 const AOI_M = 250;
-const PENDING = new Set(['attaching', 'creating', 'planned', 'issued', 'provisioning', 'starting', 'retiring',
-  'cleanup']);
 const MISSING = {
   'account.read': 'your account ID', 'sandbox.read': 'seeing your sandboxes', desktop: 'desktop streaming',
   exec: 'starting the capture helper', 'sandbox.create': 'creating sandboxes',
@@ -77,6 +76,7 @@ async function enter() {
   try {
     next = await HarbourSession.open({
       name: pendingName, principal: wanted, csrf: () => account.state.csrf,
+      account: st.session, onAccount: page => pushed(page),
       credential: async () => account.placeCredential(await deviceProof()),
       onQueue: ahead => { if (opening === attempt) status(`Ocean full · ${ahead} ahead of you`, 'wait'); },
       onError: error => lost(error),
@@ -303,8 +303,7 @@ function authority(frame) {
   const st = account.state;
   const rows = new Map(current.captains.filter(c => c.attached).map(c => [c.ship, c]));
   const mine = deskOf(rows.get(ship));
-  // The ocean publishes a desktop going dark (consent loss, cleanup) before the next account poll.
-  if (st.signedIn && mine.live !== ownLive) { ownLive = mine.live; void refreshAccount(); }
+  if (st.signedIn && mine.live !== ownLive) { ownLive = mine.live; renderAccount(); }
   const ownerLive = st.signedIn && mine.live;
   const ownerHolds = ownerLive && (mine.controller == null || mine.controller === ship);
   desk = !st.signedIn ? { ok: false, reason: 'Sign in with boat' } : ownerLive ? { ok: true } :
@@ -354,7 +353,6 @@ function dropInput(release) {
 function inputError(error) {
   status(error.status === 403 ? 'You no longer control that desktop.' : error.status === 409 ?
     'Control changed. Keys stopped.' : error.message, 'bad');
-  void refreshAccount();
 }
 view.onFocusChange(() => { const frame = session?.snapshot(); if (frame) authority(frame); });
 window.addEventListener('blur', () => input?.focus(false));
@@ -670,8 +668,7 @@ async function act(button, call, done) {
   try {
     const reply = await call();
     done?.(reply);
-    channel?.postMessage('account');
-    await refreshAccount();
+    await applyAccount();
   } catch (error) {
     if (error.status === 503) lastAction = { failed: error.message + ' Try again in a moment.', retry: () => act(button, call, done) };
     accountError(error);
@@ -688,19 +685,43 @@ function accountError(error) {
   else if (error.status === 403) { status('Boat consent no longer allows that.', 'bad'); options = null; }
   else if (error.status === 409) status('That changed in another tab. Showing the current state.', 'wait');
   else if (error.status !== 503) status(error.message, 'bad');
+  if (error.status === 401) void refreshAccount();
+}
+
+// The account view is pushed: the ocean link carries this session's `accounts.own`
+// subscription. A page re-reads /auth/session only to start, after its session ended,
+// or after an action said the session is gone.
+function pushed(page) {
+  if (page) {
+    endedSession = null;
+    account.apply(page);
+    void applyAccount();
+    return;
+  }
+  const ended = account.state.session;
+  if (endedSession === ended) return;
+  endedSession = ended;
+  if (account.state.signedIn) status('Your boat sign-in ended. You’re sailing as a guest.', 'wait');
+  account.ended();
+  renderAccount();
   void refreshAccount();
 }
 
-async function refreshAccount() {
+async function refreshAccount(wait = 1000) {
   try {
     await account.refresh();
   } catch (error) {
     status('Fleet is unreachable. Retrying…', 'wait');
-    schedulePoll(5000);
+    clearTimeout(refreshAccount.timer);
+    refreshAccount.timer = setTimeout(() => void refreshAccount(Math.min(wait * 2, 15000)), wait);
     return;
   }
+  await applyAccount();
+}
+
+// Render the current account and move the ocean link to a changed principal or session.
+async function applyAccount() {
   renderAccount();
-  schedulePoll();
   const next = account.state.principal || 'guest';
   if (next !== principal && opening == null) {
     const old = principal;
@@ -710,18 +731,10 @@ async function refreshAccount() {
     options = null;
     takeBack = null;
     await enter();
+  } else if (session && session.account !== account.state.session) {
+    session.follow(account.state.session);
   }
 }
-
-function schedulePoll(ms) {
-  clearTimeout(pollTimer);
-  const st = account.state;
-  const waitingForCleanup = st.cleanup?.state === 'pending' || st.cleanup?.provider_revoked === false;
-  const delay = ms ?? (PENDING.has(st.binding.phase) || takeBack || waitingForCleanup ? 2000 : 20000);
-  pollTimer = setTimeout(() => { if (!document.hidden) void refreshAccount(); else schedulePoll(); }, delay);
-}
-channel?.addEventListener('message', () => void refreshAccount());
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshAccount(); });
 
 // ---------------------------------------------------------------- name
 
@@ -789,7 +802,6 @@ async function start() {
     el('desk-toggle').setAttribute('aria-expanded', 'true');
   }
   renderAccount();
-  schedulePoll();
   await enter();
 }
 void start();
@@ -797,7 +809,7 @@ void start();
 window.addEventListener('pagehide', () => {
   dropInput(true);
   clearInterval(timer);
-  clearTimeout(pollTimer);
+  clearTimeout(refreshAccount.timer);
   clearTimeout(retryTimer);
   media?.close();
   void session?.close().catch(() => {});

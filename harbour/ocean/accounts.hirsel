@@ -64,16 +64,15 @@ pub type Task: codec + send {
     work: Work,
 }
 
-pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Look(Credential) | Touch(Credential)
-    | ClaimDevice(Credential, Bytes) | SessionIdentity(String, Bytes) | Begin(Credential, Bytes,
-    Bytes, String, berths.Endpoints) | Consume(Credential, Bytes, Option[String]) | Stage(Bytes,
-    berths.Staged) | Accept(Bytes, String, Option[String], Fresh) | Fail(Bytes) | Disconnect(
-    Credential, Fresh) | Attach(Credential, String, String, u64) | Create(Credential, String,
-    Option[String], String, String, Bytes, u64) | Load(String) | RefreshBegin(String, u64, Option[
-    u64]) | RefreshDone(String, u64, berths.Staged) | Consent(String, u64) | Advance(String, String,
-    Step) | Revoked(String) | Pair(String, String, Bytes, u64) | Guest(Bytes) | GetCapture(String)
-    | PublicationIdentity(u32, u64) | ControllerIdentity(u32, u64) | Take | Retry(String, u8, u64)
-    | Rest(String, u8, u64) | Recover
+pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Touch(Credential) | ClaimDevice(
+    Credential, Bytes) | Begin(Credential, Bytes, Bytes, String, berths.Endpoints) | Consume(
+    Credential, Bytes, Option[String]) | Stage(Bytes, berths.Staged) | Accept(Bytes, String, Option[
+    String], Fresh) | Fail(Bytes) | Disconnect(Credential, Fresh) | Attach(Credential, String,
+    String, u64) | Create(Credential, String, Option[String], String, String, Bytes, u64) | Load(
+    String) | RefreshBegin(String, u64, Option[u64]) | RefreshDone(String, u64, berths.Staged)
+    | Consent(String, u64) | Advance(String, String, Step) | Revoked(String) | Pair(String, String,
+    Bytes, u64) | Guest(Bytes) | GetCapture(String) | PublicationIdentity(u32, u64)
+    | ControllerIdentity(u32, u64) | Take | Retry(String, u8, u64) | Rest(String, u8, u64) | Recover
 
 pub type View: codec + send {
     subject: Bytes,
@@ -92,6 +91,30 @@ pub type View: codec + send {
     cleanup: Option[CleanupView],
     fence: u64,
     epoch: u64,
+    expires_at: u64,
+}
+
+// The gateway reads a session by its cookie or, for a bound viewer, by id and subject.
+pub type Lookup: codec + send = Cookie(Credential) | Identity(String, Bytes)
+
+// The public half of a session's View, as the page renders it. It holds no
+// subject, device or synchronizer token.
+pub type Page: codec + send {
+    signed_in: bool,
+    epoch: u64,
+    name: Option[String],
+    ship: Option[u32],
+    generation: Option[u64],
+    scopes: List[String],
+    standing: Option[String],
+    phase: Option[String],
+    provenance: Option[String],
+    org: Option[String],
+    target: Option[String],
+    cleanup: Option[CleanupView],
+    attach: bool,
+    create: bool,
+    control: bool,
     expires_at: u64,
 }
 
@@ -241,13 +264,13 @@ fn fresh_session(mut tx: store.Tx, t: berths.Private, f: Fresh, subject: Bytes, 
     Ok(row)
 }
 
-// A signed-in session stays valid only while its grant keeps the same fence.
-fn session(tx: store.Tx, t: berths.Private, c: Credential, at: u64) -> Result[berths.Session,
-    Fault] {
-    let Some(row) = store.fetch(tx, t.sessions, c.id) ?=> |_| Storage else {
+// A session row that is not retired and, when signed in, whose grant keeps the
+// same fence. Expiry needs the clock, so the caller checks `expires_at`.
+fn live_row(tx: store.Tx, t: berths.Private, id: String) -> Result[berths.Session, Fault] {
+    let Some(row) = store.fetch(tx, t.sessions, id) ?=> |_| Storage else {
         return Error(Unauthorized)
     }
-    if list.len(c.digest) != 32 || !std.hmac.equal(row.digest, c.digest) || at >= row.expires_at {
+    if row.expires_at == 0 {
         return Error(Unauthorized)
     }
     if let Some(user) = view row.user {
@@ -257,6 +280,23 @@ fn session(tx: store.Tx, t: berths.Private, c: Credential, at: u64) -> Result[be
         if grant.fence != row.epoch {
             return Error(Unauthorized)
         }
+    }
+    Ok(row)
+}
+
+fn cookie_row(tx: store.Tx, t: berths.Private, c: Credential) -> Result[berths.Session, Fault] {
+    let row = live_row(tx, t, c.id)?
+    if list.len(c.digest) != 32 || !std.hmac.equal(row.digest, c.digest) {
+        return Error(Unauthorized)
+    }
+    Ok(row)
+}
+
+fn session(tx: store.Tx, t: berths.Private, c: Credential, at: u64) -> Result[berths.Session,
+    Fault] {
+    let row = cookie_row(tx, t, c)?
+    if at >= row.expires_at {
+        return Error(Unauthorized)
     }
     Ok(row)
 }
@@ -613,6 +653,97 @@ fn current_publication(tx: store.Tx, tables: berths.Tables, ship: u32, row: bert
     Ok(Paired(ship, captain: clone(account.captain), publication: clone(row)))
 }
 
+// Gateway reads. A query commits nothing; the gateway compares `expires_at`
+// with its own clock.
+pub fn look(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take q: Lookup) -> Result[
+    runner.Answer[Result[View, Fault]], Capacity] {
+    Ok(runner.Answer(value: looked(tx, tables, caller, take q), covers: runner.covers()))
+}
+
+fn looked(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take q: Lookup) -> Result[
+    View, Fault] {
+    if !berths.gateway(caller) {
+        return Error(Forbidden)
+    }
+    let t = view tables.account
+    let row = match take q {
+        Cookie(take c) => cookie_row(tx, t, c)?,
+        Identity(take id, take subject) => {
+            let row = live_row(tx, t, id)?
+            if row.subject != subject {
+                return Error(Unauthorized)
+            }
+            row
+        },
+    }
+    view_of(tx, tables, row)
+}
+
+// A page's own session, for the captain or device bound to it. It publishes no
+// rows, only the projected Page, and re-runs when anything it read commits.
+pub fn own(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take id: String) -> Result[
+    runner.Answer[Result[Page, Fault]], Capacity] {
+    Ok(runner.Answer(value: owned_page(tx, tables, caller, take id), covers: runner.covers()))
+}
+
+fn owned_page(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take id: String) ->
+    Result[Page, Fault] {
+    if !berths.captain(caller) {
+        return Error(Forbidden)
+    }
+    let row = live_row(tx, view tables.account, id)?
+    if row.subject != caller.subject {
+        return Error(Unauthorized)
+    }
+    Ok(page(view_of(tx, tables, row)?))
+}
+
+fn standing_text(s: berths.Standing) -> String {
+    string.from(match view s {
+        Active => "active",
+        NeedsConsent => "needs_consent",
+        Disconnected => "disconnected",
+    })
+}
+
+fn phase_text(p: berths.BindingPhase) -> String {
+    string.from(match view p {
+        Planned => "planned",
+        Issued => "creating",
+        Bound => "bound",
+        Retiring => "retiring",
+        Deleting => "deleting",
+        Unresolved(_) => "unresolved",
+    })
+}
+
+pub fn page(v: View) -> Page {
+    let active = match view v.standing {
+        Some(Active) => true,
+        _ => false,
+    }
+    let control = active && has(v.scopes, string.from("desktop")) && has(v.scopes, string.from(
+        "exec"))
+    Page(signed_in: v.user != None, epoch: v.epoch, name: clone(v.name), ship: v.ship,
+        generation: v.generation, scopes: clone(v.scopes), standing: match view v.standing {
+        Some(s) => Some(standing_text(s)),
+        None => None,
+    }, phase: match view v.phase {
+        Some(p) => Some(phase_text(p)),
+        None => None,
+    }, provenance: match view v.provenance {
+        Some(p) => Some(string.from(if owned(p) {
+            "owned"
+        } else {
+            "borrowed"
+        })),
+        None => None,
+    }, org: clone(v.org), target: clone(v.target), cleanup: clone(v.cleanup), attach: control &&
+        has(v.scopes, string.from("sandbox.read")), create: control && has(v.scopes, string.from(
+        "sandbox.create")) && has(v.scopes, string.from("sandbox.delete-own")), control,
+        expires_at: v.expires_at)
+}
+
 pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take op: Op) ->
     Result[Reply, Fault] {
     if !berths.gateway(caller) {
@@ -629,7 +760,6 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             let row = fresh_session(mut tx, t, f, subject, take device, None, 0, at, None)?
             Ok(Viewed(view_of(tx, tables, row)?))
         },
-        Look(take c) => Ok(Viewed(view_of(tx, tables, session(tx, t, c, at)?)?)),
         ClaimDevice(take c, take subject) => {
             let mut row = session(tx, t, c, at)?
             if row.user != None || !list.starts_with(subject, b"device/") {
@@ -644,16 +774,6 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             row.device = Some(take subject)
             store.put(mut tx, t.sessions, c.id, row) ?=> |_| Storage
             Ok(Viewed(view_of(tx, tables, row)?))
-        },
-        SessionIdentity(take id, take subject) => {
-            let Some(row) = store.fetch(tx, t.sessions, id) ?=> |_| Storage else {
-                return Error(Unauthorized)
-            }
-            if row.subject != subject {
-                return Error(Unauthorized)
-            }
-            let verified = session(tx, t, Credential(id: take id, digest: clone(row.digest)), at)?
-            Ok(Viewed(view_of(tx, tables, verified)?))
         },
         Touch(take c) => {
             let row = session(tx, t, c, at)?

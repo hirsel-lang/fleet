@@ -16,9 +16,8 @@ pub fn main(_directory: Dir, config: Dir, parent_net: Net, clock: Clock, tasks: 
 fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
     errors: Stderr, argv: Args) -> Result[(), Exit] waits {
     let endpoint = media_endpoint.resolve(argv, parent_net)?
-    let origin = std.file.read_string_bounded(config, "origin", 512) ?=> |_| Exit(status: 2)
     let mut origins: List[String] = list.new()
-    list.push(mut origins, take origin)
+    list.push(mut origins, clone(endpoint.origin))
     let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Exit(status: 2)
     // The baked grant covers the host address selected at deployment.
     let relay_slots = 16u16

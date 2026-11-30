@@ -23,8 +23,9 @@ mkdir -p .local
 
 Regenerate the policy if the checkout moves or a pinned tool changes.
 
-Open the address captain prints and choose a captain name. Every listener takes
-a free loopback port, so checkouts run side by side. Hirsel dev supervises
+Open the address captain prints (http://localhost:8040) and choose a captain name. The
+page origin is fixed because the workspace dev members take it as `--origin`; every other
+listener takes a free loopback port. Hirsel dev supervises
 Ocean, the SFU and the HTTP gateway, generates the Ocean browser SDK and records
 each member's address in `<member>/.hirsel-dev/addresses.json`. Captain writes
 nginx's config from those addresses, runs nginx and shuts down both jobs on Ctrl-C. Use the TLS fixture for
@@ -77,9 +78,9 @@ A new subscription starts within 250 m and ends at 280 m.
 
 The SFU takes its signaling listen address, the UDP bind IPv4, advertised IPv4,
 TURN/TCP bind IPv4, media port and TURN port; a port of 0 takes a free one. It
-reads the page origin from `ocean-config/origin` and prints `SFU listening ADDR`.
+takes the page origin as `--origin URL` and prints `SFU listening ADDR`.
 Fly runs media on 17810, TURN on 13478 and signaling on 127.0.0.1:18005. The
-gateway takes its port and the Ocean and SFU addresses, and its service credential
+gateway takes its port, the Ocean and SFU addresses and `--origin URL`, and its service credential
 joins the private signaling Room at the SFU address.
 The harbour checks the captain's authenticated ship generation for every
 signaling request. The gateway retires seats after five seconds without

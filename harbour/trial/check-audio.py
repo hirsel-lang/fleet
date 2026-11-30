@@ -76,11 +76,11 @@ def check(args):
         if origin is None:
             site_port = closed_port()
             origin = f"http://localhost:{site_port}"
-            (args.ocean_dir / "ocean-config/origin").write_text(origin)
             ocean_port = stack.enter_context(ocean(args.ocean, args.ocean_dir,
-                                                   args.evidence / "ocean.log"))
+                                                   args.evidence / "ocean.log", origin))
             wire = f"127.0.0.1:{ocean_port}"
-            port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}"],
+            port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
+                                              "--origin", origin],
                                              args.evidence / "harbour.log",
                                              r"^LISTEN 127\.0\.0\.1:(\d+)$"))
             stack.enter_context(edge(port, wire, site_port))

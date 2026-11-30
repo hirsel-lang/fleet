@@ -215,8 +215,12 @@ def install(args):
         # The page origin and the gateway port stay fixed for both the baseline and the
         # candidate, so the browser profile and the edge carry over.
         site_port, harbour_port = free_port(), free_port()
-        provision(root, f"http://localhost:{site_port}", pem)
-        procs = Processes(str(Path(shutil.which(args.hirsel)).resolve()), root, 0,
+        provision(root, pem)
+        origin = f"http://localhost:{site_port}"
+        # The 8026 baseline reads its origin from files; the candidate takes --origin.
+        private_file(root / "ocean-config/origin", origin.encode())
+        private_file(root / "ocean-volume/harbour-private/origin", origin.encode())
+        procs = Processes(str(Path(shutil.which(args.hirsel)).resolve()), root, origin, 0,
                           hashlib.sha256(pem).hexdigest())
         build_baseline(str(Path(shutil.which(args.baseline_hirsel)).resolve()), root / "baseline",
                        root, root / "ocean-volume/harbour-private", harbour_port)
@@ -272,7 +276,8 @@ return { outcome, states };
 
 ROOM_CLOSED = """
 const until = performance.now() + 15000;
-const closed = () => __statusLog.some(([, text]) => text.startsWith('Reconnecting to the ocean'));
+const closed = () => __statusLog.some(([, text]) => text.startsWith('Reconnecting to the ocean') ||
+  text.startsWith('Your boat sign-in ended'));
 while (!closed() && performance.now() < until) await new Promise(r => setTimeout(r, 100));
 return { closed: closed(), log: __statusLog, status: document.querySelector('#status').textContent };
 """
@@ -415,7 +420,7 @@ def install_inner(root, site_port, harbour_port):
         stack.enter_context(capture_slice())
         site = stack.enter_context(edge(harbour_port, f"127.0.0.1:{BASELINE_OCEAN}", site_port))
         origin = site.origin
-        assert origin == (root / "ocean-config/origin").read_text()
+        assert origin == f"http://localhost:{site_port}"
         driver = capture_driver(stack, browser_dir / "chromedriver", evidence / "chromedriver.log")
         browser = Chrome(driver, SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[]),
                          evidence, profile, netlog=False)
@@ -437,7 +442,8 @@ def install_inner(root, site_port, harbour_port):
                           name: frame.captains.find(row => row.ship === frame.ship).name };
                     """)
                     assert berthed == {"ship": opened["ship"], "berth": 3, "name": name}, berthed
-                    refusal = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0", "--hirsel-install"], cwd=root,
+                    refusal = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0", "--origin", origin,
+                                              "--hirsel-install"], cwd=root,
                                              capture_output=True, text=True, timeout=30)
                     (evidence / "install-refused.log").write_text(refusal.stderr)
                     assert refusal.returncode != 0 and re.search(r"lock|busy|writer", refusal.stderr, re.I), (
@@ -455,7 +461,7 @@ def install_inner(root, site_port, harbour_port):
         # The pinned Hirsel reads a newer Store format than the 8026 baseline wrote. An old
         # Store is refused by name, never opened or rewritten; the deployment starts a fresh
         # Store (DECISIONS: a Store format change redeploys on a fresh volume).
-        old_format = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0"], cwd=root,
+        old_format = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0", "--origin", origin], cwd=root,
                                     capture_output=True, text=True, timeout=60)
         (evidence / "old-format-refused.log").write_text(old_format.stderr)
         assert old_format.returncode != 0 and "UnsupportedDescribeVersion" in old_format.stderr, (
@@ -599,7 +605,7 @@ def install_inner(root, site_port, harbour_port):
                   + json.dumps({"seconds": round(time.monotonic() - revoked_at, 1), **closed}),
                   flush=True)
 
-        lifecycle(root, started=recovered, signed_in=signed_in,
+        lifecycle(root, origin, started=recovered, signed_in=signed_in,
                   capture=capture.command, pixels=check_pixels,
                   revoked=(arm_revocation, check_revocation), harbour_port=harbour_port)
         candidate = (evidence / "ocean.log").read_text()

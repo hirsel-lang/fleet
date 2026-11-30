@@ -7,8 +7,12 @@ const REFRESH_EARLY_MS: u64 = 120000
 // A captain whose provider never answers holds one runner; the others keep working.
 pub const STEP_RUNNERS: u64 = 3
 
+// A change runs the recovered transaction; a look reads the `look` query through
+// one fence, so it commits nothing.
+type LedgerAsk: send = Change(ocean.accounts.Op) | Look(ocean.accounts.Lookup)
+
 type LedgerCall: send {
-    op: ocean.accounts.Op,
+    request: LedgerAsk,
     reply: Sender[Result[ocean.accounts.Reply, u16]],
 }
 
@@ -40,41 +44,75 @@ fn serve_ledger(take job: LedgerTask) waits {
         Some(clone(seed))
     }))
     let entry = runner.client.transact_entry(code.describe(ocean.accounts.change))
+    let read = runner.client.query_as_entry(code.describe(ocean.accounts.look), runner.slots())
     let mut active: Option[runner.client.Client] = None
     while let Ok(take call) = channel.receive(calls) {
-        let LedgerCall(op: take op, reply: take to) = take call
+        let LedgerCall(request: take request, reply: take to) = take call
+        let reused = match view active {
+            Some(_) => true,
+            None => false,
+        }
         let mut link = match replace(mut active, None) {
             Some(take client) => take client,
-            None => {
-                let ready = runner.client.client_at(ports.tasks, runner.client.worker_cost(
-                    SocketWorkers), ports.net, ports.clock, ports.random, ports.keys,
-                    std.wsock.defaults(std.http_origin.native_origin()), ports.address,
-                    ocean.ocean_route.authority(ports.address), runner.credential.shared(
-                    credential), None, 3000)
-                match take ready {
-                    Ok(take client) => take client,
-                    Error(_) => {
-                        let _ = channel.try_send(to, Error(503))
-                        continue
-                    },
-                }
+            None => match connect(ports, credential) {
+                Some(take client) => take client,
+                None => {
+                    let _ = channel.try_send(to, Error(503))
+                    continue
+                },
             },
         }
-        let outcome: Result[ocean.accounts.Reply, u16] = match runner.client.call(mut link, entry,
-            take op, 5000) {
-            Ok(got) => {
-                let value: Result[ocean.accounts.Reply, u16] = match got.answer {
-                    Returned(Ok(Refused(f))) => Error(fault_status(f)),
-                    Returned(Ok(v)) => Ok(clone(v)),
-                    Returned(Error(f)) => Error(fault_status(f)),
-                    _ => Error(503),
-                }
-                active = Some(take link)
-                take value
+        let outcome: Result[ocean.accounts.Reply, u16] = match take request {
+            Change(take op) => match runner.client.call(mut link, entry, take op, 5000) {
+                Ok(got) => {
+                    let value: Result[ocean.accounts.Reply, u16] = match got.answer {
+                        Returned(Ok(Refused(f))) => Error(fault_status(f)),
+                        Returned(Ok(v)) => Ok(clone(v)),
+                        Returned(Error(f)) => Error(fault_status(f)),
+                        _ => Error(503),
+                    }
+                    active = Some(take link)
+                    take value
+                },
+                Error(_) => {
+                    runner.client.close(take link)
+                    Error(503)
+                },
             },
-            Error(_) => {
-                runner.client.close(take link)
-                Error(503)
+            Look(take q) => {
+                let again: ocean.accounts.Lookup = clone(q)
+                match runner.client.fence(mut link, read, take q, ports.tasks, 5000) {
+                    Ok(seen) => {
+                        active = Some(take link)
+                        look_reply(seen.value)
+                    },
+                    // A read is idempotent: a reused link the Place has since closed (a
+                    // restart) reconnects and reads once more.
+                    Error(_) if reused => {
+                        runner.client.close(take link)
+                        match connect(ports, credential) {
+                            Some(take opened) => {
+                                let mut fresh = take opened
+                                match runner.client.fence(mut fresh, read, take again, ports.tasks,
+                                    5000) {
+                                    Ok(seen) => {
+                                        active = Some(take fresh)
+                                        look_reply(seen.value)
+                                    },
+                                    Error(_) => {
+                                        runner.client.close(take fresh)
+                                        Error(503)
+                                    },
+                                }
+                            },
+                            None => Error(503),
+                        }
+                    },
+                    Error(_) => {
+                        runner.client.close(take link)
+                        Error(503)
+                    },
+                }
             },
         }
         let _ = channel.try_send(to, take outcome)
@@ -85,11 +123,44 @@ fn serve_ledger(take job: LedgerTask) waits {
     let _ = std.task.cancel_join(take source)
 }
 
+fn connect(ports: ocean.bridge.Ports, credential: runner.credential.Handle) -> Option[
+    runner.client.Client] waits {
+    match runner.client.client_at(ports.tasks, runner.client.worker_cost(SocketWorkers), ports.net,
+        ports.clock, ports.random, ports.keys, std.wsock.defaults(std.http_origin.native_origin()),
+        ports.address, ocean.ocean_route.authority(ports.address), runner.credential.shared(
+        credential), None, 3000) {
+        Ok(take client) => Some(take client),
+        Error(_) => None,
+    }
+}
+
+fn look_reply(value: Result[ocean.accounts.View, ocean.accounts.Fault]) -> Result[
+    ocean.accounts.Reply, u16] {
+    match value {
+        Ok(v) => Ok(Viewed(clone(v))),
+        Error(f) => Error(fault_status(clone(f))),
+    }
+}
+
 fn ledger(to: Sender[LedgerCall], take op: ocean.accounts.Op) -> Result[ocean.accounts.Reply,
     u16] waits {
+    ledger_ask(to, Change(take op))
+}
+
+// A live session's View. The query cannot read the clock, so expiry is checked here.
+fn look(to: Sender[LedgerCall], clock: Clock, take q: ocean.accounts.Lookup) -> Result[
+    ocean.accounts.View, u16] waits {
+    let v = viewed(ledger_ask(to, Look(take q)))?
+    if host.wall_ms(clock) >= v.expires_at {
+        return Error(401)
+    }
+    Ok(v)
+}
+
+fn ledger_ask(to: Sender[LedgerCall], take request: LedgerAsk) -> Result[ocean.accounts.Reply, u16] waits {
     let (reply, from): (Sender[Result[ocean.accounts.Reply, u16]], Receiver[Result[
         ocean.accounts.Reply, u16]]) = channel.new(1)
-    if let Error(_) = channel.send(to, LedgerCall(op: take op, reply: take reply)) {
+    if let Error(_) = channel.send(to, LedgerCall(request: take request, reply: take reply)) {
         return Error(503)
     }
     match channel.receive(from) {
@@ -831,6 +902,7 @@ fn ask[T: send](to: Sender[WorkerCall], take call: WorkerCall, from: Receiver[Re
 
 type MediaVerifier: send {
     ledger: Sender[LedgerCall],
+    clock: Clock,
     calls: Receiver[BoatVerify],
 }
 
@@ -845,11 +917,11 @@ fn viewer_of(id: String, v: ocean.accounts.View) -> Option[BoatViewer] {
         subject: clone(v.subject), grant_epoch: v.epoch))
 }
 
-fn media_viewer(to: Sender[LedgerCall], viewer: BoatViewer) -> bool waits {
+fn media_viewer(to: Sender[LedgerCall], clock: Clock, viewer: BoatViewer) -> bool waits {
     let Ok(id) = string.from_utf8(clone(viewer.session)) else {
         return false
     }
-    let Ok(v) = viewed(ledger(to, SessionIdentity(clone(id), clone(viewer.subject)))) else {
+    let Ok(v) = look(to, clock, Identity(clone(id), clone(viewer.subject))) else {
         return false
     }
     viewer_of(id, v) == Some(clone(viewer))
@@ -867,7 +939,7 @@ fn verify_media(take verifier: MediaVerifier) waits {
                     _ => false,
                 }
                 let answer = current && match view viewer {
-                    Some(v) => media_viewer(verifier.ledger, v),
+                    Some(v) => media_viewer(verifier.ledger, verifier.clock, v),
                     None => true,
                 }
                 let _ = channel.try_send(reply, answer)

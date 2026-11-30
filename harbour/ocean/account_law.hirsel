@@ -25,6 +25,30 @@ fn act(mut db: store.Db, tables: berths.Tables, take op: accounts.Op) -> Result[
     }
 }
 
+// The gateway's read: the `look` query plus the gateway's own expiry check.
+fn gateway_look(mut tx: store.Tx, input: (berths.Tables, accounts.Credential)) -> Result[
+    accounts.Reply, accounts.Fault] {
+    let at = store.info(mut tx).at
+    let caller = store.Caller(issuer: 2, subject: b"fleet.gateway")
+    let answer = accounts.look(tx, input.0, caller, Cookie(clone(input.1))) ?=> |_| Storage
+    let value: Result[accounts.View, accounts.Fault] = clone(answer.value)
+    let v = value?
+    if at >= v.expires_at {
+        return Error(Unauthorized)
+    }
+    Ok(Viewed(take v))
+}
+
+fn look(mut db: store.Db, tables: berths.Tables, take c: accounts.Credential) -> Result[
+    accounts.Reply, accounts.Fault] waits {
+    let context: (berths.Tables, accounts.Credential) = (store.copy_env(tables), take c)
+    match store.run(mut db, None, context, gateway_look) ?=> |_| Storage {
+        Committed(done) => Ok(clone(done.value)),
+        Aborted(undone) => Error(clone(undone.value)),
+        _ => Error(Storage),
+    }
+}
+
 fn bytes32(seed: Bytes) -> Bytes {
     let hashed = std.sha256.hash(seed)
     let mut out: Bytes = list.with_capacity(32)
@@ -270,24 +294,24 @@ fn one_ceremony_mints_one_session_and_one_captain(parent: Dir, wall: Clock, rand
         session_fresh(b"tab/raced"))), Stale) {
         return Error(7u64)
     }
-    if !fault_is(act(mut db, tables, Look(cred(visitor))), Unauthorized) {
+    if !fault_is(look(mut db, tables, cred(visitor)), Unauthorized) {
         return Error(8u64)
     }
     // A second browser signing in as the same Boat user gets the same captain.
     let other = sign_in(mut db, tables, string.from("user-1"), b"phone", all_scopes())?
-    let second = viewed(act(mut db, tables, Look(cred(other))), 9u64)?
+    let second = viewed(look(mut db, tables, cred(other)), 9u64)?
     if second.subject != first.subject || second.ship != first.ship || first.ship == None {
         return Error(10u64)
     }
     // A different Boat user gets a different captain.
     let stranger = sign_in(mut db, tables, string.from("user-2"), b"stranger", all_scopes())?
-    let third = viewed(act(mut db, tables, Look(cred(stranger))), 11u64)?
+    let third = viewed(look(mut db, tables, cred(stranger)), 11u64)?
     if third.subject == first.subject || third.ship == first.ship {
         return Error(12u64)
     }
     // The session ends after 24 hours.
     clock.set_wall(mut hand, T0 + 86400000)
-    if !fault_is(act(mut db, tables, Look(cred(signed))), Unauthorized) {
+    if !fault_is(look(mut db, tables, cred(signed)), Unauthorized) {
         return Error(13u64)
     }
     result.unwrap(store.close(take db))
@@ -305,7 +329,7 @@ fn tabs_orgs_and_restarts_keep_one_frozen_create(parent: Dir, wall: Clock, rando
     let mut db = db0
     let user = string.from("user-1")
     let signed = sign_in(mut db, tables, clone(user), b"one", all_scopes())?
-    let epoch = (viewed(act(mut db, tables, Look(cred(signed))), 1u64)?).epoch
+    let epoch = (viewed(look(mut db, tables, cred(signed)), 1u64)?).epoch
     let intent = string.from("intent-0123456789ab")
     let key = string.from("idem.fixture.one.000000000000000000")
     let body = std.http.copy_bytes(b"{\"name\":\"fleet-a\"}")
@@ -343,7 +367,7 @@ fn tabs_orgs_and_restarts_keep_one_frozen_create(parent: Dir, wall: Clock, rando
     }
     // Another user whose create answers with an already-claimed sandbox is held, not landed.
     let thief = sign_in(mut reopened, again, string.from("user-2"), b"thief", all_scopes())?
-    let thief_epoch = (viewed(act(mut reopened, again, Look(cred(thief))), 14u64)?).epoch
+    let thief_epoch = (viewed(look(mut reopened, again, cred(thief)), 14u64)?).epoch
     let other_intent = string.from("intent-thief-0123456")
     act(mut reopened, again, Create(cred(thief), string.from("org-a"), None, clone(other_intent),
         string.from("idem.fixture.thief.0000000000000000"), std.http.copy_bytes(b"{}"),
@@ -378,19 +402,19 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     let body = std.http.copy_bytes(b"{}")
     // Cancellation before the request is sent removes the intent.
     let a = sign_in(mut db, tables, string.from("a"), b"a", all_scopes())?
-    let ea = (viewed(act(mut db, tables, Look(cred(a))), 1u64)?).epoch
+    let ea = (viewed(look(mut db, tables, cred(a)), 1u64)?).epoch
     act(mut db, tables, Create(cred(a), string.from("o"), None, clone(intent), clone(key), clone(
         body), ea)) ?=> |_| 2u64
     act(mut db, tables, Disconnect(cred(a), session_fresh(b"a/after"))) ?=> |_| 3u64
     if let Ok(_) = act(mut db, tables, Advance(string.from("a"), clone(intent), Issued)) {
         return Error(4u64)
     }
-    if !fault_is(act(mut db, tables, Look(cred(a))), Unauthorized) {
+    if !fault_is(look(mut db, tables, cred(a)), Unauthorized) {
         return Error(5u64)
     }
     // Lost consent.
     let b = sign_in(mut db, tables, string.from("b"), b"b", all_scopes())?
-    let eb = (viewed(act(mut db, tables, Look(cred(b))), 6u64)?).epoch
+    let eb = (viewed(look(mut db, tables, cred(b)), 6u64)?).epoch
     act(mut db, tables, Create(cred(b), string.from("o"), None, clone(intent), clone(key), clone(
         body), eb)) ?=> |_| 7u64
     let wb = work(mut db, tables, string.from("b"), 8u64)?
@@ -403,7 +427,7 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     }
     // A refresh that drops a paid scope.
     let c = sign_in(mut db, tables, string.from("c"), b"c", all_scopes())?
-    let ec = (viewed(act(mut db, tables, Look(cred(c))), 12u64)?).epoch
+    let ec = (viewed(look(mut db, tables, cred(c)), 12u64)?).epoch
     act(mut db, tables, Create(cred(c), string.from("o"), None, clone(intent), clone(key), clone(
         body), ec)) ?=> |_| 13u64
     let wc = work(mut db, tables, string.from("c"), 14u64)?
@@ -422,19 +446,19 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     let mut read_only: List[String] = list.new()
     list.push(mut read_only, string.from("sandbox.read"))
     let d = sign_in(mut db, tables, string.from("d"), b"d", take read_only)?
-    let ed = (viewed(act(mut db, tables, Look(cred(d))), 19u64)?).epoch
+    let ed = (viewed(look(mut db, tables, cred(d)), 19u64)?).epoch
     if !fault_is(act(mut db, tables, Create(cred(d), string.from("o"), None, clone(intent), clone(
         key), clone(body), ed)), Forbidden) {
         return Error(20u64)
     }
     // Inactivity expiry fences sessions and stops a planned create.
     let e = sign_in(mut db, tables, string.from("e"), b"e", all_scopes())?
-    let ee = (viewed(act(mut db, tables, Look(cred(e))), 21u64)?).epoch
+    let ee = (viewed(look(mut db, tables, cred(e)), 21u64)?).epoch
     act(mut db, tables, Create(cred(e), string.from("o"), None, clone(intent), clone(key), clone(
         body), ee)) ?=> |_| 22u64
     // The expiry trigger firing before the session's expiry leaves it valid.
     fire(mut db, tables, string.from("e"), accounts.EXPIRY) ?=> |_| 23u64
-    let _ = viewed(act(mut db, tables, Look(cred(e))), 26u64)?
+    let _ = viewed(look(mut db, tables, cred(e)), 26u64)?
     clock.set_wall(mut hand, T0 + 86400001)
     fire(mut db, tables, string.from("e"), accounts.EXPIRY) ?=> |_| 24u64
     if let Ok(_) = act(mut db, tables, Advance(string.from("e"), clone(intent), Issued)) {
@@ -503,7 +527,7 @@ fn borrowed_targets_survive_disconnect_and_owned_ones_are_retired(parent: Dir, w
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
     let mut db = db0
     let lender = sign_in(mut db, tables, string.from("lend"), b"lend", all_scopes())?
-    let el = (viewed(act(mut db, tables, Look(cred(lender))), 1u64)?).epoch
+    let el = (viewed(look(mut db, tables, cred(lender)), 1u64)?).epoch
     act(mut db, tables, Attach(cred(lender), string.from("o"), string.from("sbx-mine"),
         el)) ?=> |_| 2u64
     act(mut db, tables, Disconnect(cred(lender), session_fresh(b"lend/after"))) ?=> |_| 3u64
@@ -514,7 +538,7 @@ fn borrowed_targets_survive_disconnect_and_owned_ones_are_retired(parent: Dir, w
     act(mut db, tables, Advance(string.from("lend"), string.from(""), Released)) ?=> |_| 5u64
     // Owned target: disconnect retires it, delete is journaled and released only after it lands.
     let owner = sign_in(mut db, tables, string.from("own"), b"own", all_scopes())?
-    let eo = (viewed(act(mut db, tables, Look(cred(owner))), 6u64)?).epoch
+    let eo = (viewed(look(mut db, tables, cred(owner)), 6u64)?).epoch
     let intent = string.from("intent-0123456789ab")
     act(mut db, tables, Create(cred(owner), string.from("o"), None, clone(intent), string.from(
         "idem.fixture.one.000000000000000000"), std.http.copy_bytes(b"{}"), eo)) ?=> |_| 7u64
@@ -560,7 +584,7 @@ fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, ran
     let mut db = db0
     let user = string.from("seat")
     let browser = sign_in(mut db, tables, clone(user), b"seat", all_scopes())?
-    let epoch = (viewed(act(mut db, tables, Look(cred(browser))), 1u64)?).epoch
+    let epoch = (viewed(look(mut db, tables, cred(browser)), 1u64)?).epoch
     act(mut db, tables, Attach(cred(browser), string.from("o"), string.from("sbx-seat"),
         epoch)) ?=> |_| 2u64
     fire(mut db, tables, clone(user), accounts.BIND) ?=> |_| 3u64
@@ -682,7 +706,7 @@ fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Cl
     let mut sea = ocean(7)
     let user = string.from("late")
     let browser = sign_in(mut d.db, tables, clone(user), b"late", all_scopes())?
-    let epoch = (viewed(act(mut d.db, tables, Look(cred(browser))), 1u64)?).epoch
+    let epoch = (viewed(look(mut d.db, tables, cred(browser)), 1u64)?).epoch
     act(mut d.db, tables, Attach(cred(browser), string.from("o"), string.from("sbx-late"),
         epoch)) ?=> |_| 2u64
     let Ok(Target(captain, _, _)) = act(mut d.db, tables, GetCapture(clone(user))) else {

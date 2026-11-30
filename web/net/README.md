@@ -36,8 +36,8 @@ native development fixture, generate them into the served web directory:
 hirsel sdk ts /path/to/ocean --output web/net/sdk/ocean
 ```
 
-Run Chromium against the proxy with the same origin in
-`ocean-config/origin`. The native test runner starts that proxy using the
+Run Chromium against the proxy at the origin the native processes take as
+`--origin`. The native test runner starts that proxy using the
 release's Nginx routes:
 
 ```sh

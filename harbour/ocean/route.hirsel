@@ -1,15 +1,31 @@
+// The value after `name` in argv, or None when the flag or its value is absent.
+pub fn flag(argv: Args, name: String) -> Option[String] {
+    for i in 0u64 .. args.len(argv) {
+        let Some(key) = args.get(argv, i) else {
+            return None
+        }
+        if key == name {
+            let Some(text) = args.get(argv, i + 1) else {
+                return None
+            }
+            return Some(string.from(text))
+        }
+    }
+    None
+}
+
 // The ocean Place listens where its launcher says: `--listen ADDR`. Port 0 takes the
 // listener hirsel dev hands it, or any free loopback port.
 pub fn listen(argv: Args) -> Result[Addr, Exit] {
-    for i in 0u64 .. args.len(argv) {
-        if args.get(argv, i) == Some("--listen") {
-            let Some(text) = args.get(argv, i + 1) else {
-                return Error(Exit(status: 64))
-            }
-            return Ok(std.net.parse_addr(string.from(text)) ?=> |_| Exit(status: 64))
-        }
+    let Some(text) = flag(argv, "--listen") else {
+        return Error(Exit(status: 64))
     }
-    Error(Exit(status: 64))
+    Ok(std.net.parse_addr(text) ?=> |_| Exit(status: 64))
+}
+
+// The browser origin the deployment serves Fleet from: `--origin URL`.
+pub fn origin(argv: Args) -> Option[String] {
+    flag(argv, "--origin")
 }
 
 pub fn address_text(address: Addr) -> String {

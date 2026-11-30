@@ -140,7 +140,7 @@ def run(args, evidence):
     shutil.rmtree(state, ignore_errors=True)
     for name in ("ocean-config", "ocean-volume"):
         (state / name).mkdir(parents=True)
-    subprocess.run([sys.executable, "-B", "measure/install.py", str(state), origin], cwd=m.ROOT,
+    subprocess.run([sys.executable, "-B", "measure/install.py", str(state)], cwd=m.ROOT,
                    check=True)
     env = dict(os.environ, PATH=str(Path(shutil.which(m.HIRSEL)).parent) + ":/usr/bin:/bin")
     manifest = m.ROOT / "hirsel.hcfg"
@@ -157,9 +157,9 @@ def run(args, evidence):
             f'Literal("0.0.0.0"), Literal("{PUBLIC_IP}"), Literal("0.0.0.0"), '
             f'Literal("{MEDIA_PORT}"), Literal("{TURN_PORT}")', original, count=1))
         stack.callback(manifest.write_text, original)
-        ocean, sfu = m.dev_stack(stack, evidence, env)
+        ocean, sfu = m.dev_stack(stack, evidence, env, origin)
         ports = stack.enter_context(m.service(m.harbour_command(m.gateway_fixture(work / "fixture", capture=True),
-                                                                ocean, sfu),
+                                                                ocean, sfu, origin),
                                               evidence / "harbour.log", m.HARBOUR_READY, env=env,
                                               names=("hirsel", "program")))
         edge = m.Edge(cert, key, int(ports[0]), ocean, bind="0.0.0.0",
