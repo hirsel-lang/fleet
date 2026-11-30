@@ -1,7 +1,7 @@
 """A full-screen X window for the guest media suites.
 
 Key presses paint it blue, pointer presses yellow and the harness can repaint
-it through a FIFO. Every key and button transition it receives is appended to
+it through a FIFO. Key auto-repeat is off, so a held key is one press. Every key and button transition it receives is appended to
 the event log, so the suite can count releases and late operations.
 """
 import ctypes as c
@@ -33,6 +33,7 @@ def main():
     x.XPending.argtypes = x.XFlush.argtypes = x.XConnectionNumber.argtypes = [ptr]
     x.XNextEvent.argtypes = [ptr, c.c_void_p]
     x.XSetInputFocus.argtypes = [ptr, xid, c.c_int, c.c_ulong]
+    x.XAutoRepeatOff.argtypes = [ptr]
     d = x.XOpenDisplay(display_name.encode())
     if not d:
         sys.exit("display unavailable")
@@ -40,6 +41,8 @@ def main():
     window = x.XCreateSimpleWindow(d, x.XDefaultRootWindow(d), 0, 0, width, height, 0, 0,
                                    COLORS["green"])
     x.XSelectInput(d, window, MASKS)
+    # A held key must log one press, and must not repaint over a pointer press.
+    x.XAutoRepeatOff(d)
     x.XMapRaised(d, window)
     x.XFlush(d)
     event = (c.c_char * 192)()

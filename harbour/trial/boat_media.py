@@ -37,6 +37,7 @@ EDGE_PORT = 8443
 ORIGIN = f"https://localhost:{EDGE_PORT}"
 OCEAN_WIRE = 18006
 KEY_A = 38
+X_KEY_A = KEY_A + 8  # The desk logs X keycodes, which are evdev codes plus 8.
 SAIL_CAP = 4
 DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
             "yellow": [255, 208, 0], "white": [255, 255, 255]}
@@ -704,15 +705,15 @@ def capture_suite(args, evidence):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             seen, _ = desk_events(events, mark)
-            if f"key {KEY_A} down" in seen and "button 1 down" in seen:
+            if f"key {X_KEY_A} down" in seen and "button 1 down" in seen:
                 break
             time.sleep(.1)
-        law(results, "key held and pointer dragged on X", f"key {KEY_A} down" in seen and
+        law(results, "key held and pointer dragged on X", f"key {X_KEY_A} down" in seen and
             "button 1 down" in seen and "motion" in seen, {"events": seen[-8:]})
         time.sleep(1)
         seen, _ = desk_events(events, mark)
         law(results, "lost guest reply redelivers input exactly once",
-            edge.dropped == 1 and seen.count(f"key {KEY_A} down") == 1 and
+            edge.dropped == 1 and seen.count(f"key {X_KEY_A} down") == 1 and
             seen.count("button 1 down") == 1, {"dropped": edge.dropped, "events": seen[-8:]})
         north.until("sailPixels() && " + "((p) => p.center[0] > 150 && p.center[1] > 120 && "
                     "p.center[2] < 90)(sailPixels())", 10, "yellow drag frame reached the viewer")
@@ -729,9 +730,9 @@ def capture_suite(args, evidence):
         law(results, "delayed old-epoch event refused", status in (403, 409), {"status": status})
         time.sleep(4)
         seen, _ = desk_events(events, mark)
-        releases = [e for e in seen if e in (f"key {KEY_A} up", "button 1 up")]
+        releases = [e for e in seen if e in (f"key {X_KEY_A} up", "button 1 up")]
         law(results, "revoke releases key and button exactly once",
-            sorted(releases) == sorted([f"key {KEY_A} up", "button 1 up"]) and
+            sorted(releases) == sorted([f"key {X_KEY_A} up", "button 1 up"]) and
             not [e for e in seen if e.endswith("down")], {"events": seen})
         mark = desk_events(events)[1]
         time.sleep(3)
