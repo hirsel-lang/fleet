@@ -62,7 +62,9 @@ class Boat:
 """)
 
     def __call__(self, *argv, timeout=420):
-        command = [m.HIRSEL, "run", str(self.package), "--entry",
+        # FLEET_BOAT_PREFIX runs the Boat client elsewhere, e.g. in the host network namespace.
+        command = [*os.environ.get("FLEET_BOAT_PREFIX", "").split(), m.HIRSEL, "run",
+                   str(self.package), "--entry",
                    "hirsel.ai/fleet/boat_real@1/main/real", "--dir", str(self.assets),
                    "--grant", NET, "--grant", "Clock", "--grant", "Tasks", "--grant", "Stdout",
                    "--grant", f"Secret:api_key=file:{KEY} to boat.dev", "--", *argv]
@@ -90,7 +92,13 @@ def heredoc(path, data):
 
 
 def ingress(action):
-    """Temporary IPv4 test ingress for the sandbox, removed when the suite ends."""
+    """Temporary IPv4 test ingress for the sandbox, removed when the suite ends.
+
+    FLEET_PUBLIC_NET names a script taking up|down for hosts that route the suite
+    ports some other way (for example into a network namespace)."""
+    if script := os.environ.get("FLEET_PUBLIC_NET"):
+        subprocess.run([script, "up" if action == "add" else "down"], check=action == "add")
+        return
     for rule in INGRESS:
         verb = ["allow", rule] if action == "add" else ["delete", "allow", rule]
         subprocess.run(["sudo", "-n", "ufw", *verb], check=False, capture_output=True)

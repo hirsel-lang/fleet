@@ -37,6 +37,9 @@ EDGE_PORT = 8443
 ORIGIN = f"https://localhost:{EDGE_PORT}"
 OCEAN_WIRE = 18006
 KEY_A = 38
+SAIL_CAP = 4
+DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
+            "yellow": [255, 208, 0], "white": [255, 255, 255]}
 
 
 # The play page imports the packed unkernel module even when sailing a Boat
@@ -150,6 +153,9 @@ class Edge(threading.Thread):
         self.helper = helper.read_bytes() if helper else None
         self.listener = socket.create_server((bind, EDGE_PORT), reuse_port=False)
         self.closed = False
+        # When armed, the next guest reply that carries input events is lost in transit.
+        self.drop_events = threading.Event()
+        self.dropped = 0
 
     def run(self):
         while not self.closed:
@@ -187,6 +193,8 @@ class Edge(threading.Thread):
         except (OSError, ValueError, ssl.SSLError):
             raw.close()
             return
+        if path == b"/ocean/boat-guest" and self.drop_events.is_set():
+            return self.lossy(client, upstream)
         pair = {client: upstream, upstream: client}
         try:
             while True:
@@ -198,6 +206,39 @@ class Edge(threading.Thread):
                     if not block:
                         return
                     pair[source].sendall(block)
+        except (OSError, ssl.SSLError):
+            return
+        finally:
+            client.close()
+            upstream.close()
+
+    def lossy(self, client, upstream):
+        """Relay one guest exchange, withholding the reply if it delivers input events."""
+        reply = b""
+        try:
+            while True:
+                ready = [client] if client.pending() else \
+                    select.select([client, upstream], [], [], 30)[0]
+                if not ready:
+                    return
+                for source in ready:
+                    block = source.recv(65536)
+                    if source is client:
+                        if not block:
+                            return
+                        upstream.sendall(block)
+                        continue
+                    reply += block
+                    head, _, body = reply.partition(b"\r\n\r\n")
+                    length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                    if block and not (length and len(body) >= int(length.group(1))):
+                        continue
+                    if b'"sequence"' in body and self.drop_events.is_set():
+                        self.drop_events.clear()
+                        self.dropped += 1
+                        return
+                    client.sendall(reply)
+                    return
         except (OSError, ssl.SSLError):
             return
         finally:
@@ -303,6 +344,56 @@ window.sailPixels = () => {
   return {width: v.videoWidth, height: v.videoHeight, center: mean(288, 208, 64, 64),
           top: mean(0, 0, 640, 24), bottom: mean(0, 456, 640, 24)};
 };
+window.negotiations = [];
+const remote = RTCPeerConnection.prototype.setRemoteDescription;
+RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
+  negotiations.push({type: desc.type, bytes: desc.sdp.length,
+                     sections: desc.sdp.split(/\r?\nm=/).length - 1});
+  return remote.call(this, desc);
+};
+window.textures = new Map();
+window.misbound = [];
+if (location.pathname.startsWith('/play/')) import('/net/media.js').then(({SailMedia}) => {
+  const start = SailMedia.prototype.start;
+  SailMedia.prototype.start = function (...args) {
+    window.viewer = this;
+    const put = this.view.setSailSource;
+    this.view.setSailSource = (ship, source, meta) => {
+      if (source) textures.set(ship, source); else textures.delete(ship);
+      return put.call(this.view, ship, source, meta);
+    };
+    return start.apply(this, args);
+  };
+  const frame = SailMedia.prototype.frame;
+  SailMedia.prototype.frame = function (f) { frame.call(this, f); window.scene = f; };
+});
+const centre = src => {
+  const c = document.createElement('canvas'); c.width = c.height = 1;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(src, src.width / 2 - 2, src.height / 2 - 2, 4, 4, 0, 0, 1, 1);
+  return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+};
+const error = (a, b) => a.reduce((n, v, i) => n + (v - b[i]) ** 2, 0);
+window.sailSamples = names => {
+  const own = scene.ships.find(s => s.isSelf);
+  return names.map(id => {
+    const ship = scene.ships.find(s => s.id === id), src = textures.get(id);
+    return {id, lod: ship?.lod, meters: ship && Math.hypot(ship.x - own.x, ship.z - own.z),
+            width: src?.width, color: src?.width ? centre(src) : null,
+            last: viewer.watches.get(id)?.last ?? 0};
+  });
+};
+// Every 100 ms, every decoded sail must show its own captain's desktop colour.
+window.watchColours = expected => setInterval(() => {
+  for (const [ship, src] of textures) {
+    const want = expected[ship];
+    if (!want || !src.width) continue;
+    const got = centre(src);
+    if (error(got, want) < 45 ** 2) continue;
+    const owner = Object.keys(expected).find(id => error(got, expected[id]) < 45 ** 2);
+    if (owner) misbound.push({ship, owner, got});
+  }
+}, 100);
 """
 
 
@@ -413,6 +504,12 @@ def capture_suite(args, evidence):
         (state / name).mkdir(parents=True)
     subprocess.run([sys.executable, "-B", "measure/install.py", str(state), ORIGIN], cwd=ROOT,
                    check=True)
+    # A measured desktop decoder cap of four, so a fifth source must stay a pennant.
+    measured = state / "ocean-volume/harbour-private/measure-results"
+    measured.mkdir(exist_ok=True)
+    (measured / "desktop-suite.json").write_text(json.dumps({
+        "captain": "Sam", "device": "desktop", "scope": "desktop", "cap": SAIL_CAP,
+        "details": "{}"}))
     env = dict(os.environ, PATH=str(Path(shutil.which(HIRSEL)).parent) + ":/usr/bin:/bin")
     with ExitStack() as stack:
         stack.enter_context(service([HIRSEL, "dev", ".", "--fresh"], evidence / "dev.log",
@@ -558,6 +655,7 @@ def capture_suite(args, evidence):
                                  sessions["relay"])
         law(results, "third caller refused during a lease", status == 403, {"status": status})
         mark = desk_events(events)[1]
+        edge.drop_events.set()
         status, _ = fixture.post("control/input", {"target": target, "publish_epoch": "1",
                                                    "input_epoch": epoch, "sequence": "1",
                                                    "events": [{"Key": [KEY_A, True]},
@@ -574,6 +672,11 @@ def capture_suite(args, evidence):
             time.sleep(.1)
         law(results, "key held and pointer dragged on X", f"key {KEY_A} down" in seen and
             "button 1 down" in seen and "motion" in seen, {"events": seen[-8:]})
+        time.sleep(1)
+        seen, _ = desk_events(events, mark)
+        law(results, "lost guest reply redelivers input exactly once",
+            edge.dropped == 1 and seen.count(f"key {KEY_A} down") == 1 and
+            seen.count("button 1 down") == 1, {"dropped": edge.dropped, "events": seen[-8:]})
         north.until("sailPixels() && " + "((p) => p.center[0] > 150 && p.center[1] > 120 && "
                     "p.center[2] < 90)(sailPixels())", 10, "yellow drag frame reached the viewer")
         law(results, "input visible to viewers", True, north.js("return sailPixels()"))
@@ -613,10 +716,159 @@ def capture_suite(args, evidence):
         law(results, "retired publisher stops reaching open viewers",
             last["frames"] == mid["frames"] or last["streams"] == 0,
             {"before": before["frames"], "after": [mid["frames"], last["frames"]]})
+        sails_stage(stack, work, evidence, fixture, browsers, ca, args, results)
     (evidence / "capture.json").write_text(json.dumps(results, indent=2))
     failed = [r["law"] for r in results if not r["ok"]]
     print(f"capture: {len(results) - len(failed)}/{len(results)} laws passed", flush=True)
     return not failed
+
+
+def guest_desktop(stack, work, evidence, name, color, args, ca):
+    """One Xvfb desktop of a solid colour with the guest helper in its own browser scope."""
+    display = f":{110 + (os.getpid() + len(list(work.glob('desk-*')))) % 80}"
+    stack.enter_context(service(["/usr/bin/Xvfb", display, "-screen", "0", "1280x720x24",
+                                 "-nolisten", "tcp"], evidence / f"xvfb-{name}.log",
+                                names=("Xvfb",)))
+    time.sleep(1)
+    fifo = work / f"desk-{name}"
+    os.mkfifo(fifo)
+    stack.enter_context(service([sys.executable, "-I", str(ROOT / "harbour/trial/boat_desk.py"),
+                                 display, str(evidence / f"desk-{name}.events"), str(fifo)],
+                                evidence / f"desk-{name}.log", names=("python3", "python")))
+    painter = os.open(fifo, os.O_WRONLY)
+    stack.callback(os.close, painter)
+    os.write(painter, color.encode() + b"\n")
+    helper = subprocess.run(
+        ["systemd-run", "--user", "--scope", "--quiet", f"--unit=hirsel-8029-guest-{name}-{os.getpid()}",
+         "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "guest/desktop.py"),
+         ORIGIN, "--display", display, "--chrome", str(args.chrome), "--ca", str(ca)],
+        capture_output=True, text=True, timeout=90, env=dict(os.environ, DISPLAY=display))
+    if helper.returncode != 0:
+        raise Failed(f"guest helper {name}: " + helper.stderr.strip()[-300:])
+    return json.loads(helper.stdout.strip().splitlines()[-1])["ticket"]
+
+
+def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
+    """Five guest sources against a viewer whose measured decoder cap is four."""
+    host, viewer = browsers["stranger"], browsers["north"]
+    colors = list(DESK_RGB)
+    devices = [secrets.token_hex(32) for _ in range(len(colors) + 1)]
+    ships = host.js("""const {HarbourSession} = await import('/net/session.js');
+        window.owners = [];
+        for (const [i, device] of args[0].entries()) {
+          owners.push(await HarbourSession.open({name: 'sail' + i + args[1],
+                                                 credential: async () => device}));
+        }
+        return owners.map(s => s.prediction.current.ship);""", devices, os.getpid() % 1000)
+    expected = {str(ship): DESK_RGB[c] for ship, c in zip(ships, colors)}
+    viewer.js("watchColours(args[0]); return true", expected)
+    sessions = [secrets.token_hex(16) for _ in colors]
+
+    def source(i):
+        member(fixture, devices[i], sessions[i])
+        digest = guest_desktop(stack, work, evidence, colors[i], colors[i], args, ca)
+        status, _ = fixture.post("pair", {"owner": devices[i], "session": sessions[i],
+                                          "digest": digest, "publish_epoch": "1",
+                                          "ttl_ms": "300000"})
+        if status != 200:
+            raise Failed(f"pairing source {colors[i]}: {status}")
+
+    def samples(stage):
+        rows = viewer.js("return sailSamples(args[0])", ships)
+        (evidence / f"sails-{stage}.json").write_text(json.dumps(rows, indent=2))
+        return rows
+
+    def own_colors(rows):
+        return all(r["color"] is None or sum((a - b) ** 2 for a, b in
+                                             zip(r["color"], DESK_RGB[colors[i]])) < 45 ** 2
+                   for i, r in enumerate(rows))
+
+    for i in range(SAIL_CAP):
+        source(i)
+    four = ships[:SAIL_CAP]
+    viewer.until(f"sailSamples({json.dumps(four)}).every(s => s.lod === 'near' && s.width === 640)",
+                 180, "four near sails at 640")
+    rows = samples("four-near")
+    law(results, "four guest sources decode near at 640 in their own colours",
+        own_colors(rows[:SAIL_CAP]) and all(r["color"] for r in rows[:SAIL_CAP]), rows[:SAIL_CAP])
+    source(SAIL_CAP)
+    viewer.until(f"viewer.sails.some(s => s.ship === {ships[SAIL_CAP]})", 60, "fifth sail listed")
+    time.sleep(5)
+    rows = samples("fifth")
+    law(results, "fifth source stays a pennant under the measured cap",
+        sum(r["lod"] == "pennant" and r["color"] is None for r in rows) == 1 and
+        sum(r["lod"] == "near" for r in rows) == SAIL_CAP and own_colors(rows), rows)
+
+    def steer(turn, anchored=False):
+        viewer.js("await session.intent({Steer: {turn: args[0], sheet: -1, anchored: args[1]}})",
+                  turn, anchored)
+
+    shown = [s for s, r in zip(ships, rows) if r["lod"] != "pennant"]
+    steer(-1)
+    viewer.until("((h) => h > 160 && h < 210)(session.prediction.current.fleet.find("
+                 "s => s.hull.id === scene.ships.find(h => h.isSelf).id).hull.heading)", 90,
+                 "viewer turned away")
+    steer(0)
+    for tier, meters, width in (("mid", 82, 320), ("far", 175, 160)):
+        viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.meters >= {meters})", 180,
+                     f"viewer {meters} m away")
+        steer(0, True)
+        viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.lod === '{tier}' && "
+                     f"s.width === {width})", 60, f"{tier} tier at {width}")
+        rows = samples(tier)
+        law(results, f"{tier} tier switches to the {width} px layer",
+            all(r["width"] == width for r, s in zip(rows, ships) if s in shown) and own_colors(rows),
+            rows)
+        if tier == "mid":
+            steer(0)
+    retired = shown[1]
+    i = ships.index(retired)
+    previous = max(r["last"] for r in rows)
+    status, _ = fixture.post("retire", {"owner": devices[i], "publish_epoch": "1"})
+    viewer.until(f"((r) => r.lod === 'pennant' && !textures.has({retired}))"
+                 f"(sailSamples([{retired}])[0])", 30, "retired sail became a pennant")
+    waiting = next(s for s in ships if s not in shown)
+    viewer.until(f"((r) => r.lod === 'far' && r.width === 160 && r.color)"
+                 f"(sailSamples([{waiting}])[0])", 60, "waiting sail promoted")
+    rows = samples("replacement")
+    misbound = viewer.js("return misbound")
+    law(results, "replacement reuses the section without a stale frame",
+        status == 200 and own_colors(rows) and not misbound and
+        rows[ships.index(waiting)]["lod"] == "far" and rows[i]["lod"] == "pennant",
+        {"rows": rows, "misbound": misbound[:5]})
+    offers = viewer.js("return negotiations")
+    (evidence / "negotiations.json").write_text(json.dumps(offers, indent=2))
+    law(results, "every description stays within the cap and 32000 bytes",
+        offers and all(1 <= o["sections"] <= SAIL_CAP and o["bytes"] <= 32000 for o in offers),
+        {"count": len(offers), "max_sections": max((o["sections"] for o in offers), default=0),
+         "max_bytes": max((o["bytes"] for o in offers), default=0)})
+
+    probe = host.js("""const s = owners.at(-1);
+        const joined = await s.media('0', {Join: [false, 'Desktop']});
+        const offer = async (n, pad) => {
+          const pc = new RTCPeerConnection();
+          const codecs = RTCRtpReceiver.getCapabilities('video').codecs.filter(
+            c => ['video/vp8', 'video/rtx'].includes(c.mimeType.toLowerCase()));
+          for (let i = 0; i < n; i++) {
+            pc.addTransceiver('video', {direction: 'recvonly'}).setCodecPreferences(codecs);
+          }
+          let sdp = (await pc.createOffer()).sdp;
+          pc.close();
+          while (sdp.length < pad) sdp += 'a=x-fleet-pad:' + 'p'.repeat(80) + '\\r\\n';
+          return sdp;
+        };
+        const attempt = async sdp => {
+          try { await s.media(joined.admission, {Offer: ['1', sdp]}); return 200; }
+          catch (e) { return e.status ?? String(e.message || e); }
+        };
+        const result = {bytes: await attempt(await offer(1, 32100)),
+                        sections: await attempt(await offer(17, 0)),
+                        control: await attempt(await offer(1, 31800))};
+        await s.media(joined.admission, 'Leave').catch(() => {});
+        return result;""")
+    law(results, "offers over 32000 bytes or 16 sections are refused",
+        probe == {"bytes": 422, "sections": 422, "control": 200}, probe)
+    host.js("for (const s of owners) await s.close(); return true")
 
 
 def main():
