@@ -82,6 +82,8 @@ pub type Paired: codec + send {
 
 pub type Reply: codec + send = Viewed(View) | Done | Started(Exchange) | Users(List[String])
     | Loaded(Work) | Rotating(berths.Grant) | Publication(Paired)
+    // A refusal whose bookkeeping must commit (a spent state, lost consent, a held claim).
+    | Refused(Fault)
 
 // Phase tags let a caller test a row's state and then rewrite that row.
 fn bphase(p: berths.BindingPhase) -> u8 {
@@ -407,7 +409,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             }
             let Ok(_) = view browser else {
                 store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
-                return Error(Unauthorized)
+                return Ok(Refused(Unauthorized))
             }
             let issuer_ok = match view issuer {
                 Some(i) => i == row.endpoints.issuer,
@@ -415,7 +417,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             }
             if !open || row.session != c.id || at >= row.expires_at || !issuer_ok {
                 store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
-                return Error(Stale)
+                return Ok(Refused(Stale))
             }
             row.phase = Exchanging
             store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
@@ -455,7 +457,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         // A newer ceremony already identified this account.
                         row.phase = Refused
                         store.put(mut tx, t.ceremonies, state, row) ?=> |_| Storage
-                        return Error(Stale)
+                        return Ok(Refused(Stale))
                     }
                     let mut updated = take existing
                     updated.ceremony = row.attempt
@@ -621,7 +623,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         grant.standing = NeedsConsent
                         store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
                         reschedule(mut tx, t, user)?
-                        return Error(Expired)
+                        return Ok(Refused(Expired))
                     }
                     grant.rotation = Refreshing(attempt + 1, first)
                 },
@@ -738,7 +740,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                             binding.phase = Unresolved(string.from("target claimed elsewhere"))
                             store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
                             reschedule(mut tx, t, user)?
-                            return Error(Conflict)
+                            return Ok(Refused(Conflict))
                         }
                     }
                     store.put(mut tx, t.targets, key, clone(user)) ?=> |_| Storage

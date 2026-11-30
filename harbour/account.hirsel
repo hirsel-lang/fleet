@@ -68,6 +68,7 @@ fn serve_ledger(take job: LedgerTask) waits {
             take op, 5000) {
             Ok(got) => {
                 let value: Result[ocean.accounts.Reply, u16] = match got.answer {
+                    Returned(Ok(Refused(f))) => Error(fault_status(f)),
                     Returned(Ok(v)) => Ok(clone(v)),
                     Returned(Error(f)) => Error(fault_status(f)),
                     _ => Error(503),
