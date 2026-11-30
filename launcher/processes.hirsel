@@ -1,0 +1,249 @@
+const PIPE_BYTES: u64 = 8192
+
+const PIPE_BUDGET: u64 = 65536
+
+const GRACE_MS: u64 = 5000
+
+pub type Context {
+    exec_grant: Exec,
+    clock: Clock,
+    tasks: Tasks,
+    stop: Process,
+    out: Stdout,
+    err: Stderr,
+}
+
+pub type Error = Start(String, std.process.SpawnError) | Wait(String, ExecError) | Status(String,
+    Termination) | Capture(String) | Interrupted
+
+pub fn command(name: String, dir: String, words: String, env: List[(String, Bytes)]) -> Launch {
+    let mut args: List[Bytes] = list.new()
+    if words != "" {
+        let mut at = 0u64
+        while let Some((word, next)) = string.next_split(words, at, "\n") {
+            list.push(mut args, copy_bytes(word))
+            at = next
+        }
+    }
+    Launch(program: string.from(name), args: take args, env: clone(env), dir: string.from(dir),
+        path: "", stdin: Discard, stdout: Piped, stderr: Piped)
+}
+
+pub fn arg(mut launch: Launch, word: String) {
+    list.push(mut launch.args, copy_bytes(word))
+}
+
+pub fn copy_bytes(s: String) -> Bytes {
+    let raw = string.as_bytes(s)
+    let mut b: Bytes = list.with_capacity(list.len(raw))
+    list.append(mut b, raw)
+    take b
+}
+
+type Sink: send = Out(Stdout) | Err(Stderr)
+
+type Pipe: send = Pipe(ReadHalf, Sink)
+
+fn forward(take work: Pipe) waits {
+    let Pipe(take half, sink) = take work
+    let mut pipe = take half
+    let mut buffer: Bytes = list.with_capacity(PIPE_BYTES)
+    while let Ok(n) = host.recv_bounded(mut pipe, mut buffer, PIPE_BYTES, Never) {
+        if n == 0 {
+            break
+        }
+        let _ = match sink {
+            Out(out) => stdout.write_bytes(out, buffer),
+            Err(err) => stderr.write_bytes(err, buffer),
+        }
+        list.clear(mut buffer)
+    }
+}
+
+type Child {
+    name: String,
+    proc: Proc,
+    input: Option[WriteHalf],
+    output: Task[()],
+    errors: Task[()],
+}
+
+fn start(ctx: Context, launch: Launch) -> Result[Child, Error] waits {
+    let Spawned(take proc, take input, take out, take err) = std.process.spawn(ctx.exec_grant,
+        launch) ?=> |e| {
+        Start(string.from(launch.program), take e)
+    }
+    let output = task.spawn(ctx.tasks, bytes PIPE_BUDGET, Pipe(option.unwrap(take out), Out(
+        ctx.out)), forward)
+    let errors = task.spawn(ctx.tasks, bytes PIPE_BUDGET, Pipe(option.unwrap(take err), Err(
+        ctx.err)), forward)
+    Ok(Child(name: string.from(launch.program), proc: take proc, input: take input,
+        output: take output, errors: take errors))
+}
+
+type Stop: send = Stop(Process, Sender[()])
+
+type Parent: send = Parent(Stdin, Sender[()])
+
+fn watch_stop(take watch: Stop) waits {
+    let Stop(process, take sender) = take watch
+    host.stopped(process)
+    let _ = channel.try_send(sender, ())
+}
+
+fn watch_parent(take parent: Parent) waits {
+    let Parent(input, take sender) = take parent
+    let mut buffer: Bytes = list.with_capacity(1)
+    if let Ok(_) = stdin.read(input, mut buffer, Never) {
+        let _ = channel.try_send(sender, ())
+    }
+}
+
+fn first(ctx: Context, mut children: List[Child], stop: Receiver[()]) -> Result[(), Error] waits {
+    loop {
+        if let Ok(()) = channel.try_receive(stop) {
+            return Error(Interrupted)
+        }
+        let mut i = 0u64
+        while i < list.len(children) {
+            let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), 25)
+            match std.process.wait(mut children[i].proc, At(ctx.clock, deadline)) {
+                Ok(status) => return Error(Status(string.from(children[i].name), status)),
+                Error(TimedOut) => {},
+                Error(e) => return Error(Wait(string.from(children[i].name), e)),
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn stop_children(ctx: Context, take children: List[Child]) -> Result[(), Error] waits {
+    let mut active = take children
+    let mut i = 0u64
+    let mut grace = GRACE_MS
+    while i < list.len(active) {
+        if let Some(take input) = replace(mut active[i].input, None) {
+            // EOF lets the nested CLI wait for its own supervision entry to reap its children.
+            let _ = take input
+            grace = GRACE_MS * 2
+        } else {
+            let _ = exec.signal(mut active[i].proc, SigTerm)
+        }
+        i = i + 1
+    }
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), grace)
+    let mut outcome: Result[(), Error] = Ok(())
+    while let Some(take child) = list.pop(mut active) {
+        let Child(name: take name, proc: take handle, output: take output, errors: take errors,
+            ..) = take child
+        let mut proc = take handle
+        let stopped = match std.process.wait(mut proc, At(ctx.clock, deadline)) {
+            Error(TimedOut) => {
+                let _ = std.process.kill(mut proc)
+                std.process.wait(mut proc, Never)
+            },
+            other => other,
+        }
+        if let Error(e) = stopped {
+            outcome = Error(Wait(take name, e))
+            let _ = std.task.cancel_join(take output)
+            let _ = std.task.cancel_join(take errors)
+        } else {
+            let _ = task.join(take output)
+            let _ = task.join(take errors)
+        }
+    }
+    take outcome
+}
+
+fn supervise(ctx: Context, launches: List[Launch], parent: Option[Stdin]) -> Result[(),
+    Error] waits {
+    let (take signal, take stopped): (Sender[()], Receiver[()]) = channel.new(1)
+    let parent_watcher = if let Some(input) = parent {
+        Some(task.spawn(ctx.tasks, bytes 65536, Parent(input, channel.sender(signal)),
+            watch_parent))
+    } else {
+        None
+    }
+    let watcher = task.spawn(ctx.tasks, bytes 4096, Stop(ctx.stop, take signal), watch_stop)
+    let mut children: List[Child] = list.with_capacity(list.len(launches))
+    let mut outcome: Result[(), Error] = Ok(())
+    for launch in launches {
+        if let Ok(()) = channel.try_receive(stopped) {
+            outcome = Error(Interrupted)
+            break
+        }
+        match start(ctx, launch) {
+            Ok(take child) => list.push(mut children, take child),
+            Error(take e) => {
+                outcome = Error(take e)
+                break
+            },
+        }
+    }
+    if let Ok(()) = outcome {
+        outcome = first(ctx, mut children, stopped)
+    }
+    let _ = std.task.cancel_join(take watcher)
+    if let Some(take task_handle) = take parent_watcher {
+        let _ = std.task.cancel_join(take task_handle)
+    }
+    stop_children(ctx, take children)?
+    take outcome
+}
+
+pub fn run(ctx: Context, take launch: Launch) -> Result[(), Error] waits {
+    let mut launches: List[Launch] = list.with_capacity(1)
+    list.push(mut launches, take launch)
+    match supervise(ctx, launches, None) {
+        Error(Status(_, Exited(0))) => Ok(()),
+        other => take other,
+    }
+}
+
+pub fn services(ctx: Context, launches: List[Launch], parent: Stdin) -> Result[(), Error] waits {
+    match supervise(ctx, launches, Some(parent)) {
+        Error(Interrupted) => Ok(()),
+        Error(Status(_, Exited(0))) => Ok(()),
+        other => take other,
+    }
+}
+
+pub fn query(ctx: Context, launch: Launch) -> Result[String, Error] waits {
+    let collected = std.exec.output(ctx.tasks, ctx.exec_grant, launch, bytes 4096, bytes 4096,
+        Never) ?=> |_| {
+        Capture(string.from(launch.program))
+    }
+    if list.len(collected.stderr.data) != 0 {
+        let _ = stderr.write_bytes(ctx.err, collected.stderr.data)
+    }
+    match collected.termination {
+        Exited(0) => {},
+        status => return Error(Status(string.from(launch.program), status)),
+    }
+    if collected.stdout.truncated {
+        return Error(Capture(string.from(launch.program)))
+    }
+    let value = string.from_utf8(clone(collected.stdout.data)) ?=> |_| Capture(string.from(
+        launch.program))
+    Ok(string.from(std.string.trim_ascii(value)))
+}
+
+pub fn describe(e: Error) -> String {
+    let (name, message) = match view e {
+        Start(name, _) => (name, " could not start (check its Exec grant and executable)"),
+        Wait(name, _) => (name, " could not be reaped"),
+        Status(name, Exited(_)) => (name, " exited with code "),
+        Status(name, Signalled(_)) => (name, " killed by signal "),
+        Capture(name) => (name, " did not return its expected output"),
+        Interrupted => return "Captain stopped",
+    }
+    let mut line = string.from(name)
+    string.push(mut line, message)
+    match view e {
+        Status(_, Exited(code)) => string.push_u64(mut line, int.widen(code)),
+        Status(_, Signalled(number)) => string.push_u64(mut line, int.widen(number)),
+        _ => {},
+    }
+    take line
+}

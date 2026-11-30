@@ -5,7 +5,10 @@ import base64
 import hashlib
 import html.parser
 import json
+import os
+import queue
 import re
+import selectors
 import socket
 import subprocess
 import sys
@@ -41,38 +44,62 @@ def wait_listener(process, port):
 
 @contextmanager
 def start(command, log, ready, *, cwd=ROOT):
-    with log.open("w", encoding="utf-8") as out, subprocess.Popen(
-        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    with log.open("wb") as out, subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as process:
-        def record(line):
-            out.write(line)
-            out.flush()
+        listening = queue.SimpleQueue()
+        stopped = threading.Event()
+        pattern = re.compile(ready.encode())
 
         def copy_output():
-            for line in process.stdout:
-                record(line)
+            pending = b""
+            reported = False
+            try:
+                with selectors.DefaultSelector() as watch:
+                    watch.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        finished = stopped.is_set() or (not reported and process.poll() is not None)
+                        if watch.select(0 if finished else 0.1):
+                            block = os.read(process.stdout.fileno(), 65536)
+                            if not block:
+                                break
+                            out.write(block)
+                            out.flush()
+                            if not reported:
+                                *lines, pending = (pending + block).split(b"\n")
+                                for line in lines:
+                                    if match := pattern.search(line):
+                                        listening.put(int(match.group(1)))
+                                        reported = True
+                                        break
+                        if finished:
+                            break
+            finally:
+                if not reported:
+                    listening.put(None)
 
-        reader = None
+        reader = threading.Thread(target=copy_output)
+        reader.start()
         try:
-            for line in process.stdout:
-                record(line)
-                if match := re.search(ready, line):
-                    reader = threading.Thread(target=copy_output)
-                    reader.start()
-                    yield int(match.group(1))
-                    break
-            else:
+            port = listening.get()
+            if port is None:
                 raise RuntimeError(f"{command[0]} stopped before listening. See {log}")
+            yield port
         finally:
-            if process.poll() is None:
-                name = subprocess.check_output(
-                    ["ps", "-o", "comm=", "-p", str(process.pid)], text=True
-                ).strip()
-                if not Path(command[0]).name.startswith(name):
-                    raise RuntimeError(f"Refusing to stop PID {process.pid} ({name})")
-                process.terminate()
-            process.wait()
-            if reader:
+            try:
+                if process.poll() is None:
+                    name = subprocess.run(
+                        ["ps", "-o", "comm=", "-p", str(process.pid)],
+                        capture_output=True, text=True, check=False,
+                    ).stdout.strip()
+                    allowed = (Path(command[0]).name, Path(command[0]).resolve().name)
+                    if process.poll() is None:
+                        if not name or not any(binary.startswith(name) for binary in allowed):
+                            raise RuntimeError(f"Refusing to stop PID {process.pid} ({name})")
+                        process.terminate()
+                process.wait()
+            finally:
+                stopped.set()
                 reader.join()
 
 

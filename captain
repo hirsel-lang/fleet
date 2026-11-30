@@ -1,73 +1,40 @@
 #!/bin/sh
 set -eu
-
-root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-usage() {
-    echo "usage: captain up --local | captain up --fly | captain armada --ships N | captain attach ID --display :N | captain down" >&2
-    exit 2
-}
-
-clean() {
-    env -i PATH="$PATH" HOME="$HOME" "$@"
-}
-
-build_image() {
-    revision=$(git -C "$root" rev-parse HEAD)
-    pin=$(git -C "$root" show "$revision:HIRSEL-PIN")
-    test "$pin" = "$(git -C "${FLEET_HIRSEL_SOURCE:?set FLEET_HIRSEL_SOURCE to the pinned Hirsel checkout}" rev-parse HEAD)" || {
-        echo "Hirsel checkout must be at $pin" >&2
-        exit 2
-    }
-    prefix=$(realpath "${FLEET_HIRSEL_PREFIX:?set FLEET_HIRSEL_PREFIX to the built Hirsel toolchain}")
-    test -x "$prefix/hirsel"
-    test -f "$prefix/hirsel-core-toolchain.json"
-    image=hirsel-fleet:$revision
-
-    scratch=$(mktemp -d "${FLEET_BUILD_TMPDIR:-/var/tmp}/fleet.XXXXXXXX")
-    trap 'rm -rf -- "$scratch"' EXIT
-    mkdir "$scratch/source"
-    git -C "$root" archive "$revision" -o "$scratch/source.tar"
-    tar -xf "$scratch/source.tar" -C "$scratch/source"
-    rm "$scratch/source.tar"
-    clean ZIG="${ZIG:-zig}" python3 -B "$scratch/source/vm/pack.py" \
-        --cache "${FLEET_VM_DOWNLOADS:-$root/.local/vm-downloads}"
-    # Use the exact Fly configuration from the same commit as the image.
-    mv "$scratch/source/deploy/fly" "$scratch/runtime"
-    mv "$scratch/source/web" "$scratch/source/vm/dist" "$scratch/runtime/"
-    chmod -R a+rX "$scratch/runtime/web" "$scratch/runtime/dist"
-    cp -a "$prefix"/. "$scratch/toolchain"
-    clean docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$revision" \
-        --tag "$image" --file "$scratch/runtime/Dockerfile" "$scratch"
-}
+CDPATH= cd -P -- "$(dirname -- "$0")"
 
 case "${1:-}" in
     up)
-        test "$#" -eq 2 || usage
-        case "$2" in --local|--fly) ;; *) usage ;; esac
-        build_image
-        if [ "$2" = --fly ]; then
-            clean fly deploy --config "$scratch/runtime/fly.toml" --image "$image" \
-                --local-only --ha=false --no-public-ips --yes
-        else
-            rm -rf -- "$scratch"
-            trap - EXIT
-            volume=${FLEET_LOCAL_VOLUME:-hirsel-fleet-local}
-            clean docker volume create "$volume" >/dev/null
-            echo "Open http://127.0.0.1:8080/"
-            exec env -i PATH="$PATH" HOME="$HOME" docker run --rm \
-                -p 127.0.0.1:8080:8081 -p 127.0.0.1:17810:17810/udp \
-                -p 127.0.0.1:13478:13478/udp -p 127.0.0.1:13478:13478/tcp \
-                --mount "type=volume,src=$volume,dst=/srv/fleet/ocean-volume" "$image" --local
-        fi
+        policy=${FLEET_CAPTAIN_POLICY:?set FLEET_CAPTAIN_POLICY to the approved Exec policy}
+        nginx_dir=launcher
+        env_grant=Env=PATH,HOME,ZIG,FLEET_HIRSEL_SOURCE,FLEET_HIRSEL_PREFIX,FLEET_VM_DOWNLOADS
+        case "${2:-}" in
+            --local)
+                profiles=hirsel,git,python,setsid
+                nginx=${FLEET_NGINX:-/usr/sbin/nginx}
+                nginx_dir=${nginx%/*}
+                env_grant=$env_grant,FLEET_LOCAL_VOLUME,FLEET_NGINX
+                ;;
+            --fly)
+                profiles=git,python,tar,cp,docker,fly
+                env_grant=$env_grant,FLY_API_TOKEN
+                ;;
+            *) echo 'usage: captain up --local | captain up --fly' >&2; exit 2 ;;
+        esac
+        # The native entry handles the terminal's SIGINT and the compiler waits for it.
+        trap '' INT
+        exec "${FLEET_HIRSEL_PREFIX:?set FLEET_HIRSEL_PREFIX to the pinned toolchain}/hirsel" \
+            run launcher --locked --entry hirsel.ai/fleet/captain@1/up/main \
+            --dir . --dir "$nginx_dir" --grant "Exec=$policy $profiles" \
+            --grant "$env_grant" \
+            --grant Clock --grant Process --grant Tasks --grant Stdout --grant Stderr -- "$PWD" "$@"
         ;;
     armada|attach|down)
-        state=$(realpath "${FLEET_CAPTAIN_STATE:?set FLEET_CAPTAIN_STATE to the private journal directory}")
-        key=$(realpath "${FLEET_BOAT_KEY_FILE:?set FLEET_BOAT_KEY_FILE to the scoped key file}")
+        state=${FLEET_CAPTAIN_STATE:?set FLEET_CAPTAIN_STATE to the private journal directory}
+        key=${FLEET_BOAT_KEY_FILE:?set FLEET_BOAT_KEY_FILE to the scoped key file}
         net=${FLEET_CAPTAIN_NET:-'Net=Resolve boat.dev;Resolve fleet.hirsel.ai;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Tls boat.dev 443-443 System;Tls fleet.hirsel.ai 443-443 System'}
-        cd "$root"
-        exec hirsel run launcher --locked --dir "$state" --dir guest \
+        exec hirsel run launcher --locked --entry hirsel.ai/fleet/captain@1/main/main --dir "$state" --dir guest \
             --grant "Secret:boat=file:$key to boat.dev" --grant "$net" \
             --grant Clock --grant Tasks --grant Random --grant Stdout -- "$@"
         ;;
-    *) usage ;;
+    *) echo "usage: captain up --local | captain up --fly | captain armada --ships N | captain attach ID --display :N | captain down" >&2; exit 2 ;;
 esac

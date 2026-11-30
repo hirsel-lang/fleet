@@ -29,5 +29,5 @@ COPY runtime/web/ web/
 COPY runtime/dist/ vm/dist/
 COPY runtime/nginx.conf /etc/nginx/fleet.conf
 COPY runtime/start.py source/measure/install.py source/measure/measure.html source/measure/measure.js source/measure/report.py bin/
-RUN mkdir -p ocean-config ocean-volume
+RUN mkdir -p ocean-config ocean-volume && chmod -R a+rX web vm/dist
 ENTRYPOINT ["python3", "-E", "/srv/fleet/bin/start.py"]

@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import pwd
 import re
-import secrets
 import selectors
 import signal
 import socket
@@ -12,20 +11,6 @@ import subprocess
 import sys
 
 from install import provision as prepare_measurement
-
-
-def write_private(config, filename, value, owner):
-    path = config / filename
-    path.unlink(missing_ok=True)
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "wb") as file:
-        file.write(value)
-        os.fchown(file.fileno(), owner.pw_uid, owner.pw_gid)
-
-
-def service_credentials(config, owner):
-    for name in ("world", "sfu", "gateway"):
-        write_private(config, name + ".token", secrets.token_bytes(32), owner)
-    prepare_measurement(config, owner)
 
 
 def terminate(processes):
@@ -41,23 +26,19 @@ def terminate(processes):
 
 def main():
     os.umask(0o077)
-    if sys.argv[1:] == ["--local"]:
-        origin = "http://127.0.0.1:8080"
-        media = [socket.gethostbyname(socket.gethostname()), "127.0.0.1", "0.0.0.0"]
-    elif not sys.argv[1:]:
-        host = os.environ.get("PUBLIC_HOST", "")
-        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
-            sys.exit("PUBLIC_HOST must be a DNS name")
-        try:
-            advertise = ipaddress.IPv4Address(os.environ.get("PUBLIC_IPV4", ""))
-        except ipaddress.AddressValueError:
-            sys.exit("PUBLIC_IPV4 must be the dedicated Fly IPv4")
-        if not advertise.is_global:
-            sys.exit("PUBLIC_IPV4 must be a public address")
-        origin = "https://" + host
-        media = [socket.gethostbyname("fly-global-services"), str(advertise), "0.0.0.0"]
-    else:
-        sys.exit("usage: start.py [--local]")
+    if sys.argv[1:]:
+        sys.exit("usage: start.py")
+    host = os.environ.get("PUBLIC_HOST", "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
+        sys.exit("PUBLIC_HOST must be a DNS name")
+    try:
+        advertise = ipaddress.IPv4Address(os.environ.get("PUBLIC_IPV4", ""))
+    except ipaddress.AddressValueError:
+        sys.exit("PUBLIC_IPV4 must be the dedicated Fly IPv4")
+    if not advertise.is_global:
+        sys.exit("PUBLIC_IPV4 must be a public address")
+    origin = "https://" + host
+    media = [socket.gethostbyname("fly-global-services"), str(advertise), "0.0.0.0"]
 
     store = Path("ocean-volume")
     if not store.is_mount():
@@ -69,9 +50,7 @@ def main():
     config = Path("ocean-config")
     os.chown(config, fleet.pw_uid, fleet.pw_gid)
     config.chmod(0o700)
-    write_private(config, "origin", origin.encode(), fleet)
-
-    service_credentials(config, fleet)
+    prepare_measurement(config, fleet, origin=origin)
 
     stopping = False
     native = []

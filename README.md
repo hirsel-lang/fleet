@@ -4,19 +4,31 @@ Fleet serves a browser Linux sail from a Hirsel harbour.
 
 ## Run locally
 
-On Linux x86-64, install Docker, Python 3.11 or later and Zig 0.15.2.
-Use a Fleet commit and the Hirsel toolchain built from its `HIRSEL-PIN`.
+On Linux x86-64, install nginx, Python 3.11 or later, Zig 0.15.2,
+`setsid` from util-linux and a C linker. Use a Fleet commit and the Hirsel toolchain built from its
+`HIRSEL-PIN`.
+
+From the checkout root, generate an Exec policy for the installed tools:
 
 ```sh
 export FLEET_HIRSEL_SOURCE=/path/to/hirsel
 export FLEET_HIRSEL_PREFIX=/path/to/hirsel-toolchain
+export FLEET_CAPTAIN_POLICY=.local/captain-tools.hcfg
+mkdir -p .local
+"$FLEET_HIRSEL_PREFIX/hirsel" run launcher --locked \
+    --entry hirsel.ai/fleet/captain@1/policy/setup --dir / --grant Stdout --grant Stderr -- \
+    "$(pwd -P)" "$FLEET_HIRSEL_PREFIX" "$(realpath "$(command -v git)")" \
+    "$(realpath "$(command -v python3)")" "$(realpath "$(command -v setsid)")" > "$FLEET_CAPTAIN_POLICY"
 ./captain up --local
 ```
 
-Set `ZIG` if that Zig executable is outside PATH. Open
-`http://127.0.0.1:8080/` and choose a captain name. Captain uses the
-`hirsel-fleet-local` Docker volume for the ocean. Set `FLEET_LOCAL_VOLUME`
-to use a different volume. Press Ctrl-C to stop the local harbour.
+Regenerate the policy if the checkout moves or a pinned tool changes.
+Captain grants the compiled services separately, using their build outputs.
+Set `ZIG` if Zig is outside PATH, or set `FLEET_NGINX` to the absolute path
+of another nginx executable. Open `http://127.0.0.1:8080/` and choose a
+captain name. The ocean uses the `hirsel-fleet-local` volume under
+`.local/captain/`. Set `FLEET_LOCAL_VOLUME` to choose another directory
+name. Press Ctrl-C to stop and reap the local services.
 
 `web/vm/sail.js` exports `SailVm`. Call `SailVm.boot({ canvas, diskKey,
 report, onDisplay })` with a stable owner/ship key. The returned instance

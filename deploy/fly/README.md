@@ -1,14 +1,24 @@
 # One ocean on Fly
 
 From a committed Fleet revision, use the same Linux x86-64 build setup
-as [the local launcher](../../README.md). Install Fly's CLI and sign in.
+as [the local launcher](../../README.md). Install Docker and Fly's CLI.
+Generate the Exec policy with four extra executable paths and set
+`FLY_API_TOKEN` in the environment before deploying.
 
 ```sh
+"$FLEET_HIRSEL_PREFIX/hirsel" run launcher --locked \
+    --entry hirsel.ai/fleet/captain@1/policy/setup --dir / --grant Stdout --grant Stderr -- \
+    "$(pwd -P)" "$FLEET_HIRSEL_PREFIX" "$(realpath "$(command -v git)")" \
+    "$(realpath "$(command -v python3)")" "$(realpath "$(command -v setsid)")" \
+    "$(realpath "$(command -v tar)")" \
+    "$(realpath "$(command -v cp)")" "$(realpath "$(command -v docker)")" \
+    "$(realpath "$(command -v fly)")" > "$FLEET_CAPTAIN_POLICY"
 ./captain up --fly
 ```
 
 Captain builds the image and deploys it with this directory's `fly.toml`
-from the same Fleet commit. Release builds require explicit root memory budgets.
+from the same Fleet commit. Only Fly receives the token through its Env grant.
+Release builds require explicit root memory budgets.
 
 The Machine needs one encrypted `fleet_store_v21` volume in the configured region,
 a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted

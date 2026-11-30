@@ -2,7 +2,9 @@ pkg_v1.Package(
     name: "hirsel.ai/fleet/captain",
     version: "1.0.0",
     charge: ChargeV1,
-    sources: [("main.hirsel", "main"), ("boat.hirsel", "boat_api"), ("journal.hirsel", "journal"), ("guest.hirsel", "guest")],
+    sources: [("main.hirsel", "main"), ("boat.hirsel", "boat_api"), ("journal.hirsel", "journal"), (
+        "guest.hirsel", "guest"), ("up.hirsel", "up"), ("processes.hirsel", "processes"), (
+        "policy.hirsel", "policy")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
     ],

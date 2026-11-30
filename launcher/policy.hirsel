@@ -1,0 +1,138 @@
+type Error = Usage | Image(String) | Output
+
+pub fn path(base: String, name: String) -> String {
+    let mut result = string.from(base)
+    string.push(mut result, "/")
+    string.push(mut result, name)
+    take result
+}
+
+fn digest(images: Dir, relative: String) -> Result[String, Error] waits {
+    let mut file = host.open(images, relative, Read) ?=> |_| Image(string.from(relative))
+    let mut sha = std.sha256.start()
+    let mut buffer: Bytes = list.with_capacity(65536)
+    loop {
+        let n = host.read(mut file, mut buffer) ?=> |_| Image(string.from(relative))
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut sha, buffer, 0, n)
+        list.clear(mut buffer)
+    }
+    let sum = std.sha256.finish(sha)
+    let mut hex: Bytes = list.with_capacity(64)
+    std.hex.append_from(mut hex, 32, scoped fn(i: u64) -> u8 {
+        sum[i]
+    })
+    Ok(result.unwrap(string.from_utf8(take hex)))
+}
+
+pub fn profile(mut text: String, images: Dir, name: String, image: String, relative: String,
+    cwd: String, forms: String, env: String) -> Result[(), Error] waits {
+    string.push(mut text, "(")
+    std.json.push_quoted(mut text, name)
+    string.push(mut text, ", Profile(image: ")
+    std.json.push_quoted(mut text, image)
+    string.push(mut text, ", sha256: ")
+    std.json.push_quoted(mut text, digest(images, relative)?)
+    string.push(mut text, ", argv0: ")
+    std.json.push_quoted(mut text, name)
+    string.push(mut text, ", args: ")
+    string.push(mut text, forms)
+    string.push(mut text, ", env: ")
+    string.push(mut text, env)
+    string.push(mut text, ", dirs: [(\"work\", ")
+    std.json.push_quoted(mut text, cwd)
+    string.push(mut text, ")])),\n")
+    Ok(())
+}
+
+fn tool(mut text: String, images: Dir, name: String, image: String, cwd: String, forms: String,
+    env: String) -> Result[(), Error] waits {
+    let Some(relative) = std.string.strip_prefix(image, "/") else {
+        return Error(Image(string.from(image)))
+    }
+    profile(mut text, images, name, image, relative, cwd, forms, env)
+}
+
+const TOOL_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller)]"
+
+const HIRSEL_ENV: String =
+    "[(\"PATH\", Caller), (\"HOME\", Caller), (\"HIRSEL_JOBS\", Fixed(\"2\"))]"
+
+const PYTHON_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller), (\"ZIG\", Caller)]"
+
+const FLY_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller), (\"FLY_API_TOKEN\", Caller)]"
+
+fn tools(argv: Args, images: Dir, out: Stdout) -> Result[(), Error] waits {
+    let Some(cwd) = args.get(argv, 0) else {
+        return Error(Usage)
+    }
+    let Some(prefix) = args.get(argv, 1) else {
+        return Error(Usage)
+    }
+    let Some(git) = args.get(argv, 2) else {
+        return Error(Usage)
+    }
+    let Some(python) = args.get(argv, 3) else {
+        return Error(Usage)
+    }
+    let Some(setsid) = args.get(argv, 4) else {
+        return Error(Usage)
+    }
+    if !std.string.starts_with(cwd, "/") {
+        return Error(Usage)
+    }
+    let mut text = string.from("exec_v1.Policy(profiles: [\n")
+    let hirsel = path(prefix, "hirsel")
+    tool(mut text, images, "hirsel", hirsel, cwd,
+        "[[Lit(\"build\"), Rest], [Lit(\"sdk\"), Lit(\"ts\"), Rest]]", HIRSEL_ENV)?
+    tool(mut text, images, "git", git, cwd,
+        "[[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"-C\"), Any, Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"archive\"), Rest]]",
+        TOOL_ENV)?
+    tool(mut text, images, "python", python, cwd, "[[Lit(\"-B\"), Rest]]", PYTHON_ENV)?
+    let mut session_form = string.from("[[Lit(")
+    std.json.push_quoted(mut session_form, hirsel)
+    string.push(mut session_form, "), Lit(\"run\"), Lit(\"launcher\"), Rest]]")
+    tool(mut text, images, "setsid", setsid, cwd, session_form, HIRSEL_ENV)?
+    if args.len(argv) == 5 {
+        string.push(mut text, "])\n")
+        stdout.write(out, text) ?=> |_| Output
+        return Ok(())
+    }
+    let (Some(tar), Some(cp), Some(docker), Some(fly)) = (args.get(argv, 5), args.get(argv, 6),
+        args.get(argv, 7), args.get(argv, 8)) else {
+        return Error(Usage)
+    }
+    if args.len(argv) != 9 {
+        return Error(Usage)
+    }
+    tool(mut text, images, "tar", tar, cwd, "[[Lit(\"-xf\"), Any, Lit(\"-C\"), Any]]", "[]")?
+    tool(mut text, images, "cp", cp, cwd, "[[Lit(\"-a\"), Any, Any]]", "[]")?
+    tool(mut text, images, "docker", docker, cwd, "[[Lit(\"build\"), Rest]]", TOOL_ENV)?
+    tool(mut text, images, "fly", fly, cwd,
+        "[[Lit(\"deploy\"), Lit(\"--config\"), Any, Lit(\"--image\"), Any, Lit(\"--local-only\"), Lit(\"--ha=false\"), Lit(\"--no-public-ips\"), Lit(\"--yes\")]]",
+        FLY_ENV)?
+    string.push(mut text, "])\n")
+    stdout.write(out, text) ?=> |_| Output
+    Ok(())
+}
+
+pub fn setup(argv: Args, images: Dir, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    match tools(argv, host.read_only(images), out) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            let mut line = string.from(match e {
+                Usage => "usage: policy/setup REPO TOOLCHAIN GIT PYTHON SETSID [TAR CP DOCKER FLY]",
+                Image(_) => "Cannot pin executable ",
+                Output => "Cannot write Exec policy",
+            })
+            if let Image(image) = view e {
+                string.push(mut line, image)
+            }
+            string.push(mut line, "\n")
+            let _ = stderr.write(err, line)
+            Error(Exit(status: 2))
+        },
+    }
+}

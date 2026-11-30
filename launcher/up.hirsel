@@ -1,0 +1,325 @@
+const ENTRY: String = "hirsel.ai/fleet/captain@1/up/local"
+
+const ORIGIN: String = "http://127.0.0.1:8080"
+
+const SFU_NET: String =
+    "Net=Connect 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 18005-18005;Listen 0.0.0.0/0 13478-13478;UdpBind 0.0.0.0/0 13478-13494;UdpBind 0.0.0.0/0 17810-17810;UdpSend 0.0.0.0/0 1-65535"
+
+const LOCAL_STATE: String = ".local/captain"
+
+const SERVICES: String = "ocean,sfu,harbour,nginx"
+
+type Error = Process(processes.Error) | Invalid(String) | Io(String)
+
+type Config {
+    root: String,
+    tools: List[(String, Bytes)],
+    python: List[(String, Bytes)],
+}
+
+fn env_or(e: Env, name: String, fallback: String) -> String {
+    match env.get(e, name) {
+        Ok(Some(value)) => string.from(value),
+        _ => string.from(fallback),
+    }
+}
+
+fn set_env(mut entries: List[(String, Bytes)], key: String, value: String) {
+    list.push(mut entries, (string.from(key), processes.copy_bytes(value)))
+}
+
+fn config(env: Env, root: String) -> Config {
+    let mut tools: List[(String, Bytes)] = list.new()
+    set_env(mut tools, "PATH", env_or(env, "PATH", "/usr/bin:/bin"))
+    set_env(mut tools, "HOME", env_or(env, "HOME", ""))
+    let mut python: List[(String, Bytes)] = clone(tools)
+    set_env(mut python, "ZIG", env_or(env, "ZIG", "zig"))
+    Config(root: string.from(root), tools: take tools, python: take python)
+}
+
+fn make(dir: Dir, name: String) -> Result[(), Error] waits {
+    match host.mkdir(dir, name) {
+        Ok(()) => Ok(()),
+        Error(Exists) => Ok(()),
+        Error(_) => Error(Io(string.from(name))),
+    }
+}
+
+fn run(ctx: processes.Context, take job: Launch) -> Result[(), Error] waits {
+    processes.run(ctx, take job) ?=> Process
+    Ok(())
+}
+
+fn report(err: Stderr, outcome: Result[(), Error]) -> Result[(), Exit] waits {
+    match outcome {
+        Ok(()) => Ok(()),
+        Error(Process(Interrupted)) => Ok(()),
+        Error(e) => {
+            let mut line = match view e {
+                Process(process) => processes.describe(process),
+                Invalid(message) => string.from(message),
+                Io(path) => {
+                    let mut line = string.from("Cannot prepare ")
+                    string.push(mut line, path)
+                    take line
+                },
+            }
+            string.push(mut line, "\n")
+            let _ = stderr.write(err, line)
+            Error(Exit(status: 1))
+        },
+    }
+}
+
+fn git_revision(ctx: processes.Context, cfg: Config, source: Option[String]) -> Result[String,
+    Error] waits {
+    let mut git = processes.command("git", "work", "", cfg.tools)
+    if let Some(dir) = source {
+        processes.arg(mut git, "-C")
+        processes.arg(mut git, dir)
+    }
+    processes.arg(mut git, "rev-parse")
+    processes.arg(mut git, "HEAD")
+    Ok(processes.query(ctx, git) ?=> Process)
+}
+
+fn pack(ctx: processes.Context, cfg: Config, env: Env, source: String) -> Result[(), Error] waits {
+    let mut job = processes.command("python", "work", "-B", cfg.python)
+    processes.arg(mut job, policy.path(source, "vm/pack.py"))
+    processes.arg(mut job, "--cache")
+    processes.arg(mut job, env_or(env, "FLEET_VM_DOWNLOADS", policy.path(cfg.root,
+        ".local/vm-downloads")))
+    run(ctx, take job)
+}
+
+fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir,
+    staging: String) -> Result[(), Error] waits {
+    let token = env_or(env, "FLY_API_TOKEN", "")
+    if token == "" {
+        return Error(Invalid("Set FLY_API_TOKEN for the Fly Exec grant"))
+    }
+    let prefix = env_or(env, "FLEET_HIRSEL_PREFIX", "")
+    let pin = std.file.read_string_bounded(repo, "HIRSEL-PIN", 128) ?=> |_| Io("HIRSEL-PIN")
+    let revision = git_revision(ctx, cfg, None)?
+    let mut image = string.from("hirsel-fleet:")
+    string.push(mut image, revision)
+    let source = policy.path(staging, "source")
+    let archive = policy.path(staging, "source.tar")
+    make(scratch, "source")?
+    let mut git = processes.command("git", "work", "archive", cfg.tools)
+    for word in[string.from(revision), "-o", string.from(archive)] {
+        processes.arg(mut git, word)
+    }
+    run(ctx, take git)?
+    let mut tar = processes.command("tar", "work", "-xf", list.new())
+    for word in[archive, "-C", string.from(source)] {
+        processes.arg(mut tar, word)
+    }
+    run(ctx, take tar)?
+    host.remove(scratch, "source.tar") ?=> |_| Io("source.tar")
+    let source_dir = host.open_dir(scratch, "source") ?=> |_| Io("source")
+    let committed_pin = std.file.read_string_bounded(source_dir, "HIRSEL-PIN", 128) ?=> |_| Io(
+        "committed HIRSEL-PIN")
+    if std.string.trim_ascii(pin) != std.string.trim_ascii(committed_pin) {
+        return Error(Invalid("Commit HIRSEL-PIN before deploying"))
+    }
+    pack(ctx, cfg, env, source)?
+    host.rename(scratch, "source/deploy/fly", "runtime") ?=> |_| Io("Fly runtime directory")
+    host.rename(scratch, "source/web", "runtime/web") ?=> |_| Io("runtime/web")
+    host.rename(scratch, "source/vm/dist", "runtime/dist") ?=> |_| Io("runtime/dist")
+    let runtime = policy.path(staging, "runtime")
+    let mut cp = processes.command("cp", "work", "-a", list.new())
+    processes.arg(mut cp, policy.path(prefix, "."))
+    processes.arg(mut cp, policy.path(staging, "toolchain"))
+    run(ctx, take cp)?
+    let mut docker = processes.command("docker", "work", "build\n--platform\nlinux/amd64\n--label",
+        cfg.tools)
+    let mut label = string.from("org.opencontainers.image.revision=")
+    string.push(mut label, revision)
+    for word in[label, "--tag", string.from(image), "--file", policy.path(runtime, "Dockerfile"),
+        string.from(staging)] {
+        processes.arg(mut docker, word)
+    }
+    run(ctx, take docker)?
+    let mut fly_env: List[(String, Bytes)] = clone(cfg.tools)
+    set_env(mut fly_env, "FLY_API_TOKEN", token)
+    let mut fly = processes.command("fly", "work", "deploy\n--config", fly_env)
+    for word in[policy.path(runtime, "fly.toml"), "--image", image, "--local-only", "--ha=false",
+        "--no-public-ips", "--yes"] {
+        processes.arg(mut fly, word)
+    }
+    run(ctx, take fly)
+}
+
+fn build(ctx: processes.Context, cfg: Config, package: String, dest: String, bind: String,
+    flags: List[String], budget: String) -> Result[(), Error] waits {
+    let mut hirsel = processes.command("hirsel", "work", "build", cfg.tools)
+    for word in[string.from(package), "--locked", "-o", string.from(dest)] {
+        processes.arg(mut hirsel, word)
+    }
+    for flag in flags {
+        processes.arg(mut hirsel, flag)
+    }
+    for word in["--set", string.from(budget)] {
+        processes.arg(mut hirsel, word)
+    }
+    if bind != "" {
+        processes.arg(mut hirsel, "--grant")
+        processes.arg(mut hirsel, bind)
+    }
+    run(ctx, take hirsel)
+}
+
+fn install_local(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, nginx_dir: Dir,
+    work: Dir, relative: String) -> Result[(), Error] waits {
+    let nginx = env_or(env, "FLEET_NGINX", "/usr/sbin/nginx")
+    let absolute = policy.path(cfg.root, relative)
+    let ocean = policy.path(relative, "ocean")
+    let sfu = policy.path(relative, "sfu")
+    let harbour = policy.path(relative, "harbour")
+    let store = policy.path(relative, "ocean-volume")
+    let config_dir = policy.path(relative, "ocean-config")
+    let private = policy.path(store, "harbour-private")
+    make(work, "ocean-config")?
+    make(work, "ocean-volume")?
+    pack(ctx, cfg, env, cfg.root)?
+    let mut setup = processes.command("python", "work", "-B\nmeasure/install.py", cfg.python)
+    for word in[string.from(absolute), ORIGIN] {
+        processes.arg(mut setup, word)
+    }
+    run(ctx, take setup)?
+    let mut ocean_build = processes.command("hirsel", "work", "build", cfg.tools)
+    ocean_build.path = string.from(relative)
+    for word in[policy.path(cfg.root, "harbour/ocean"), "--locked", "-o", "ocean", "--set",
+        "build.root_limit=1610612736"] {
+        processes.arg(mut ocean_build, word)
+    }
+    run(ctx, take ocean_build)?
+    let mut sdk = processes.command("hirsel", "work", "sdk\nts", cfg.tools)
+    for word in[string.from(ocean), "--output", "web/net/sdk/ocean"] {
+        processes.arg(mut sdk, word)
+    }
+    run(ctx, take sdk)?
+    let mut sfu_flags: List[String] = list.new()
+    for word in["--dir", config_dir, "--grant", "Clock", "--grant", "Tasks", "--grant", "Random",
+        "--grant", "Stdout", "--grant", "Stderr"] {
+        list.push(mut sfu_flags, string.from(word))
+    }
+    build(ctx, cfg, "harbour/sfu", sfu, SFU_NET, sfu_flags, "build.root_limit=1610612736")?
+    let mut harbour_flags: List[String] = list.new()
+    for word in["--dir", "web", "--dir", "vm/dist", "--dir", private, "--grant", "Clock", "--grant",
+        "Tasks", "--grant", "Random", "--grant", "Stdout", "--grant", "Stderr"] {
+        list.push(mut harbour_flags, string.from(word))
+    }
+    build(ctx, cfg, "harbour", harbour,
+        "Net=Listen 127.0.0.1/32 8081-8081;Connect 127.0.0.1/32 18004-18005", harbour_flags,
+        "build.root_limit=536870912")?
+    let mut grant = string.from("Exec=")
+    string.push(mut grant, policy.path(relative, "services.hcfg"))
+    string.push(mut grant, " ")
+    string.push(mut grant, SERVICES)
+    let mut services = string.from("exec_v1.Policy(profiles: [\n")
+    policy.profile(mut services, repo, "ocean", policy.path(cfg.root, ocean), ocean, absolute,
+        "[[]]", "[]") ?=> |_| Io(ocean)
+    policy.profile(mut services, repo, "sfu", policy.path(cfg.root, sfu), sfu, cfg.root,
+        "[[Lit(\"--origin\"), Lit(\"http://127.0.0.1:8080\"), Lit(\"127.0.0.1\"), Lit(\"127.0.0.1\"), Lit(\"127.0.0.1\")]]",
+        "[]") ?=> |_| Io(sfu)
+    policy.profile(mut services, repo, "harbour", policy.path(cfg.root, harbour), harbour, cfg.root,
+        "[[Lit(\"8081\")]]", "[]") ?=> |_| Io(harbour)
+    let nginx_config = policy.path(cfg.root, "launcher/nginx.conf")
+    let nginx_file = std.path.name(nginx)
+    policy.profile(mut services, host.read_only(nginx_dir), "nginx", nginx, nginx_file, cfg.root,
+        "[[Lit(\"-p\"), Any, Lit(\"-c\"), Any]]", "[]") ?=> |_| Io(string.from(nginx))
+    string.push(mut services, "])\n")
+    std.file.replace(work, "services.hcfg", processes.copy_bytes(services)) ?=> |_| Io(
+        "services.hcfg")
+    // Keep the nested compiler and Places outside the terminal's foreground process group.
+    let mut nested = processes.command("setsid", "work", "", cfg.tools)
+    let hirsel = policy.path(env_or(env, "FLEET_HIRSEL_PREFIX", ""), "hirsel")
+    for word in[hirsel, "run", "launcher", "--locked", "--entry", ENTRY, "--grant", grant,
+        "--grant", "Clock", "--grant", "Process", "--grant", "Tasks", "--grant", "Stdout",
+        "--grant", "Stderr", "--grant", "Stdin", "--", absolute, nginx_config] {
+        processes.arg(mut nested, word)
+    }
+    nested.stdin = Piped
+    run(ctx, take nested)
+}
+
+fn start(ctx: processes.Context, repo: Dir, nginx_dir: Dir, argv: Args, env: Env) -> Result[(),
+    Error] waits {
+    let Some(root) = args.get(argv, 0) else {
+        return Error(Invalid("Fleet checkout required"))
+    }
+    let (Some("up"), Some(mode)) = (args.get(argv, 1), args.get(argv, 2)) else {
+        return Error(Invalid("usage: captain up --local | captain up --fly"))
+    }
+    if args.len(argv) != 3 || (mode != "--local" && mode != "--fly") {
+        return Error(Invalid("usage: captain up --local | captain up --fly"))
+    }
+    let cfg = config(env, root)
+    let hirsel_source = env_or(env, "FLEET_HIRSEL_SOURCE", "")
+    if hirsel_source == "" {
+        return Error(Invalid("Set FLEET_HIRSEL_SOURCE to the pinned checkout"))
+    }
+    let pin = std.file.read_string_bounded(repo, "HIRSEL-PIN", 128) ?=> |_| Io("HIRSEL-PIN")
+    if std.string.trim_ascii(pin) != git_revision(ctx, cfg, Some(hirsel_source))? {
+        return Error(Invalid("Hirsel checkout must match HIRSEL-PIN"))
+    }
+    make(repo, ".local")?
+    if mode == "--fly" {
+        let dir = host.open_dir(repo, ".local") ?=> |_| Io(".local")
+        let mut name = string.with_capacity(32)
+        let scratch = std.dir.create_temp(dir, mut name) ?=> |_| Io("Fly build directory")
+        let outcome = deploy(ctx, cfg, env, repo, scratch, policy.path(root, policy.path(".local",
+            name)))
+        std.dir.remove_all(dir, name) ?=> |_| Io(name)
+        return outcome
+    }
+    let volume = env_or(env, "FLEET_LOCAL_VOLUME", "hirsel-fleet-local")
+    if !std.path.is_name(volume) {
+        return Error(Invalid("FLEET_LOCAL_VOLUME must be a directory name"))
+    }
+    make(repo, LOCAL_STATE)?
+    let state = host.open_dir(repo, LOCAL_STATE) ?=> |_| Io(LOCAL_STATE)
+    let mut lock = host.open(state, "session.lock", Append) ?=> |_| Io("session.lock")
+    if !host.try_lock(mut lock) ?=> |_| Io("session.lock") {
+        return Error(Invalid("Captain is already running locally from this checkout"))
+    }
+    make(state, volume)?
+    let work = host.open_dir(state, volume) ?=> |_| Io(string.from(volume))
+    let outcome = install_local(ctx, cfg, env, repo, nginx_dir, work, policy.path(LOCAL_STATE,
+        volume))
+    host.close(take lock) ?=> |_| Io("session.lock")
+    outcome
+}
+
+pub fn main(argv: Args, repo: Dir, nginx_dir: Dir, tools: Exec, environment: Env, clock: Clock,
+    stop: Process, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    report(err, start(processes.Context(exec_grant: tools, clock, tasks, stop, out, err), repo,
+        nginx_dir, argv, environment))
+}
+
+pub fn local(argv: Args, tools: Exec, clock: Clock, stop: Process, parent: Stdin, tasks: Tasks,
+    out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let (Some(prefix), Some(nginx_config)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error(Exit(status: 2))
+    }
+    let env: List[(String, Bytes)] = list.new()
+    let mut launches: List[Launch] = list.new()
+    list.push(mut launches, processes.command("ocean", "work", "", env))
+    list.push(mut launches, processes.command("sfu", "work",
+        "--origin\nhttp://127.0.0.1:8080\n127.0.0.1\n127.0.0.1\n127.0.0.1", env))
+    list.push(mut launches, processes.command("harbour", "work", "8081", env))
+    let mut nginx = processes.command("nginx", "work", "-p", env)
+    for word in[string.from(prefix), "-c", string.from(nginx_config)] {
+        processes.arg(mut nginx, word)
+    }
+    list.push(mut launches, take nginx)
+    let _ = stdout.write(out, "Open http://127.0.0.1:8080/\n")
+    let result = processes.services(processes.Context(exec_grant: tools, clock, tasks, stop, out,
+        err), launches, parent)
+    report(err, match result {
+        Ok(()) => Ok(()),
+        Error(take e) => Error(Process(take e)),
+    })
+}
