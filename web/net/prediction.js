@@ -76,12 +76,22 @@ class StepFrame {
   }
 }
 
+// The own clock leads the world's tick, as arriving images show it, by `lead` ticks: the trip
+// a command takes from its stamp to the world, plus this margin. A command aimed at the
+// clock's tick then reaches the world before that tick and applies exactly there.
+const leadMargin = 1.5, leadFloor = 2, leadCeiling = 24;
+// One world tick and one Room pump interval pass before a command is taken, on top of the wire.
+const leadLocal = 2;
+
 // The local prediction clock uses ticks relative to the first image.
 class Timeline {
-  constructor(tick, at) {
+  constructor(tick, at, roundTripMs) {
     this.origin = tick;
     this.at = at;
-    this.own = this.latest = 0;
+    this.trips = [];
+    this.lead = clamp(roundTripMs / tickMs + leadLocal + leadMargin, leadFloor, leadCeiling);
+    this.latest = 0;
+    this.own = this.lead;
     this.ownRate = 1;
     this.arrivals = [];
   }
@@ -90,17 +100,30 @@ class Timeline {
     return clamp(this.own + (at - this.at) * this.ownRate / tickMs, this.latest, this.latest + 30);
   }
 
+  // The world tick whose image would arrive at `at`.
+  phaseAt(at) {
+    let phase = -Infinity;
+    for (const s of this.arrivals) phase = Math.max(phase, s.tick + (at - s.at) / tickMs);
+    return phase;
+  }
+
   receive(tick, at) {
     const newest = Number(tick - this.origin);
     const own = this.ownAt(at);
     this.arrivals.push({tick: newest, at: Math.round(at * 1000) / 1000});
     if (this.arrivals.length > 32) this.arrivals.shift();
-    let phase = -Infinity;
-    for (const s of this.arrivals) phase = Math.max(phase, s.tick + (at - s.at) / tickMs);
     this.own = Math.max(newest, own);
-    this.ownRate = clamp(1 + (phase + 2 - this.own) * .015, .97, 1.03);
+    this.ownRate = clamp(1 + (this.phaseAt(at) + this.lead - this.own) * .015, .97, 1.03);
     this.at = at;
     this.latest = newest;
+  }
+
+  // A command stamped at world phase `phase` was taken by the world at tick `arrival`.
+  // The lead covers the longest of the last eight trips.
+  heard(arrival, phase) {
+    this.trips.push(arrival - phase);
+    if (this.trips.length > 8) this.trips.shift();
+    this.lead = clamp(Math.max(...this.trips) + leadMargin, leadFloor, leadCeiling);
   }
 }
 
@@ -118,6 +141,8 @@ export class Prediction {
     this.out = { tick: 0, timeOfDay: 0, wind: { dir: 0, speed: 0 }, ships: [] };
     this.shown = pose();
     this.rawPose = pose();
+    // Milliseconds a call to the world and its answer took, measured when the seat opened.
+    this.roundTripMs = 0;
     this.reset();
   }
 
@@ -125,6 +150,8 @@ export class Prediction {
     this.current = this.clock = this.error = this.self = null;
     this.windTick = null;
     this.pending = [];
+    // Each sent sequence's aimed tick and the world phase at its stamp, until it is processed.
+    this.stamps = new Map();
     this.steps = [];
     this.helms = [];
     this.captains = new Map();
@@ -141,7 +168,11 @@ export class Prediction {
     if (same && (tick < this.tick || (tick === this.tick && !resync && processed <= BigInt(this.current.processed)))) return;
     if (!same) this.reset();
     const displayed = same ? this.displayed(at, this.shown) : null;
-    if (!this.clock) this.clock = new Timeline(tick, at);
+    if (!this.clock) this.clock = new Timeline(tick, at, this.roundTripMs);
+    // The image says how early its last processed command reached the world.
+    const stamp = this.stamps.get(processed);
+    if (stamp) this.clock.heard(stamp.tick - frame.early, stamp.phase);
+    for (const sequence of this.stamps.keys()) if (sequence <= processed) this.stamps.delete(sequence);
     if (!same || tick > this.tick) this.clock.receive(tick, at);
     // A processed sequence is already in this image, accepted or not.
     this.pending = resync ? [] : this.pending.filter(input => input.sequence > processed);
@@ -170,22 +201,31 @@ export class Prediction {
     if (this.helms.length > keep) this.helms.length = keep;
   }
 
-  helm(sequence, helm, at = performance.now()) {
+  // The world tick a command stamped now aims at: the tick the own ship is drawn in.
+  stamp(sequence, at = performance.now()) {
     if (!this.current) throw new Error('Waiting for a harbour snapshot');
-    const input = { sequence: BigInt(sequence), helm: { ...helm },
-      tick: this.clock.origin + BigInt(Math.floor(this.clock.ownAt(at))) };
+    const clock = this.clock, own = Math.floor(clock.ownAt(at));
+    this.stamps.set(BigInt(sequence), { tick: own, phase: clock.phaseAt(at) });
+    return clock.origin + BigInt(own);
+  }
+
+  // Predicts a helm from now and returns the tick its command must carry.
+  helm(sequence, helm, at = performance.now()) {
     const last = this.pending.at(-1);
     // A helm changed again before its sequence left keeps its first tick.
-    if (last?.sequence === input.sequence) {
-      last.helm = input.helm;
+    if (last?.sequence === BigInt(sequence)) {
+      last.helm = { ...helm };
       this.replayFrom(last.tick);
-    } else {
-      this.pending.push(input);
-      this.replayFrom(input.tick);
+      return last.tick;
     }
+    const input = { sequence: BigInt(sequence), helm: { ...helm }, tick: this.stamp(sequence, at) };
+    this.pending.push(input);
+    this.replayFrom(input.tick);
+    return input.tick;
   }
 
   reject(sequence) {
+    this.stamps.delete(BigInt(sequence));
     const input = this.pending.find(input => input.sequence === BigInt(sequence));
     if (!input) return;
     this.pending = this.pending.filter(other => other !== input);

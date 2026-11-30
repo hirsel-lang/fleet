@@ -20,9 +20,14 @@ harbourView.dispose();
 
 Runner calls the browser's credential source on Hello. The world issues a
 fresh control generation when a captain opens a new attachment. Intents
-carry that generation and a sequence. The browser predicts helm changes
-immediately. Room state carries the latest processed and accepted sequences
-so the browser can distinguish an invalid command from one still in flight.
+carry that generation, a sequence and the world tick they aim at. The browser
+predicts a helm change immediately, at that tick, and the world applies it at
+the same tick, or at once when the tick has passed. The browser's clock leads
+the world by the command's trip plus a margin; Room state reports how early
+the last processed command arrived, and the browser keeps that positive. Room
+state also carries the latest processed and accepted sequences so the browser
+can distinguish an invalid command from one still in flight. A mooring or
+cast-off is processed only when its Store commit returns.
 
 The release generates the browser bindings from its ocean executable. For a
 native development fixture, generate them into the served web directory:

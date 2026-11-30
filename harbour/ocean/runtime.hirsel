@@ -2,6 +2,12 @@
 // and task allowance, so the world never waits for its socket to drain.
 const ATTACH_WINDOW_NS: u64 = 10000000000
 
+// The world answers at most this many requests in one tick, and stops early once they have
+// spent this many seat visits (a request reads every seat once).
+const REQUEST_BATCH: u64 = 16
+
+const REQUEST_VISITS: u64 = 512
+
 pub type Opened: codec + send {
     captain: Bytes,
     ship: u32,
@@ -33,6 +39,7 @@ type Peer: send {
     captain: Bytes,
     session: world.Session,
     alive: Latest[bool],
+    ended: Latest[bool],
     errors: Stderr,
 }
 
@@ -47,7 +54,7 @@ pub type Job: send {
 
 fn pump(take peer: Peer) waits {
     let Peer(room: take dial, captain: take captain, session: take session, alive: take alive,
-        errors) = take peer
+        ended: take ended, errors) = take peer
     let clock = dial.clock
     let room: Result[runner.room_client.Membership[world.Snapshot, world.Intent],
         runner.room_client.RoomError] = runner.room_client.join(take dial)
@@ -125,12 +132,14 @@ fn pump(take peer: Peer) waits {
         let _ = runner.room_client.leave(take r)
     }
     latest.publish(alive, arc.new(false))
+    latest.publish(ended, arc.new(true))
 }
 
-fn writer(env: Environment) -> Result[runner.client.Client, berths.Refusal] waits {
+fn writer(env: Scribe, source: runner.credential.Handle) -> Result[runner.client.Client,
+    berths.Refusal] waits {
     Ok(runner.client.client_at(env.tasks, runner.client.worker_cost(SocketWorkers), env.net,
         env.clock, env.random, env.keys, std.wsock.defaults(std.http_origin.native_origin()),
-        env.address, ocean_route.authority(env.address), runner.credential.shared(env.credential), None,
+        env.address, ocean_route.authority(env.address), runner.credential.shared(source), None,
         3000) ?=> |_| Storage)
 }
 
@@ -148,18 +157,61 @@ fn persist(mut link: runner.client.Client, request: berths.Change) -> Result[(be
     }
 }
 
-fn berth(mut link: runner.client.Client, request: berths.Change) -> Result[(berths.Ownership, u64),
-    berths.Refusal] waits {
-    match persist(mut link, request) {
-        Ok(take saved) => Ok(take saved),
-        Error(Settled(problem)) => Error(problem),
-        Error(Unsettled) => Error(Storage),
+type Scribe: send {
+    address: Addr,
+    keys: List[Bytes],
+    credential: runner.credential.Credential,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    work: Receiver[world.Write],
+    answers: Sender[world.Wrote],
+}
+
+// The one task that waits on the Store. It owns the writer connection, dials it again after
+// a loss, and answers every change in the order it was issued. A change that never left is
+// refused as Storage. A call whose reply was lost or late is Unsettled: the commit may have
+// landed, so the world detaches that seat and the connection is replaced.
+fn scribe(take job: Scribe) waits {
+    let Shared(source) = view job.credential else {
+        return
+    }
+    let mut active: Option[runner.client.Client] = None
+    while let Ok(take write) = channel.receive(job.work) {
+        let world.Write(ticket, change: take change) = take write
+        if let None = active {
+            if let Ok(take ready) = writer(job, source) {
+                active = Some(take ready)
+            }
+        }
+        let outcome: Result[(berths.Ownership, u64), world.Unsaved] = match replace(mut active,
+            None) {
+            Some(take ready) => {
+                let mut link = take ready
+                let saved = persist(mut link, change)
+                if let Error(Unsettled) = saved {
+                    runner.client.close(take link)
+                } else {
+                    active = Some(take link)
+                }
+                take saved
+            },
+            None => Error(Settled(Storage)),
+        }
+        if let Error(_) = channel.send(job.answers, world.Wrote(ticket, outcome: take outcome)) {
+            break
+        }
+    }
+    if let Some(take link) = take active {
+        runner.client.close(take link)
     }
 }
 
 type Connection {
     ship: u32,
     alive: Latest[bool],
+    ended: Latest[bool],
     task: Task[()],
 }
 
@@ -168,20 +220,19 @@ type Waiting {
     expires: u64
 }
 
-fn open_seat(mut sea: world.Ocean, mut link: runner.client.Client, env: Environment,
-    caller: runner.Caller, mut peers: List[Connection], name: Option[String], cap: u64,
-    mut queue: List[Waiting]) -> Result[Opened, berths.Refusal] waits {
+type Asked {
+    ticket: u64,
+    reply: Sender[Result[Opened, berths.Refusal]],
+}
+
+// Admits the caller or queues it, then asks the writer for the Attach. The open is answered
+// when that commit returns.
+fn open_seat(mut sea: world.Ocean, caller: runner.Caller, name: Option[String], cap: u64,
+    mut queue: List[Waiting], now: u64) -> Result[u64, berths.Refusal] {
     if !berths.captain(caller) {
         return Error(Forbidden)
     }
-    let mut old: Option[u64] = None
-    for i in 0u64 .. list.len(sea.seats) {
-        if sea.seats[i].owner == caller.subject {
-            old = Some(i)
-        }
-    }
-    if old == None {
-        let now = host.mono_ns(env.clock)
+    if !world.known(sea, caller.subject) {
         list.retain(mut queue, scoped fn(w: Waiting) -> bool {
             w.expires > now
         })
@@ -192,7 +243,7 @@ fn open_seat(mut sea: world.Ocean, mut link: runner.client.Client, env: Environm
                 break
             }
         }
-        if place != 0 || list.len(sea.seats) >= cap {
+        if place != 0 || world.crew(sea) >= cap {
             if place == list.len(queue) {
                 list.push(mut queue, Waiting(owner: clone(caller.subject), expires: now +
                     15000000000))
@@ -205,47 +256,35 @@ fn open_seat(mut sea: world.Ocean, mut link: runner.client.Client, env: Environm
             let _ = list.remove(mut queue, 0)
         }
     }
-    let prior = match old {
-        Some(i) => Some(sea.seats[i].ship.hull.id),
-        None => None,
-    }
-    let opened = world.board(mut sea, caller, name, host.mono_ns(env.clock) + ATTACH_WINDOW_NS,
-        scoped fn(request: berths.Change) -> Result[(berths.Ownership, u64), world.Unsaved] waits {
-        persist(mut link, request)
-    })
-    // A renewed seat moves to a new Room, and a detached seat must lose its
-    // captain. Either way the old Room peer ends here.
-    if let (Some(i), Some(id)) = (old, prior) {
-        let ended = match view opened {
-            Ok(_) => true,
-            Error(_) => sea.seats[i].detached_until != None,
-        }
-        if ended {
-            for p in 0u64 .. list.len(peers) {
-                if peers[p].ship == id {
-                    let retired = list.remove(mut peers, p)
-                    let Connection(task: take worker, alive: take live, ..) = take retired
-                    latest.publish(live, arc.new(false))
-                    let _ = task.join(take worker)
-                    break
-                }
-            }
+    Ok(world.board(mut sea, caller, name))
+}
+
+// Tells a ship's Room peer to leave. Its task is joined once it has ended.
+fn retire(mut peers: List[Connection], mut leaving: List[Connection], ship: u32) {
+    for p in 0u64 .. list.len(peers) {
+        if peers[p].ship == ship {
+            let retired = list.remove(mut peers, p)
+            latest.publish(retired.alive, arc.new(false))
+            list.push(mut leaving, take retired)
+            break
         }
     }
-    let session = opened?
-    let (ship, generation) = (session.ship, session.generation)
-    let arg = berths.room_key(caller.subject, generation)
+}
+
+fn seat_peer(env: Environment, caller: runner.Caller, take session: world.Session) -> Connection {
+    let arg = berths.room_key(caller.subject, session.generation)
+    let ship = session.ship
     let alive = latest.new(arc.new(true))
+    let ended = latest.new(arc.new(false))
     let dial = runner.room_client.Dial(tasks: env.tasks, budget: runner.client.worker_cost(
         SocketWorkers), net: env.net, address: env.address, clock: env.clock, random: env.random,
         keys: clone(env.keys), credential: runner.credential.shared(env.credential),
         socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 1, arg: take arg,
         within_ms: 5000, idle_ms: 3000)
     let worker = task.spawn(env.tasks, bytes 8388608, Peer(room: take dial, captain: clone(
-        caller.subject), session: take session, alive: latest.handle(alive), errors: env.errors),
-        pump)
-    list.push(mut peers, Connection(ship, alive: take alive, task: take worker))
-    Ok(Opened(captain: clone(caller.subject), ship, generation: generation))
+        caller.subject), session: take session, alive: latest.handle(alive), ended: latest.handle(
+        ended), errors: env.errors), pump)
+    Connection(ship, alive: take alive, ended: take ended, task: take worker)
 }
 
 pub fn run(take job: Job) waits {
@@ -254,30 +293,43 @@ pub fn run(take job: Job) waits {
     let mut ocean = world.ocean(seed)
     let mut queue: List[Waiting] = list.new()
     let mut peers: List[Connection] = list.new()
-    let mut active: Option[runner.client.Client] = None
-    let mut retry_at = 0u64
-    let mut at = host.mono_ns(env.clock)
+    let mut leaving: List[Connection] = list.new()
+    let mut asked: List[Asked] = list.new()
+    let (writes, work): (Sender[world.Write], Receiver[world.Write]) = channel.new(64)
+    let (answers, written): (Sender[world.Wrote], Receiver[world.Wrote]) = channel.new(64)
+    let store_task = task.spawn(env.tasks, bytes 16777216, Scribe(address: env.address, keys: clone(
+        env.keys), credential: runner.credential.shared(env.credential), net: env.net,
+        clock: env.clock, random: env.random, tasks: env.tasks, work: take work,
+        answers: take answers), scribe)
     loop {
         match channel.try_receive(stop) {
             Error(Empty) => {},
             _ => break,
         }
-        host.sleep_until(env.clock, at)
-        at = order.max(at + 33333333, host.mono_ns(env.clock))
+        host.sleep_until(env.clock, world.due(ocean, 0))
         let now = host.mono_ns(env.clock)
         let mut i = list.len(peers)
         while i > 0 {
             i -= 1
             if !latest.read(peers[i].alive) {
                 let old = list.remove(mut peers, i)
-                let Connection(ship: id, task: take worker, ..) = take old
-                let _ = task.join(take worker)
                 for s in 0u64 .. list.len(ocean.seats) {
-                    if ocean.seats[s].ship.hull.id == id {
+                    if ocean.seats[s].ship.hull.id == old.ship {
                         world.detach(mut ocean.seats[s], now + ATTACH_WINDOW_NS)
                         break
                     }
                 }
+                list.push(mut leaving, take old)
+            }
+        }
+        // Only a peer that has ended is joined, so the join returns at once.
+        i = list.len(leaving)
+        while i > 0 {
+            i -= 1
+            if latest.read(leaving[i].ended) {
+                let old = list.remove(mut leaving, i)
+                let Connection(task: take worker, ..) = take old
+                let _ = task.join(take worker)
             }
         }
         list.retain(mut ocean.seats, scoped fn(seat: world.Seat) -> bool {
@@ -286,46 +338,71 @@ pub fn run(take job: Job) waits {
                 None => true,
             }
         })
-        if let None = active {
-            if now >= retry_at {
-                retry_at = now + 250000000
-                if let Ok(take ready) = writer(env) {
-                    active = Some(take ready)
-                }
+        let mut visits = REQUEST_VISITS
+        for _ in 0u64 .. REQUEST_BATCH {
+            let cost = list.len(ocean.seats) + 1
+            if visits < cost {
+                break
+            }
+            let Ok(take request) = channel.try_receive(requests) else {
+                break
+            }
+            visits -= cost
+            match take request {
+                Open(take caller, take name, take reply) => {
+                    match open_seat(mut ocean, caller, name, cap, mut queue, now) {
+                        Ok(ticket) => list.push(mut asked, Asked(ticket, reply: take reply)),
+                        Error(problem) => {
+                            let _ = channel.try_send(reply, Error(problem))
+                        },
+                    }
+                },
+                Control(take access, take reply) => {
+                    world.access(mut ocean, access.captain, access.generation, access.action,
+                        take reply)
+                },
             }
         }
-        if let Some(mut link) = active {
-            match channel.try_receive(requests) {
-                Ok(Open(caller, name, reply)) => {
-                    let result = open_seat(mut ocean, mut link, env, caller, mut peers, name, cap,
-                        mut queue)
-                    let _ = channel.try_send(reply, take result)
+        let mut outcomes = world.turn(mut ocean, now, now + ATTACH_WINDOW_NS, written, writes)
+        while list.len(outcomes) > 0 {
+            match list.remove(mut outcomes, 0) {
+                Quiet => {},
+                Adrift(ship) => retire(mut peers, mut leaving, ship),
+                Seated(ticket, take caller, take opened, prior) => {
+                    // A renewed seat moves to a new Room, and a detached seat must lose its
+                    // captain. Either way the old Room peer ends here.
+                    if let Some(ship) = prior {
+                        retire(mut peers, mut leaving, ship)
+                    }
+                    let answer: Result[Opened, berths.Refusal] = match take opened {
+                        Ok(take session) => {
+                            let (ship, generation) = (session.ship, session.generation)
+                            list.push(mut peers, seat_peer(env, caller, take session))
+                            Ok(Opened(captain: clone(caller.subject), ship, generation: generation))
+                        },
+                        Error(problem) => Error(problem),
+                    }
+                    for a in 0u64 .. list.len(asked) {
+                        if asked[a].ticket == ticket {
+                            let waiting = list.remove(mut asked, a)
+                            let _ = channel.try_send(waiting.reply, take answer)
+                            break
+                        }
+                    }
                 },
-                Ok(Control(access, reply)) => {
-                    let result = world.access(mut ocean, access.captain, access.generation,
-                        access.action, scoped fn(request: berths.Change) -> Result[(
-                        berths.Ownership, u64), berths.Refusal] waits {
-                        berth(mut link, request)
-                    })
-                    let _ = channel.try_send(reply, take result)
-                },
-                Error(_) => {},
             }
-            world.advance(mut ocean, scoped fn(request: berths.Change) -> Result[(berths.Ownership,
-                u64), berths.Refusal] waits {
-                berth(mut link, request)
-            })
         }
     }
     for peer in peers {
         latest.publish(peer.alive, arc.new(false))
     }
     while let Some(take peer) = list.pop(mut peers) {
+        list.push(mut leaving, take peer)
+    }
+    while let Some(take peer) = list.pop(mut leaving) {
         let Connection(task: take worker, ..) = take peer
         let _ = task.join(take worker)
     }
-    if let Some(take link) = take active {
-        runner.client.close(take link)
-    }
+    let _ = std.task.cancel_join(take store_task)
     let _ = channel.try_send(drained, ())
 }

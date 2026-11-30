@@ -16,27 +16,68 @@ fn persist(mut db: store.Db, tables: berths.Tables, request: berths.Change) -> R
     }
 }
 
-fn provision(mut db: store.Db, caller: runner.Caller, tables: berths.Tables, mut sea: Ocean) ->
-    Session waits {
-    let name = result.unwrap(string.from_utf8(clone(caller.subject)))
-    result.unwrap(board(mut sea, caller, Some(take name), 0, scoped fn(request: berths.Change) ->
-        Result[(berths.Ownership, u64), Unsaved] waits {
-        match persist(mut db, tables, request) {
+// The law's side of the writer task: the Store, the two channels `turn` uses and a clock the
+// law advances one tick at a time.
+type Disk {
+    db: store.Db,
+    tables: berths.Tables,
+    writer: Sender[Write],
+    work: Receiver[Write],
+    answers: Sender[Wrote],
+    written: Receiver[Wrote],
+    now: u64,
+}
+
+fn disk(take db: store.Db, tables: berths.Tables) -> Disk {
+    let (writer, queued): (Sender[Write], Receiver[Write]) = channel.new(64)
+    let (answers, written): (Sender[Wrote], Receiver[Wrote]) = channel.new(64)
+    Disk(db: take db, tables: clone(tables), writer: take writer, work: take queued,
+        answers: take answers, written: take written, now: 0)
+}
+
+fn beat(mut d: Disk, mut sea: Ocean) -> List[Outcome] {
+    d.now += TICK_NS
+    turn(mut sea, d.now, d.now + 1, d.written, d.writer)
+}
+
+// Commits every change the world has handed over, in order, and answers each.
+fn commit(mut d: Disk) waits {
+    while let Ok(take write) = channel.try_receive(d.work) {
+        let outcome: Result[(berths.Ownership, u64), Unsaved] = match persist(mut d.db, d.tables,
+            write.change) {
             Ok(take saved) => Ok(take saved),
             Error(problem) => Error(Settled(problem)),
         }
-    }))
+        result.unwrap(channel.try_send(d.answers, Wrote(ticket: write.ticket,
+            outcome: take outcome)))
+    }
 }
 
-fn enqueue(s: Session, name: Bytes, seq: u64, action: Action) {
+fn seated(mut outcomes: List[Outcome]) -> Option[Result[Session, berths.Refusal]] {
+    while let Some(take outcome) = list.pop(mut outcomes) {
+        if let Seated(_, _, take opened, _) = take outcome {
+            return Some(take opened)
+        }
+    }
+    None
+}
+
+fn provision(mut d: Disk, caller: runner.Caller, mut sea: Ocean) -> Session waits {
+    let name = result.unwrap(string.from_utf8(clone(caller.subject)))
+    let _ = board(mut sea, caller, Some(take name))
+    let _ = beat(mut d, mut sea)
+    commit(mut d)
+    let mut outcomes = beat(mut d, mut sea)
+    result.unwrap(option.unwrap(seated(mut outcomes)))
+}
+
+fn enqueue(s: Session, name: Bytes, seq: u64, tick: u64, action: Action) {
     let command = Intent(captain: clone(name), ship: s.ship, generation: s.generation,
-        sequence: seq, action: clone(action))
+        sequence: seq, tick, action: clone(action))
     result.unwrap(channel.try_send(s.input, Input(length: 128, intent: take command)))
 }
 
-@test
-fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
-    u64] waits {
+fn fresh(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> (Disk, Dir) waits {
     let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
     let mut path = string.with_capacity(32)
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
@@ -44,11 +85,26 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let mut declaration = result.unwrap(store.declare(db, Migrate))
     let tables = result.unwrap(berths.schema(mut declaration))
     let _ = result.unwrap(store.seal(mut db, take declaration))
+    (disk(take db, tables), volume)
+}
+
+fn ask(mut sea: Ocean, owner: Bytes, generation: Option[u64]) -> Result[Snapshot, berths.Refusal] {
+    let (reply, heard): (Sender[Result[Snapshot, berths.Refusal]], Receiver[Result[Snapshot,
+        berths.Refusal]]) = channel.new(1)
+    access(mut sea, owner, generation, None, take reply)
+    result.unwrap(channel.try_receive(heard))
+}
+
+@test
+fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    u64] waits {
+    let (take first_disk, volume) = fresh(parent, clock, random, tasks)
+    let mut d = take first_disk
     let north = store.Caller(issuer: 2, subject: b"north")
     let south = store.Caller(issuer: 2, subject: b"south")
     let mut sea = ocean(8004)
-    let a = provision(mut db, north, tables, mut sea)
-    let b = provision(mut db, south, tables, mut sea)
+    let a = provision(mut d, north, mut sea)
+    let b = provision(mut d, south, mut sea)
     let ring = option.unwrap(sailing.mooring(0))
     // The captain can send helm, never a pose. Both real hulls start at the ring.
     for i in 0u64 .. 2u64 {
@@ -56,16 +112,14 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
         sea.seats[i].ship.hull.z = ring.z
     }
     for n in 1u64 .. 9u64 {
-        enqueue(a, b"north", n, Moor(0))
+        enqueue(a, b"north", n, 0, Moor(0))
     }
-    enqueue(b, b"north", 90, Moor(0))
-    enqueue(b, b"south", 1, Moor(0))
-    enqueue(b, b"south", 2, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
-    for _ in 0u64 .. 3u64 {
-        advance(mut sea, scoped fn(request: berths.Change) -> Result[(berths.Ownership, u64),
-            berths.Refusal] waits {
-            persist(mut db, tables, request)
-        })
+    enqueue(b, b"north", 90, 0, Moor(0))
+    enqueue(b, b"south", 1, 0, Moor(0))
+    enqueue(b, b"south", 2, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    for _ in 0u64 .. 6u64 {
+        let _ = beat(mut d, mut sea)
+        commit(mut d)
     }
     let first = latest.read(a.snapshots)
     let second = latest.read(b.snapshots)
@@ -74,23 +128,157 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
         second.fleet[1].berth != None || second.fleet[1].hull.heading == 0 {
         return Error(1)
     }
+    let Disk(db: take db, ..) = take d
     result.unwrap(store.close(take db))
+    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
     let mut reopened = result.unwrap(store.open(tasks, volume, clock, random, options))
     let mut declared = result.unwrap(store.declare(reopened, Open))
     let recovered = result.unwrap(berths.schema(mut declared))
     let _ = result.unwrap(store.seal(mut reopened, take declared))
-    let mut fresh = ocean(8004)
-    let again = provision(mut reopened, north, recovered, mut fresh)
+    let mut again_disk = disk(take reopened, recovered)
+    let mut fresh_sea = ocean(8004)
+    let again = provision(mut again_disk, north, mut fresh_sea)
     let after = latest.read(again.snapshots)
     if again.ship != a.ship || again.generation <= a.generation || after.fleet[0].hull.x !=
         ring.x || after.fleet[0].berth != Some(0u32) {
         return Error(2)
     }
-    let stale = persist(mut reopened, recovered, Berth(b"north", a.ship, a.generation, None))
+    let stale = persist(mut again_disk.db, recovered, Berth(b"north", a.ship, a.generation, None))
     if let Error(Stale) = stale {} else {
         return Error(3)
     }
-    result.unwrap(store.close(take reopened))
+    let Disk(db: take last, ..) = take again_disk
+    result.unwrap(store.close(take last))
+    Ok(())
+}
+
+// The bug: the world loop made the Store call itself, so one captain's moor commit froze
+// every ship until it returned. Here north's commit takes 500 ms of real time. Through all
+// of it the world must keep its 30 Hz, south must turn on every turn of the loop, and north
+// must not be shown moored; once the commit returns north is moored at the committed row.
+@test
+fn a_slow_moor_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), u64] waits {
+    let (take opened, _) = fresh(parent, clock, random, tasks)
+    let mut d = take opened
+    let north = store.Caller(issuer: 2, subject: b"north")
+    let south = store.Caller(issuer: 2, subject: b"south")
+    let mut sea = ocean(8004)
+    let a = provision(mut d, north, mut sea)
+    let b = provision(mut d, south, mut sea)
+    let ring = option.unwrap(sailing.mooring(0))
+    sea.seats[0].ship.hull.x = ring.x
+    sea.seats[0].ship.hull.z = ring.z
+    enqueue(b, b"south", 1, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    enqueue(a, b"north", 1, 0, Moor(0))
+    sea.due = None
+    let mut held: Option[Write] = None
+    let mut ready = 0u64
+    let mut ticks = 0u64
+    let mut turns = 0u64
+    let limit = host.mono_ns(clock) + 5000000000
+    loop {
+        let wake = due(sea, host.mono_ns(clock))
+        host.sleep_until(clock, wake)
+        let now = host.mono_ns(clock)
+        if now > limit {
+            return Error(1)
+        }
+        let before = sea.tick
+        let heading = sea.seats[1].ship.hull.heading
+        let _ = turn(mut sea, now, now + 1, d.written, d.writer)
+        if let Ok(take write) = channel.try_receive(d.work) {
+            held = Some(take write)
+            ready = now + 500000000
+        }
+        if ready == 0 {
+            continue
+        }
+        if sea.seats[0].ship.berth == None {
+            // The commit is still out. The image north reads must agree.
+            let shown = latest.read(a.snapshots)
+            if shown.fleet[0].berth != None || shown.accepted != 0 || shown.processed != 0 {
+                return Error(2)
+            }
+            if sea.seats[1].ship.hull.heading == heading {
+                return Error(3)
+            }
+            ticks += sea.tick - before
+            turns += 1
+        } else {
+            break
+        }
+        if now >= ready {
+            if let Some(take write) = replace(mut held, None) {
+                let saved = result.unwrap(persist(mut d.db, d.tables, write.change))
+                result.unwrap(channel.try_send(d.answers, Wrote(ticket: write.ticket, outcome: Ok(
+                    take saved))))
+            }
+        }
+    }
+    // 500 ms is fifteen ticks.
+    if ticks < 14 || turns < 2 {
+        return Error(5)
+    }
+    let _ = turn(mut sea, host.mono_ns(clock), 1, d.written, d.writer)
+    let moored = latest.read(a.snapshots)
+    if moored.fleet[0].berth != Some(0u32) || moored.accepted != 1 || moored.fleet[0].hull.x !=
+        ring.x {
+        return Error(6)
+    }
+    let row = result.unwrap(persist(mut d.db, d.tables, Attach(b"north", None, false)))
+    if row.0 .occupied != Some(0u32) {
+        return Error(7)
+    }
+    let Disk(db: take db, ..) = take d
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+// The bug: a command applied on arrival, about one round trip after the tick the captain
+// predicted it for, so every helm change was corrected. A command aimed five ticks ahead
+// must leave the ship alone for five ticks and turn it on the sixth; a late one applies at
+// once. Also the bug that a stalled world dropped the time it lost: a turn that comes ten
+// ticks late steps ten ticks, and one that comes far too late steps CATCH_UP ticks.
+@test
+fn commands_apply_at_their_tick_and_lost_ticks_are_replayed(parent: Dir, clock: Clock,
+    random: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let (take opened, _) = fresh(parent, clock, random, tasks)
+    let mut d = take opened
+    let north = store.Caller(issuer: 2, subject: b"north")
+    let mut sea = ocean(8004)
+    let a = provision(mut d, north, mut sea)
+    let aim = sea.tick + 5
+    enqueue(a, b"north", 1, aim, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    for _ in 0u64 .. 5u64 {
+        let _ = beat(mut d, mut sea)
+        if sea.seats[0].ship.hull.heading != 0 || sea.seats[0].processed != 0 {
+            return Error(1)
+        }
+    }
+    let _ = beat(mut d, mut sea)
+    if sea.tick != aim + 1 || sea.seats[0].ship.hull.heading == 0 || sea.seats[0].accepted != 1 ||
+        sea.seats[0].early != 5 {
+        return Error(2)
+    }
+    enqueue(a, b"north", 2, 0, Steer(sailing.Helm(turn: 0, sheet: -1, anchored: true)))
+    let _ = beat(mut d, mut sea)
+    if sea.seats[0].accepted != 2 || sea.seats[0].early >= 0 {
+        return Error(3)
+    }
+    let start = sea.tick
+    d.now += 9 * TICK_NS
+    let _ = beat(mut d, mut sea)
+    if sea.tick != start + 10 {
+        return Error(4)
+    }
+    d.now += 100 * TICK_NS
+    let _ = beat(mut d, mut sea)
+    if sea.tick != start + 10 + CATCH_UP || due(sea, 0) != d.now + TICK_NS {
+        return Error(5)
+    }
+    let Disk(db: take db, ..) = take d
+    result.unwrap(store.close(take db))
     Ok(())
 }
 
@@ -99,44 +287,35 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
 @test
 fn a_lost_attach_reply_leaves_the_captain_able_to_return(parent: Dir, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), u64] waits {
-    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
-    let mut path = string.with_capacity(32)
-    let volume = result.unwrap(host.mkdtemp(parent, mut path))
-    let mut db = result.unwrap(store.open(tasks, volume, clock, random, options))
-    let mut declaration = result.unwrap(store.declare(db, Migrate))
-    let tables = result.unwrap(berths.schema(mut declaration))
-    let _ = result.unwrap(store.seal(mut db, take declaration))
+    let (take opened, _) = fresh(parent, clock, random, tasks)
+    let mut d = take opened
     let north = store.Caller(issuer: 2, subject: b"north")
     let mut sea = ocean(8004)
-    let first = provision(mut db, north, tables, mut sea)
-    let lost = board(mut sea, north, Some("north"), 1, scoped fn(request: berths.Change) -> Result[(
-        berths.Ownership, u64), Unsaved] waits {
-        let _ = result.unwrap(persist(mut db, tables, request))
-        Error(Unsettled)
-    })
+    let first = provision(mut d, north, mut sea)
+    let _ = board(mut sea, north, Some("north"))
+    let _ = beat(mut d, mut sea)
+    let write = result.unwrap(channel.try_receive(d.work))
+    let _ = result.unwrap(persist(mut d.db, d.tables, write.change))
+    result.unwrap(channel.try_send(d.answers, Wrote(ticket: write.ticket, outcome: Error(
+        Unsettled))))
+    let mut outcomes = beat(mut d, mut sea)
+    let lost = option.unwrap(seated(mut outcomes))
     if let Error(Storage) = lost {} else {
         return Error(1)
     }
     // Store now holds the second Attach. A seat still answering at the first
     // generation would refuse every caller that reads the stored one.
-    let old = access(mut sea, b"north", None, None, scoped fn(request: berths.Change) -> Result[(
-        berths.Ownership, u64), berths.Refusal] waits {
-        persist(mut db, tables, request)
-    })
-    if let Error(Stale) = old {} else {
+    if let Error(Stale) = ask(mut sea, b"north", None) {} else {
         return Error(2)
     }
-    let again = provision(mut db, north, tables, mut sea)
+    let again = provision(mut d, north, mut sea)
     if again.ship != first.ship || again.generation != first.generation + 2 {
         return Error(3)
     }
-    let seen = access(mut sea, b"north", Some(first.generation + 2), None, scoped fn(
-        request: berths.Change) -> Result[(berths.Ownership, u64), berths.Refusal] waits {
-        persist(mut db, tables, request)
-    })
-    if let Ok(_) = seen {} else {
+    if let Ok(_) = ask(mut sea, b"north", Some(first.generation + 2)) {} else {
         return Error(4)
     }
+    let Disk(db: take db, ..) = take d
     result.unwrap(store.close(take db))
     Ok(())
 }

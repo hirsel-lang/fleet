@@ -30,7 +30,7 @@ def open_captain(chrome, origin, name):
         window.helm = (turn, anchored) => session.intent({Steer: {turn, sheet: -1, anchored}});
         window.own = f => f.fleet.find(s => s.hull.id === f.ship);
         window.send = (link, sequence, action) => link.room.send({
-          ...link.ticket, sequence: BigInt(sequence), action
+          ...link.ticket, sequence: BigInt(sequence), tick: 0n, action
         }, link.peer);
         window.sailToRing = async () => {
           const ring = {x: -23393, z: 7283};

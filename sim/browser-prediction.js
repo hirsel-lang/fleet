@@ -7,7 +7,7 @@ async page => page.evaluate(async () => {
     hull: { id, x, z: 40000, heading: 0, speed: 6000 },
     helm, berth: null, following: null,
   });
-  const first = { seed: '8004', tick: '10', processed: '0', accepted: '0', generation: '1', ship: 1,
+  const first = { seed: '8004', tick: '10', processed: '0', accepted: '0', early: 0, generation: '1', ship: 1,
     fleet: [ship(1, 40000), ship(2, 80000)],
     captains: [{ ship: 1, name: 'north', agent: false }, { ship: 2, name: 'south', agent: false }] };
   // Project the two Vee slots onto screen right for each compass quadrant.
@@ -31,10 +31,12 @@ async page => page.evaluate(async () => {
   view.reset();
   view.correct(first, 100);
   view.helm(1n, { ...helm, anchored: true }, 100);
-  if (view.frame(171).ships[0].x !== 40) throw new Error('unacknowledged anchor drifted');
+  // The anchor holds from the tick the command aims at, a few ticks ahead of the image.
+  const held = view.frame(171).ships[0].x;
+  if (view.frame(195).ships[0].x !== held) throw new Error('unacknowledged anchor drifted');
   const next = { ...first, tick: '13', fleet: [ship(1, 41000), ship(2, 81000)] };
   view.correct(next, 200);
-  if (view.frame(200).ships[0].x !== 40) throw new Error('correction snapped at receipt');
+  if (view.frame(200).ships[0].x !== held) throw new Error('correction snapped at receipt');
   // Replayed anchor stays engaged while the visible position settles on 41 m.
   for (let i = 1; i <= 8; i++) {
     view.correct({ ...next, tick: String(13 + 3 * i), fleet: [ship(1, 41000), ship(2, 81000 + i * 1000)] },

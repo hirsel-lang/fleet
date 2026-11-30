@@ -150,8 +150,13 @@ pub fn send_intent(mut joined: Membership, sequence: u64, action: world.Action) 
     let Some(id) = service_peer(joined) else {
         return Error(Stale)
     }
+    // A native captain aims at the tick of the image it holds, so the command applies on arrival.
+    let tick = match image(joined) {
+        Some(state) => state.tick,
+        None => 0,
+    }
     let command = world.Intent(captain: clone(joined.principal.subject), ship: joined.ticket.ship,
-        generation: joined.ticket.generation, sequence, action: clone(action))
+        generation: joined.ticket.generation, sequence, tick, action: clone(action))
     runner.room_client.send(mut joined.room, ToPeer(id, take command)) ?=> |_| Stale
     joined.next = sequence + 1
     Ok(sequence)

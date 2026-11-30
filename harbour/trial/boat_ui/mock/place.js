@@ -49,7 +49,7 @@ class MockRoom {
     }
     this.state = {
       ship: this.ticket.ship, generation: this.ticket.generation, seed: 7n, tick: this.tick,
-      processed: this.processed, accepted: this.accepted, captains,
+      processed: this.processed, accepted: this.accepted, early: 0, captains,
       fleet: [fleetRow({ ...this.own, revision: this.tick }), ...others.map(fleetRow)],
     };
     this.revision++;

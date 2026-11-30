@@ -6,7 +6,7 @@ const helm = { turn: 0, sheet: -1, anchored: false };
 // At the paddling floor, these unobstructed hulls travel exactly 50 mm per world tick.
 function image(tick, correction) {
   return {
-    seed: '0', tick: String(tick), processed: '0', accepted: '0', generation: '1', ship: 1,
+    seed: '0', tick: String(tick), processed: '0', accepted: '0', early: 0, generation: '1', ship: 1,
     captains: [{ ship: 1, name: 'First', generation: '1' }, { ship: 2, name: 'Second', generation: '1' }],
     fleet: [1, 2].map(id => ({
       hull: { id, x: 40000 * id + 50 * tick + (id === 1 ? correction : 0), z: 40000, heading: 0, speed: 1500 },

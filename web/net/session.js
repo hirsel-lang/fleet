@@ -145,8 +145,11 @@ export class HarbourSession {
       if (link.refusal) throw link.refusal;
       let ticket;
       while (!signal.aborted) {
+        const asked = performance.now();
         const result = await place.call.main.open(this.name == null ? { tag: 'None' } :
           { tag: 'Some', value: this.name });
+        // The open's round trip sets the prediction clock's first lead over the world.
+        this.prediction.roundTripMs = performance.now() - asked;
         if (result.tag !== 'Returned') {
           throw new Refused(undefined, result.tag === 'Refused' ? result.value.tag : result.tag);
         }
@@ -253,7 +256,7 @@ export class HarbourSession {
         command = this.command(++link.sequence, { tag: 'Steer', value: helm });
         link.steers.push(command);
       }
-      this.prediction.helm(command.sequence, helm);
+      command.tick = this.prediction.helm(command.sequence, helm);
       this.flush(link);
       return command.promise;
     }
@@ -263,8 +266,9 @@ export class HarbourSession {
     return command.promise;
   }
 
+  // `tick` is the world tick the command aims at, set when the prediction stamps it.
   command(sequence, action) {
-    return { sequence, action, timer: 0, ...Promise.withResolvers() };
+    return { sequence, action, tick: 0n, timer: 0, ...Promise.withResolvers() };
   }
 
   flush(link) {
@@ -277,6 +281,7 @@ export class HarbourSession {
       const next = link.queue.shift();
       if (!next) return;
       next.sequence = ++link.sequence;
+      next.tick = this.prediction.stamp(next.sequence);
       link.discrete = next;
       this.send(link, next);
     }
@@ -305,7 +310,8 @@ export class HarbourSession {
       }
     }, 3000);
     link.room.send({ captain: link.ticket.captain, ship: link.ticket.ship,
-      generation: link.ticket.generation, sequence: command.sequence, action: command.action }, link.peer);
+      generation: link.ticket.generation, sequence: command.sequence, tick: command.tick,
+      action: command.action }, link.peer);
   }
 
   // A processed sequence is accepted when the accepted mark reaches it. A Steer under the mark
