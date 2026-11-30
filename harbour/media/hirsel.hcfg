@@ -12,10 +12,10 @@ pkg_v1.Package(
         ("webrtc_sfu", Published(
             package: "hirsel.ai/webrtc_sfu",
             major: 1,
-            root: "sha256:576a19295ca127e7b1f698bae31edd1f7cca97b8ae56274b6214cfe80420f081",
+            root: "sha256:27a9c3df8185f92859b70178ff0baa080078a8b09103fb3a39939c454b53e568",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "d430d237254c2dec442dd5f01bc8eb172dd717bd",
+                rev: "7148bd38624f5cc2547c7897433bcd27fdfbd124",
                 reference: None,
                 dir: Some("webrtc_sfu"),
             ),
