@@ -39,6 +39,7 @@ EDGE_PORT = 8443
 ORIGIN = f"https://localhost:{EDGE_PORT}"
 OCEAN_WIRE = 18006
 KEY_A = 38
+X_KEY_A = KEY_A + 8  # The desk logs X keycodes, which are evdev codes plus 8.
 SAIL_CAP = 4
 DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
             "yellow": [255, 208, 0], "white": [255, 255, 255]}
@@ -604,8 +605,8 @@ def capture_suite(args, evidence):
             north.js("return sailSamples(args[0])", [own_ship]), indent=2))
         # The owner's own view is the near tier by distance. A sail asks for the near
         # layer only when it fills the screen or is focused.
-        # The sender's bandwidth estimate needs motion to grow, so the desktop animates
-        # while the top layer starts; a still 1 Hz desktop stays on the lower layers.
+        # The desktop animates while the top layer starts; a still 1 Hz desktop gives
+        # the sender's bandwidth estimate nothing to grow on.
         focus = f"(window.viewer?.view.focusSail({own_ship}), true)"
         t0, trace = time.monotonic(), []
         probe = (f"const v = window.viewer, w = v?.watches.get({own_ship}); "
@@ -616,10 +617,12 @@ def capture_suite(args, evidence):
                           "load1": os.getloadavg()[0]})
             (evidence / "near-layer.json").write_text(json.dumps(trace, indent=1))
             if time.monotonic() - t0 > 120:
-                raise Failed("timed out: 640 px near layer")
+                break
             for _ in range(10):
                 paint("white" if int(time.monotonic() * 10) % 2 else "green")
                 time.sleep(.1)
+        law(results, "near tier reaches the 640 px layer", trace == [] or
+            owner.js("return sailPixels()?.width") == 640, trace[-3:])
         paint("green")
         owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
                     "(sailPixels())", 10, "green near frame")
@@ -642,7 +645,12 @@ def capture_suite(args, evidence):
             time.sleep(1 / 30)
         end = north.js("return await inbound()")
         busy = (end["frames"] - start["frames"]) / 5
-        law(results, "damage-driven capture capped at 15 Hz", 8 <= busy <= 16.5, {"fps": round(busy, 2)})
+        # Each simulcast encoding caps its own rate (160: 5, 320: 10, 640: 15 fps), so
+        # 30 Hz damage must reach the viewer at its layer's cap and no faster.
+        cap = {160: 5, 320: 10, 640: 15}[end["width"]]
+        law(results, "damage-driven capture reaches and holds the layer's frame cap",
+            0.7 * cap <= busy <= cap + 1.5, {"fps": round(busy, 2), "width": end["width"],
+                                             "cap": cap})
         paint("green")
 
         time.sleep(3)
@@ -662,7 +670,7 @@ def capture_suite(args, evidence):
             {"admissionChanged": admission != new_admission, "pixels": fresh_pixels})
 
         for kind in ("Desktop", "Measurement"):
-            refused = north.js("""try { await session.media(0, {Join: [true, args[0]]});
+            refused = north.js("""try { await session.media('0', {Join: [true, args[0]]});
                 return 'accepted'; } catch (e) { return String(e.status || e.message || e); }""", kind)
             law(results, f"browser publish refused ({kind})", refused == "403", {"reply": refused})
 
@@ -704,20 +712,34 @@ def capture_suite(args, evidence):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             seen, _ = desk_events(events, mark)
-            if f"key {KEY_A} down" in seen and "button 1 down" in seen:
+            if f"key {X_KEY_A} down" in seen and "button 1 down" in seen:
                 break
             time.sleep(.1)
-        law(results, "key held and pointer dragged on X", f"key {KEY_A} down" in seen and
+        law(results, "key held and pointer dragged on X", f"key {X_KEY_A} down" in seen and
             "button 1 down" in seen and "motion" in seen, {"events": seen[-8:]})
         time.sleep(1)
         seen, _ = desk_events(events, mark)
         law(results, "lost guest reply redelivers input exactly once",
-            edge.dropped == 1 and seen.count(f"key {KEY_A} down") == 1 and
+            edge.dropped == 1 and seen.count(f"key {X_KEY_A} down") == 1 and
             seen.count("button 1 down") == 1, {"dropped": edge.dropped, "events": seen[-8:]})
         north.until("sailPixels() && " + "((p) => p.center[0] > 150 && p.center[1] > 120 && "
                     "p.center[2] < 90)(sailPixels())", 10, "yellow drag frame reached the viewer")
         law(results, "input visible to viewers", True, north.js("return sailPixels()"))
 
+        # The hold above has lapsed by now (input expires 1.5 s after the last event), so
+        # take the current epoch and hold the key and button again, then revoke mid-hold.
+        status, held = fixture.post("control/grant", {"controller": members["north"]},
+                                    sessions["owner"])
+        epoch = held["input_epoch"] if held else epoch
+        mark = desk_events(events)[1]
+        fixture.post("control/input", {"target": target, "publish_epoch": "1",
+                                       "input_epoch": epoch, "sequence": "1",
+                                       "events": [{"Key": [KEY_A, True]},
+                                                  {"Pointer": [30000, 30000, 1]}]},
+                     sessions["north"])
+        deadline = time.monotonic() + 5
+        while "button 1 down" not in desk_events(events, mark)[0] and time.monotonic() < deadline:
+            time.sleep(.05)
         mark = desk_events(events)[1]
         status, revoked = fixture.post("control/revoke", {"input_epoch": epoch}, sessions["owner"])
         law(results, "owner revokes", status == 200 and revoked["controller"] is None,
@@ -729,9 +751,9 @@ def capture_suite(args, evidence):
         law(results, "delayed old-epoch event refused", status in (403, 409), {"status": status})
         time.sleep(4)
         seen, _ = desk_events(events, mark)
-        releases = [e for e in seen if e in (f"key {KEY_A} up", "button 1 up")]
+        releases = [e for e in seen if e in (f"key {X_KEY_A} up", "button 1 up")]
         law(results, "revoke releases key and button exactly once",
-            sorted(releases) == sorted([f"key {KEY_A} up", "button 1 up"]) and
+            sorted(releases) == sorted([f"key {X_KEY_A} up", "button 1 up"]) and
             not [e for e in seen if e.endswith("down")], {"events": seen})
         mark = desk_events(events)[1]
         time.sleep(3)
@@ -812,13 +834,13 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     viewer.js("window.viewer?.view.focusSail(null)")  # Distance alone picks the tier from here.
     colors = list(DESK_RGB)
     devices = [secrets.token_hex(32) for _ in range(len(colors) + 1)]
-    ships = host.js("""const {HarbourSession} = await import('/net/session.js');
-        window.owners = [];
-        for (const [i, device] of args[0].entries()) {
-          owners.push(await HarbourSession.open({name: 'sail' + i + args[1],
-                                                 credential: async () => device}));
-        }
-        return owners.map(s => s.prediction.current.ship);""", devices, os.getpid() % 1000)
+    host.js("window.owners = []; return true")
+    for i, device in enumerate(devices):  # One script per session keeps each under the timeout.
+        host.js("""const {HarbourSession} = await import('/net/session.js');
+            owners.push(await HarbourSession.open({name: 'sail' + args[0] + args[1],
+                                                   credential: async () => args[2]}));
+            return true;""", i, os.getpid() % 1000, device)
+    ships = host.js("return owners.map(s => s.prediction.current.ship)")
     expected = {str(ship): DESK_RGB[c] for ship, c in zip(ships, colors)}
     viewer.js("watchColours(args[0]); return true", expected)
     sessions = [secrets.token_hex(16) for _ in colors]

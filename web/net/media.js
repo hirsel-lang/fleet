@@ -162,6 +162,9 @@ export class SailMedia {
     for (let i = 0; i < encoding.length; i++) {
       parameters.encodings[i].active = Boolean(this.demand & (1 << i));
     }
+    // Desktop text must stay legible: under CPU or bandwidth pressure the encoder
+    // drops frames rather than scaling a layer below its advertised width.
+    parameters.degradationPreference = 'maintain-resolution';
     await this.sender.setParameters(parameters);
     this.appliedDemand = this.demand;
     this.onDemand?.(this.demand, this.capture.getVideoTracks()[0]);
