@@ -114,6 +114,9 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let mut cfg = std.http.defaults()
     cfg.streams_max = STREAMS_MAX
     cfg.heartbeat_ms = 1000
+    // Decoding a 40 KiB media or guest offer (the largest route body) needs about
+    // 375 KiB, so admission can refuse it with 422 instead of exhausting the region.
+    cfg.handler_bytes = 524288
     let mut line = string.from("LISTEN 127.0.0.1:")
     string.push_u64(mut line, int.widen(address.port))
     string.push_char(mut line, '\n')
