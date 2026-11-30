@@ -28,15 +28,13 @@ export async function loadPrediction() {
   return new Prediction(binding.call);
 }
 
-// Both cursors are in simulation ticks relative to the first image. Receipt
-// changes their rate; reading a frame never advances either clock.
+// The local prediction clock uses ticks relative to the first image.
 class Timeline {
   constructor(tick, at) {
     this.origin = tick;
     this.at = at;
-    this.own = this.peer = this.latest = 0;
+    this.own = this.latest = 0;
     this.ownRate = 1;
-    this.peerRate = 0;
     this.arrivals = [];
   }
 
@@ -44,24 +42,14 @@ class Timeline {
     return clamp(this.own + (at - this.at) * this.ownRate / tickMs, this.latest, this.latest + 30);
   }
 
-  peerAt(at) {
-    return Math.min(this.latest, this.peer + (at - this.at) * this.peerRate / tickMs);
-  }
-
-  receive(tick, at, jitter) {
+  receive(tick, at) {
     const newest = Number(tick - this.origin);
-    const own = this.ownAt(at), peer = this.peerAt(at);
-    this.arrivals.push({tick: BigInt(newest), micros: BigInt(Math.round(at * 1000))});
+    const own = this.ownAt(at);
+    this.arrivals.push({tick: newest, at: Math.round(at * 1000) / 1000});
     if (this.arrivals.length > 32) this.arrivals.shift();
-    const headroom = jitter(this.arrivals) / (1000 * tickMs);
-    const phase = Math.max(...this.arrivals.map(s => Number(s.tick) + (at - Number(s.micros) / 1000) / tickMs));
+    const phase = Math.max(...this.arrivals.map(s => s.tick + (at - s.at) / tickMs));
     this.own = Math.max(newest, own);
     this.ownRate = clamp(1 + (phase + 2 - this.own) * .015, .97, 1.03);
-    this.peer = peer;
-    // Two world publications cover ordinary sampling and a missing image.
-    // Change speed to replenish the buffer without skipping any peer motion.
-    const target = phase - 6 - headroom;
-    this.peerRate = target <= 0 && peer <= 0 ? 0 : clamp(1 + (target - peer) * .06, .85, 1.15);
     this.at = at;
     this.latest = newest;
   }
@@ -76,7 +64,6 @@ export class Prediction {
   reset() {
     this.current = this.clock = this.error = this.self = this.contacts = null;
     this.windTick = null;
-    this.history = [];
     this.pending = [];
     this.steps = [];
   }
@@ -90,26 +77,13 @@ export class Prediction {
     if (!same) this.reset();
     const displayed = same ? this.displayed(at) : null;
     if (!this.clock) this.clock = new Timeline(tick, at);
-    if (!same || tick > this.tick) {
-      this.clock.receive(tick, at, samples => Number(value(this.compute.browser.jitter_us(
-        samples.slice(0, -1), samples.at(-1), limits))));
-    }
+    if (!same || tick > this.tick) this.clock.receive(tick, at);
     this.pending = resync ? [] : this.pending.filter(input => input.sequence > BigInt(frame.accepted));
     this.contacts = frame.fleet.map(ship => ship.hull);
     this.self = self;
     this.tick = tick;
     this.current = frame;
     this.steps = [self.hull];
-    const peers = new Map(frame.fleet.map(ship => [ship.hull.id, ship.hull]));
-    const captains = new Map(frame.captains.map(c => [c.ship, c]));
-    const sample = { tick: this.clock.latest, peers, captains };
-    if (this.history.at(-1)?.tick === sample.tick) this.history.pop();
-    this.history.push(sample);
-    // Keep a left interpolation endpoint, including after a delivery stall.
-    while (this.history.length > 2 && this.history[1].tick < this.clock.peer - 3) this.history.shift();
-    // A suspended tab can resume hours behind. Retain the current interpolation
-    // endpoints and recent arrivals while bounding the queue during catch-up.
-    if (this.history.length > 32) this.history.splice(16, 1);
     if (displayed) {
       const raw = this.raw(at);
       this.error = { at, x: displayed.x - raw.x, z: displayed.z - raw.z,
@@ -173,7 +147,7 @@ export class Prediction {
     return pose;
   }
 
-  frame(at = performance.now()) {
+  frame(at = performance.now(), sample) {
     const frame = this.current;
     if (!frame) return null;
     const own = this.displayed(at);
@@ -182,26 +156,19 @@ export class Prediction {
       this.windTick = own.tick;
     }
     const wind = this.wind;
-    const time = this.clock.peerAt(at);
-    const right = this.history.find(s => s.tick >= time) ?? this.history.at(-1);
-    const left = this.history.findLast(s => s.tick <= time) ?? right;
-    const alpha = right === left ? 1 : clamp((time - left.tick) / (right.tick - left.tick), 0, 1);
-    const latest = this.history.at(-1);
+    const captains = new Map(frame.captains.map(c => [c.ship, c]));
+    // A reattachment can reuse a hull id. Only interpolate the current generation.
+    const hulls = state => {
+      const current = new Set(state.captains.filter(c => String(c.generation) === captains.get(c.ship)?.generation)
+        .map(c => c.ship));
+      return new Map(state.fleet.filter(s => current.has(s.hull.id)).map(s => [s.hull.id, s.hull]));
+    };
+    const before = sample && hulls(sample.before);
+    const after = sample && (sample.before === sample.after ? before : hulls(sample.after));
     const ships = frame.fleet.map(ship => {
       const id = ship.hull.id, mine = id === frame.ship;
-      const captain = latest.captains.get(id);
-      let pose = mine ? own : ship.hull;
-      if (!mine) {
-        if (left.captains.get(id)?.generation === captain.generation && left.peers.has(id) &&
-            right.captains.get(id)?.generation === captain.generation && right.peers.has(id)) {
-          pose = blend(left.peers.get(id), right.peers.get(id), alpha);
-        } else {
-          // A newly attached generation can precede the delayed cursor.
-          // Hold its first pose until the cursor reaches that generation.
-          const first = this.history.find(s => s.peers.has(id) && s.captains.get(id)?.generation === captain.generation);
-          pose = first.peers.get(id);
-        }
-      }
+      const captain = captains.get(id), left = before?.get(id), right = after?.get(id);
+      const pose = mine ? own : left && right ? blend(left, right, sample.fraction) : left ?? right ?? ship.hull;
       const controls = mine ? own.helm : ship.helm;
       // Model +z is north (port when facing east). WebGL north is -z.
       return { id, x: pose.x / 1000, z: -pose.z / 1000, heading: (90 + pose.heading) * radians,

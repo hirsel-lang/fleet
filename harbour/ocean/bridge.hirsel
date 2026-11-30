@@ -45,7 +45,7 @@ fn join(ports: Ports, name: Option[String], credential: runner.credential.Handle
         ocean_route.authority(), runner.credential.shared(credential), None,
         3000) ?=> |reason| match reason {
         ConnectDenied => Forbidden,
-        ConnectUnavailable => ConnectUnavailable,
+        ConnectUnavailable(_) => ConnectUnavailable,
         _ => Storage
     }
     let who = runner.client.bound_caller(client)

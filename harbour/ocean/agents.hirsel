@@ -160,7 +160,7 @@ pub fn serve(take hub: Hub) waits {
                     ocean_route.authority(), runner.credential.shared(source), None, 3000)
                 match take ready {
                     Ok(take client) => take client,
-                    Error(ConnectUnavailable) => {
+                    Error(ConnectUnavailable(_)) => {
                         let _ = channel.try_send(to, Error(ConnectUnavailable))
                         continue
                     },

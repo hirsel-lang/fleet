@@ -42,7 +42,7 @@ edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/fleet/sailing@1", "runner@1", "st
 id = "hirsel.ai/fleet/sailing@1"
 version = "1.0.0"
 source = "member:sim"
-edges = ["hirsel.ai/rtp_jitter@1", "std@1"]
+edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/sailing_trace@1"
@@ -88,7 +88,7 @@ edges = ["std@1"]
 id = "hirsel.ai/rtp_jitter@1"
 version = "1.0.0"
 root = "sha256:e51c747deee60800ee55eacacff6e38969eda9c866aea70f53554a430d685803"
-source = "git:https://github.com/hirsel-lang/realtime#d430d237254c2dec442dd5f01bc8eb172dd717bd/rtp_jitter"
+source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["hirsel.ai/media_bits@1", "hirsel.ai/rtp@1", "std@1"]
 
 [[package]]

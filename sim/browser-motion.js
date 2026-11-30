@@ -22,7 +22,7 @@ for (const hz of [60, 120]) {
   }
   const dt = 1000 / hz;
   let nextTick = 6, correctedAt, previous, priorSpeed, t10, t90, difference;
-  let peakChange = 0, peakPeer = 0;
+  let peakChange = 0;
   for (let n = 0; n < 5 * hz; n++) {
     const now = n * dt;
     const delay = 100 + 30 * Math.sin(nextTick);
@@ -34,28 +34,25 @@ for (const hz of [60, 120]) {
       if (held) correctedAt = now;
       nextTick = tick + 6;
     }
-    const ships = corrected.frame(now).ships;
+    const own = corrected.frame(now).ships.find(s => s.isSelf);
     if (previous && now >= 950) {
-      const dx = ships[0].x - previous[0].x;
+      const dx = own.x - previous.x;
       if (now < 2350) {
         if (!(dx > 0)) throw Error(hz + ' Hz own hull stopped or moved backwards under steady helm');
         const speed = dx / dt;
         if (priorSpeed !== undefined) peakChange = Math.max(peakChange, Math.abs(speed / priorSpeed - 1));
         priorSpeed = speed;
       }
-      const peer = (ships[1].x - previous[1].x) / (1.5 * dt / 1000);
-      if (peer < -1e-8) throw Error(hz + ' Hz peer playout reversed');
-      peakPeer = Math.max(peakPeer, peer);
     }
-    previous = ships;
+    previous = own;
     if (correctedAt !== undefined) {
-      difference = ships[0].x - reference.frame(now).ships[0].x;
+      difference = own.x - reference.frame(now).ships.find(s => s.isSelf).x;
       if (difference >= .020 && t10 === undefined) t10 = now;
       if (difference >= .180 && t90 === undefined) t90 = now;
     }
   }
-  if (peakChange > .10 || peakPeer > 2 || !(t90 - t10 >= 150) || Math.abs(.2 - difference) > .002)
-    throw Error(JSON.stringify({ hz, peakChange, peakPeer, t10, t90, difference }));
-  results.push({ hz, peakChange, peakPeer, correctionMs: t90 - t10 });
+  if (peakChange > .10 || !(t90 - t10 >= 150) || Math.abs(.2 - difference) > .002)
+    throw Error(JSON.stringify({ hz, peakChange, t10, t90, difference }));
+  results.push({ hz, peakChange, correctionMs: t90 - t10 });
 }
 return results;

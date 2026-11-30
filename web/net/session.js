@@ -158,6 +158,7 @@ export class HarbourSession {
         onFull: () => this.refuse(link, new Refused(undefined, 'Full')),
         onLost: () => link.pending?.reject(new Refused(undefined, 'Room messages lost')),
       });
+      link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 200_000 });
       if (this.readRoom(link)) opening.resolve();
       await opening.promise;
       if (link.refusal) throw link.refusal;
@@ -241,7 +242,12 @@ export class HarbourSession {
     }
   }
 
-  snapshot(at) { return this.prediction.frame(at); }
+  snapshot(at = performance.now()) {
+    const link = this.link;
+    const sample = link?.peer === undefined ? undefined :
+      link.room.sample(link.peer, Math.floor(performance.now() * 1000));
+    return this.prediction.frame(at, sample);
+  }
 
   async media(admission, action) {
     return this.request('/ocean/media', { generation: String(this.link?.ticket?.generation),

@@ -77,7 +77,7 @@ def run_pair(a, b, origin, config):
     first = open_captain(a, origin, "north")
     second = open_captain(b, origin, "south")
     motion = a.guest((ROOT / "sim" / "browser-motion.js").read_text())
-    print("60 and 120 Hz prediction, playout and reconciliation:", motion, flush=True)
+    print("60 and 120 Hz local prediction and reconciliation:", motion, flush=True)
     assert first["ship"] != second["ship"]
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"
