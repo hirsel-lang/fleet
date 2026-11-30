@@ -91,9 +91,18 @@ class Failed(AssertionError):
     pass
 
 
+class StopAfter(Exception):
+    pass
+
+
+STOP_AFTER = None
+
+
 def law(results, name, ok, detail):
     results.append({"law": name, "ok": bool(ok), "detail": detail})
     print(("PASS " if ok else "FAIL ") + name + "  " + json.dumps(detail, default=str), flush=True)
+    if name == STOP_AFTER:
+        raise StopAfter(bool(ok))
     return ok
 
 
@@ -1082,11 +1091,20 @@ def main():
     p.add_argument("--chromedriver", type=Path, default=BROWSER / "chromedriver")
     p.add_argument("--wait-host", type=int, default=1200,
                    help="seconds to wait for load1 < 24 before starting with 25 GiB available")
+    p.add_argument("--stop-after", metavar="LAW",
+                   help="end the run, with its usual cleanup, once this law is judged")
     args = p.parse_args()
+    global STOP_AFTER
+    STOP_AFTER = args.stop_after
     args.evidence = args.evidence / args.suite
     args.evidence.mkdir(parents=True, exist_ok=True)
     if args.suite == "capture":
-        ok = capture_suite(args, args.evidence)
+        try:
+            ok = capture_suite(args, args.evidence)
+        except StopAfter as stop:
+            ok = stop.args[0] and not capture_units()
+            print("PASS no Fleet capture scopes remain" if not capture_units()
+                  else "FAIL capture scopes remain", flush=True)
     else:
         import boat_real
         ok = boat_real.run(args, args.evidence)
