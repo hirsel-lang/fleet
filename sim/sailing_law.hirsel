@@ -1,3 +1,9 @@
+fn contact_step(hull: Hull, other: Hull, helm: Helm) -> Hull {
+    let mut neighbours: List[Hull] = list.new()
+    list.push(mut neighbours, other)
+    step(8004, 180, hull, helm, neighbours)
+}
+
 @test
 fn wind_land_and_ring() -> Result[(), u64] {
     let (take stream, _) = std.sim.world.new(8004, 0, 0)
@@ -45,6 +51,40 @@ fn wind_land_and_ring() -> Result[(), u64] {
         grid.x != 6000 || grid.z != open.z || !steer_to(open, Point(x: open.x, z: open.z),
         -1).anchored {
         return Error(7)
+    }
+    // From rest, 100 mm/s at 30 Hz gives 3 mm on a cardinal axis.
+    // Fjord and Sound's inward components round to 3 mm and 2 mm respectively.
+    let fjord = Hull(id: 1, x: -499999, z: -499624, heading: 10, speed: 0)
+    let sound = Hull(id: 3, x: -499622, z: -499999, heading: 142, speed: 0)
+    let fjord_next = contact_step(fjord, sound, auto)
+    let sound_next = contact_step(sound, fjord, auto)
+    let coast = Hull(id: 1, x: 21501, z: 0, heading: 0, speed: 0)
+    let seaward = Hull(id: 2, x: 21877, z: 0, heading: 0, speed: 0)
+    let coast_next = contact_step(coast, seaward, auto)
+    let seaward_next = contact_step(seaward, coast, auto)
+    // The driven point enters the lighthouse circle. Separation alone could pull it out.
+    let inbound = Hull(id: 1, x: 21502, z: 0, heading: 180, speed: 0)
+    let passing = Hull(id: 2, x: 21250, z: 4000, heading: 0, speed: 0)
+    let grounded = contact_step(inbound, passing, auto)
+    let edge_error: u64 = if fjord_next.x <= fjord.x || sound_next.z <= sound.z {
+        8
+    } else {
+        0
+    }
+    let coast_error: u64 = if coast_next.x <= coast.x || seaward_next.x <= seaward.x {
+        16
+    } else {
+        0
+    }
+    let driven_land_error: u64 = if grounded.x != inbound.x || grounded.z != inbound.z ||
+        grounded.speed != 0 {
+        32
+    } else {
+        0
+    }
+    let errors = edge_error + coast_error + driven_land_error
+    if errors != 0 {
+        return Error(errors)
     }
     Ok(())
 }

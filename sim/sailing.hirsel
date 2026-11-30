@@ -136,8 +136,11 @@ pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]
     let heading = degrees(hull.heading + turn)
     let target = drive(heading, helm.sheet, weather(seed, tick))
     let speed = hull.speed + clamp(target - hull.speed, -200, 100)
-    let mut x = hull.x + speed * sine(heading + 90) / 30000
-    let mut z = hull.z + speed * sine(heading) / 30000
+    let x = hull.x + speed * sine(heading + 90) / 30000
+    let z = hull.z + speed * sine(heading) / 30000
+    if land(x, z) {
+        return Hull(id: hull.id, x: hull.x, z: hull.z, heading: heading, speed: 0)
+    }
     // Closest hull wins, lowest id breaks ties. Separation is bounded per tick.
     let mut nearest: i32 = 36000001
     let mut other_id = 0u32
@@ -169,10 +172,8 @@ pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]
             }
         }
     }
-    x += push_x
-    z += push_z
-    if land(x, z) {
-        return Hull(id: hull.id, x: hull.x, z: hull.z, heading: heading, speed: 0)
+    if (push_x != 0 || push_z != 0) && !land(x + push_x, z + push_z) {
+        return Hull(id: hull.id, x: x + push_x, z: z + push_z, heading: heading, speed: speed)
     }
     Hull(id: hull.id, x: x, z: z, heading: heading, speed: speed)
 }

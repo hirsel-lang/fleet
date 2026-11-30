@@ -60,6 +60,18 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
     if !struck_land || !entered_ring || !gust_changed {
         return Error(Exit(status: 1))
     }
+    let auto = sailing.Helm(turn: 0, sheet: -1, anchored: false)
+    let fjord = sailing.Hull(id: 1, x: -499999, z: -499624, heading: 10, speed: 0)
+    let sound = sailing.Hull(id: 3, x: -499622, z: -499999, heading: 142, speed: 0)
+    record(mut trace, "step", (seed, 180u64, fjord, auto,[sound]))
+    record(mut trace, "step", (seed, 180u64, sound, auto,[fjord]))
+    let coast = sailing.Hull(id: 1, x: 21501, z: 0, heading: 0, speed: 0)
+    let seaward = sailing.Hull(id: 2, x: 21877, z: 0, heading: 0, speed: 0)
+    record(mut trace, "step", (seed, 180u64, coast, auto,[seaward]))
+    record(mut trace, "step", (seed, 180u64, seaward, auto,[coast]))
+    let inbound = sailing.Hull(id: 1, x: 21502, z: 0, heading: 180, speed: 0)
+    let passing = sailing.Hull(id: 2, x: 21250, z: 4000, heading: 0, speed: 0)
+    record(mut trace, "step", (seed, 180u64, inbound, auto,[passing]))
     let format: std.json.Format[List[Case]] = result.unwrap(std.json.interop())
     result.unwrap(stdout.write(out, result.unwrap(std.json.to_string(format, trace))))
     Ok(())
