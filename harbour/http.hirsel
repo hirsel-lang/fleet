@@ -67,8 +67,8 @@ fn listen_port(argv: Args) -> Result[(u16, Option[String]), Exit] {
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
-    private_dir: Dir, errors: Stderr, vars: Env, client_secret: Secret,
-    wrapping_key: Secret) -> Result[(), Exit] waits {
+    private_dir: Dir, errors: Stderr, vars: Env, client_secret: Secret, wrapping_key: Secret) ->
+    Result[(), Exit] waits {
     let (port, mock_origin) = listen_port(argv)?
     let mock: Option[(String, Bytes)] = match take mock_origin {
         Some(take origin) => {
@@ -78,8 +78,8 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         },
         None => None,
     }
-    let boat = BoatConfig(vars, client_secret: secret.share(client_secret), wrapping_key: secret.share(wrapping_key),
-        mock: take mock)
+    let boat = BoatConfig(vars, client_secret: secret.share(client_secret),
+        wrapping_key: secret.share(wrapping_key), mock: take mock)
     let helper = match std.file.read_bounded(web, "guest/desktop.py", 65536) {
         Ok(body) => Some(std.hex.encode(digest_of(body))),
         Error(_) => None,

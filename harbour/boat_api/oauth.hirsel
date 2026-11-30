@@ -144,8 +144,9 @@ pkg fn object(status: u16, take body: Bytes, expected: u16) -> Result[String, Er
                     }
                     if let Some(code) = view found {
                         for known in["invalid_client", "invalid_grant", "idempotency_in_progress",
-                            "idempotency_key_reused", "org_required", "scope_forbidden", "insufficient_scope",
-                            "not_found", "sandbox_not_found", "rate_limited", "quota_exceeded"] {
+                            "idempotency_key_reused", "org_required", "scope_forbidden",
+                            "insufficient_scope", "not_found", "sandbox_not_found", "rate_limited",
+                            "quota_exceeded"] {
                             if code == known {
                                 reason = Some(string.from(known))
                                 break
@@ -434,9 +435,9 @@ fn sandbox_of(value: View[std.json.Json]) -> Result[Sandbox, Error] {
         },
         Error(_) => None,
     }
-    Ok(Sandbox(id: take id, name: take name, state: read_text(value, "state")?, intent: take intent))
+    Ok(Sandbox(id: take id, name: take name, state: read_text(value, "state")?,
+        intent: take intent))
 }
-
 
 /// Sends one create with the frozen body and Idempotency-Key. A replayed key returns the
 /// original sandbox; an in-flight key asks the caller to wait.
@@ -531,8 +532,8 @@ pub fn delete(p: Provider, token: Bytes, org: String, id: String) -> Result[Dele
     Ok(Deleting(clone(receipt.id)))
 }
 
-pub fn operation(p: Provider, token: Bytes, org: String, id: String, target: String) ->
-    Result[Progress, Error] waits {
+pub fn operation(p: Provider, token: Bytes, org: String, id: String, target: String) -> Result[
+    Progress, Error] waits {
     let url = org_url(p, join("/deletion-operations/", path_id(id)?), org)?
     let (status, take reply) = api(p, token, "GET", url, b"", list.new())?
     let text = object(status, take reply, 200)?
@@ -566,7 +567,8 @@ pub fn sandbox(p: Provider, token: Bytes, org: String, id: String) -> Result[San
     Ok(found)
 }
 
-pub fn desktop_ready(p: Provider, token: Bytes, org: String, id: String) -> Result[bool, Error] waits {
+pub fn desktop_ready(p: Provider, token: Bytes, org: String, id: String) -> Result[bool,
+    Error] waits {
     let path = join(join("/sandboxes/", path_id(id)?), "/desktop?vnc=1")
     let (status, take body) = api(p, token, "POST", org_url(p, path, org)?, b"{}", list.new())?
     let text = object(status, take body, 200)?
@@ -588,10 +590,11 @@ type Command: codec {
 pub fn capture_digest(p: Provider, token: Bytes, org: String, id: String, command: String,
     artifact: String) -> Result[String, Error] waits {
     let fmt: std.json.Format[Command] = result.unwrap(std.json.interop())
-    let text = std.json.to_string(fmt, Command(command: clone(command), timeoutSeconds: 30)) ?=> |_| Response
+    let text = std.json.to_string(fmt, Command(command: clone(command),
+        timeoutSeconds: 30)) ?=> |_| Response
     let path = join(join("/sandboxes/", path_id(id)?), "/commands")
-    let (status, take body) = api(p, token, "POST", org_url(p, path, org)?,
-        string.as_bytes(text), list.new())?
+    let (status, take body) = api(p, token, "POST", org_url(p, path, org)?, string.as_bytes(text),
+        list.new())?
     let reply = object(status, take body, 200)?
     region r {
         let value = std.json.parse(r, reply) ?=> |_| Response

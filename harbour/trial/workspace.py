@@ -11,7 +11,7 @@ def gateway_fixture(destination, *, capture=False):
         shutil.copy2(ROOT / name, destination)
     for name in ("harbour", "sim", "launcher"):
         shutil.copytree(ROOT / name, destination / name,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+                        ignore=shutil.ignore_patterns("*.py", "__pycache__", ".hirsel-core", ".hirsel-dev"))
     manifest = destination / "harbour/hirsel.hcfg"
     source = manifest.read_text()
     start = source.index("    program: Some(Program(")

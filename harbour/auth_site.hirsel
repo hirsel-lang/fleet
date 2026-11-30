@@ -24,9 +24,9 @@ fn share_site(site: AccountSite) -> AccountSite {
     AccountSite(clock: site.clock, random: site.random, origin: clone(site.origin),
         ledger: channel.sender(site.ledger), worker: channel.sender(site.worker),
         place_key: match view site.place_key {
-            Some(k) => Some(secret.share(k)),
-            None => None,
-        })
+        Some(k) => Some(secret.share(k)),
+        None => None,
+    })
 }
 
 type SessionReply: codec + send {
@@ -84,12 +84,10 @@ type OptionsReply: codec + send {
 }
 
 fn mount_auth(mut routes: std.router.Builder[Harbour]) {
-    result.unwrap(std.router.add(mut routes, "GET", "/auth/session", std.router.raw(
-        session_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/auth/session", std.router.raw(session_route)))
     result.unwrap(std.router.add(mut routes, "GET", "/auth/boat/callback", std.router.raw(
         callback_route)))
-    result.unwrap(std.router.add(mut routes, "GET", "/boat/options", std.router.raw(
-        options_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/boat/options", std.router.raw(options_route)))
     result.unwrap(std.router.add(mut routes, "POST", "/auth/boat/start", std.router.Route(
         handler: start_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
         steps: None)))
@@ -174,8 +172,8 @@ fn set_cookie(mut reply: std.http.Response, site: AccountSite, value: String) ->
     let mut cookie: Bytes = list.new()
     let name = cookie_name(site)
     std.http_cookie.write_set_cookie(mut cookie, string.as_bytes(name), string.as_bytes(value),
-        None, Some(b"/"), None, Some(COOKIE_MAX_AGE_S), string.starts_with(site.origin,
-        "https://"), true, Some(Lax)) ?=> |_| HeaderInvalid
+        None, Some(b"/"), None, Some(COOKIE_MAX_AGE_S), string.starts_with(site.origin, "https://"),
+        true, Some(Lax)) ?=> |_| HeaderInvalid
     std.http.header(mut reply, b"Set-Cookie", take cookie)
 }
 
@@ -191,8 +189,8 @@ fn bare(code: u16) -> Result[std.http.Outcome, std.http.HandlerError] {
     Ok(Reply(take reply))
 }
 
-fn see_other(take location: String, cookie: Option[(AccountSite, String)]) -> Result[std.http.Outcome,
-    std.http.HandlerError] {
+fn see_other(take location: String, cookie: Option[(AccountSite, String)]) -> Result[
+    std.http.Outcome, std.http.HandlerError] {
     let mut reply = std.http.response(303, b"", false)?
     std.http.header(mut reply, b"Location", string.into_bytes(take location))?
     if let Some((site, value)) = view cookie {
@@ -242,9 +240,9 @@ fn project(v: ocean.accounts.View) -> SessionReply {
     } else {
         string.from("guest")
     }
-    SessionReply(signed_in, principal, epoch: v.epoch, csrf: std.base64.encode_url(v.csrf, false), name: clone(v.name),
-        ship: v.ship, generation: v.generation, scopes: clone(v.scopes), standing: match view
-        v.standing {
+    SessionReply(signed_in, principal, epoch: v.epoch, csrf: std.base64.encode_url(v.csrf, false),
+        name: clone(v.name), ship: v.ship, generation: v.generation, scopes: clone(v.scopes),
+        standing: match view v.standing {
         Some(s) => Some(standing_text(clone(s))),
         None => None,
     }, phase: match view v.phase {
@@ -254,9 +252,9 @@ fn project(v: ocean.accounts.View) -> SessionReply {
         Some(Owned) => Some(string.from("owned")),
         Some(Borrowed) => Some(string.from("borrowed")),
         None => None,
-    }, org: clone(v.org), target: clone(v.target), cleanup: clone(v.cleanup),
-        attach: control && has_scope(v.scopes, "sandbox.read"), create: control && has_scope(
-        v.scopes, "sandbox.create") && has_scope(v.scopes, "sandbox.delete-own"), control)
+    }, org: clone(v.org), target: clone(v.target), cleanup: clone(v.cleanup), attach: control &&
+        has_scope(v.scopes, "sandbox.read"), create: control && has_scope(v.scopes,
+        "sandbox.create") && has_scope(v.scopes, "sandbox.delete-own"), control)
 }
 
 fn json_reply(code: u16, v: ocean.accounts.View, cookie: Option[(AccountSite, String)]) -> Result[
@@ -410,8 +408,7 @@ fn start_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
         Ok(take g) => take g,
         Error(s) => return bare(s),
     }
-    let (reply, from): (Sender[Result[String, u16]], Receiver[Result[String, u16]]) =
-        channel.new(1)
+    let (reply, from): (Sender[Result[String, u16]], Receiver[Result[String, u16]]) = channel.new(1)
     match ask(site.worker, Start(take c, callback_url(site), take reply), from) {
         Ok(take url) => see_other(take url, None),
         Error(s) => bare(s),
@@ -521,7 +518,8 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
         let Some(who) = ocean.berths.device(string.as_bytes(device)) else {
             return bare(401)
         }
-        if let Error(status) = viewed(ledger(site.ledger, ClaimDevice(take c, clone(who.subject)))) {
+        if let Error(status) = viewed(ledger(site.ledger, ClaimDevice(take c, clone(
+            who.subject)))) {
             return bare(status)
         }
         return credential_reply(clone(device), v.expires_at)
@@ -532,8 +530,8 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
     let now = host.wall_ms(site.clock)
     let ttl = order.min(PLACE_TTL_MS, int.saturating_sub(v.expires_at, now))
     let signer = std.jwt.signer(EdDsa, site.random, secret.share(key))
-    let session = auth.Session(origin: store.StoreId(hi: 0x666c656574u64, lo: 1),
-        id: clone(c.id), subject: clone(v.subject), expires_at_ms: v.expires_at)
+    let session = auth.Session(origin: store.StoreId(hi: 0x666c656574u64, lo: 1), id: clone(c.id),
+        subject: clone(v.subject), expires_at_ms: v.expires_at)
     let Ok(token) = auth.mint_scoped(signer, EdDsa, ocean.main.place_scope(site.origin), session,
         now, ttl) else {
         return bare(503)
@@ -544,7 +542,8 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
 fn credential_reply(take credential: String, expires_at: u64) -> Result[std.http.Outcome,
     std.http.HandlerError] {
     let format: std.json.Format[PlaceReply] = result.unwrap(std.json.typed())
-    let mut reply = std.http.response_typed(200, format, PlaceReply(credential: take credential, expires_at)) ?=> |_| HeaderInvalid
+    let mut reply = std.http.response_typed(200, format, PlaceReply(credential: take credential,
+        expires_at)) ?=> |_| HeaderInvalid
     private_headers(mut reply)?
     Ok(Reply(take reply))
 }
@@ -600,11 +599,12 @@ fn options_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Res
     let (reply, from): (Sender[Result[Places, u16]], Receiver[Result[Places, u16]]) = channel.new(1)
     match ask(site.worker, Options(take user, take org, take reply), from) {
         Ok(Places(org: take id, orgs: take orgs, sandboxes: take rows, more)) => {
-            let create = CreateOffer(allowed: project(v).create, environmentRequired: id != "personal",
-                ttlSeconds: 3600, size: "standard")
+            let create = CreateOffer(allowed: project(v).create, environmentRequired: id !=
+                "personal", ttlSeconds: 3600, size: "standard")
             let format: std.json.Format[OptionsReply] = result.unwrap(std.json.typed())
             let mut out = std.http.response_typed(200, format, OptionsReply(org: take id,
-                orgs: take orgs, sandboxes: take rows, more, create: take create)) ?=> |_| HeaderInvalid
+                orgs: take orgs, sandboxes: take rows, more,
+                create: take create)) ?=> |_| HeaderInvalid
             private_headers(mut out)?
             Ok(Reply(take out))
         },

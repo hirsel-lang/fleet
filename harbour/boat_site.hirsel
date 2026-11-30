@@ -102,7 +102,8 @@ type BoatTicket {
 
 type BoatCall: send = Pair(BoatPair, Sender[Result[(), u16]]) | Retire(BoatBinding, Sender[Result[
     (), u16]]) | Control(BoatViewer, BoatControl, Sender[Result[BoatControlState, u16]]) | Guest(
-    Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]]) | Desktops(Sender[List[media.seats.DesktopStatus]])
+    Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]]) | Desktops(Sender[List[
+    media.seats.DesktopStatus]])
 
 type BoatService: send {
     clock: Clock,
@@ -252,7 +253,8 @@ fn boat_new(mut tickets: List[BoatTicket], service: BoatService, now: u64, take 
     let Some(take digest) = boat_digest(pair.digest) else {
         return Error(422)
     }
-    if pair.expires_at <= now || pair.expires_at - now > BOAT_TICKET_NS || pair.binding.grant_epoch == 0 || pair.binding.publish_epoch == 0 {
+    if pair.expires_at <= now || pair.expires_at - now > BOAT_TICKET_NS ||
+        pair.binding.grant_epoch == 0 || pair.binding.publish_epoch == 0 {
         return Error(422)
     }
     let mut previous: Option[u64] = None
@@ -575,13 +577,14 @@ fn serve_boats(take service: BoatService) waits {
                 for ticket in tickets {
                     if ticket.admission != 0 {
                         let status = boat_control_state(ticket)
-                        list.push(mut rows, media.seats.DesktopStatus(ship: ticket.binding.owner.ship,
+                        list.push(mut rows, media.seats.DesktopStatus(
+                            ship: ticket.binding.owner.ship,
                             generation: ticket.binding.owner.generation,
                             publish_epoch: status.publish_epoch, input_epoch: status.input_epoch,
                             controller: match status.controller {
-                                Some(member) => Some(member.ship),
-                                None => None,
-                            }, released: status.released))
+                            Some(member) => Some(member.ship),
+                            None => None,
+                        }, released: status.released))
                     }
                 }
                 let _ = channel.try_send(reply, take rows)
@@ -593,8 +596,8 @@ fn serve_boats(take service: BoatService) waits {
 }
 
 fn desktop_status(to: Sender[BoatCall]) -> List[media.seats.DesktopStatus] waits {
-    let (reply, from): (Sender[List[media.seats.DesktopStatus]], Receiver[List[media.seats.DesktopStatus]]) =
-        channel.new(1)
+    let (reply, from): (Sender[List[media.seats.DesktopStatus]], Receiver[List[
+        media.seats.DesktopStatus]]) = channel.new(1)
     if let Error(_) = channel.try_send(to, Desktops(take reply)) {
         return list.new()
     }
@@ -605,10 +608,10 @@ fn desktop_status(to: Sender[BoatCall]) -> List[media.seats.DesktopStatus] waits
 }
 
 fn mount_boats(mut routes: std.router.Builder[Harbour]) {
-    for (path, handler) in[("/boat/control/grant", grant_request),
-        ("/boat/control/revoke", revoke_request), ("/boat/input", input_request)] {
-        result.unwrap(std.router.add(mut routes, "POST", path, std.router.Route(
-            handler, body_max: Some(4096), upgrade_bytes: None, stream_bytes: None, steps: None)))
+    for (path, handler) in[("/boat/control/grant", grant_request), ("/boat/control/revoke",
+        revoke_request), ("/boat/input", input_request)] {
+        result.unwrap(std.router.add(mut routes, "POST", path, std.router.Route(handler,
+            body_max: Some(4096), upgrade_bytes: None, stream_bytes: None, steps: None)))
     }
     result.unwrap(std.router.add(mut routes, "POST", "/ocean/boat-guest", std.router.Route(
         handler: guest_request, body_max: Some(40960), upgrade_bytes: None, stream_bytes: None,

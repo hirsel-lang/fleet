@@ -649,7 +649,7 @@ def prepare(hirsel):
     return root
 
 
-def lifecycle(root, started=None):
+def lifecycle(root, started=None, signed_in=None):
     boat = Boat()
     boat.users = {
         "u-alice": {"login": "alice", "display": "Émeline", "scopes": SCOPES, "lifetime": 3600},
@@ -696,6 +696,8 @@ def lifecycle(root, started=None):
         check(boat.n("u-alice", "exchange") == 1 and boat.n("u-alice", "me") == 1,
               "alice's ceremony made unexpected provider calls")
         law("ceremony with PKCE and reserved form characters signs in once")
+        if signed_in is not None:
+            signed_in(alice, view)
 
         # Duplicate and raced callbacks never mint a second session.
         b = Browser(origin, port)

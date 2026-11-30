@@ -161,19 +161,18 @@ fn table[K, V: codec](mut d: store.Declare, name: String, key: std.codec.Key[K])
 }
 
 fn private_schema(mut d: store.Declare) -> Result[Private, store.Error] {
-    Ok(Private(sessions: table(mut d, "fleet-sessions", std.codec.key_string())?,
-        ceremonies: table(mut d, "boat-pkce", std.codec.key_bytes())?, accounts: table(mut d,
-        "boat-accounts", std.codec.key_string())?, grants: table(mut d, "boat-grants",
-        std.codec.key_string())?, bindings: table(mut d, "boat-bindings",
-        std.codec.key_string())?, targets: table(mut d, "boat-targets", std.codec.key_bytes())?,
-        publications: table(mut d, "boat-publications", std.codec.key_u32())?, due: table(mut d,
-        "boat-due", std.codec.key_of())?))
+    Ok(Private(sessions: table(mut d, "fleet-sessions", std.codec.key_string())?, ceremonies: table(
+        mut d, "boat-pkce", std.codec.key_bytes())?, accounts: table(mut d, "boat-accounts",
+        std.codec.key_string())?, grants: table(mut d, "boat-grants", std.codec.key_string())?,
+        bindings: table(mut d, "boat-bindings", std.codec.key_string())?, targets: table(mut d,
+        "boat-targets", std.codec.key_bytes())?, publications: table(mut d, "boat-publications",
+        std.codec.key_u32())?, due: table(mut d, "boat-due", std.codec.key_of())?))
 }
 
 // Claims a unique name for a new ship. An explicit choice refuses a collision;
 // a default tries the preferred name, then the numbered fallback, with suffixes.
-pub fn enlist(mut tx: store.Tx, tables: Tables, chosen: Option[String],
-    preferred: Option[String], fallback: String) -> Result[Ownership, Refusal] {
+pub fn enlist(mut tx: store.Tx, tables: Tables, chosen: Option[String], preferred: Option[String],
+    fallback: String) -> Result[Ownership, Refusal] {
     let next = match store.cell_fetch(tx, tables.serial) ?=> |_| Storage {
         Some(id) => id + 1,
         None => 1,

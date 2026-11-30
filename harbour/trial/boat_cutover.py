@@ -36,8 +36,7 @@ def request(opener, url, *, data=None, headers=None):
         return response.code, response.headers, response.read(1 << 20)
 
 
-def deployed(origin):
-    opener = build_opener(NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def public_entry(origin, opener):
     status, headers, _ = request(opener, origin + "/")
     assert (status, headers.get("Location")) == (302, "/play/index.html"), "root did not open play"
     status, headers, body = request(opener, origin + "/play/index.html")
@@ -70,6 +69,13 @@ def deployed(origin):
         headers=mutation)
     assert status == 403, f"public publisher request returned {status}"
     print("PASS guest credential and public publication refusals", flush=True)
+
+    return csrf
+
+
+def deployed(origin):
+    opener = build_opener(NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    csrf = public_entry(origin, opener)
 
     discovery = "https://boat.dev/.well-known/oauth-authorization-server"
     status, _, body = request(opener, discovery)
@@ -185,6 +191,14 @@ def install_inner(root):
                           name: frame.captains.find(row => row.ship === frame.ship).name };
                     """)
                     assert berthed == {"ship": opened["ship"], "berth": 3, "name": name}, berthed
+                    refusal = subprocess.run([root / "bin/ocean", "--hirsel-install"], cwd=root,
+                                             capture_output=True, text=True, timeout=30)
+                    (evidence / "install-refused.log").write_text(refusal.stderr)
+                    assert refusal.returncode != 0 and re.search(r"lock|busy|writer", refusal.stderr, re.I), (
+                        "Runner did not report the old writer's Store lock")
+                    assert browser.guest("return (await image()).ship") == berthed["ship"]
+                    print("PASS Runner refused install while the old Store writer held its lock",
+                          flush=True)
                     browser.guest("await session.close(); sea.dispose()")
             finally:
                 if process.poll() is None:
@@ -193,6 +207,8 @@ def install_inner(root):
         print("PASS 8026 captain and berth " + json.dumps(berthed), flush=True)
 
         def recovered():
+            opener = build_opener(NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            public_entry(origin, opener)
             issued = open_captain(browser, origin, None)
             row = next(row for row in issued["captains"] if row["ship"] == issued["ship"])
             ship = next(ship for ship in issued["fleet"] if ship["hull"]["id"] == issued["ship"])
@@ -201,7 +217,33 @@ def install_inner(root):
             print("PASS original captain and berth recovered " + json.dumps(found), flush=True)
             browser.guest("await session.close(); sea.dispose()")
 
-        lifecycle(root, started=recovered)
+        def signed_in(account, view):
+            owner = Chrome(driver, SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[]),
+                           evidence, root / "owner-profile", netlog=False)
+            try:
+                owner.go(origin + "/blank.html")
+                for name, value in account.cookies.items():
+                    owner.call("POST", "/cookie", {"cookie": {"name": name, "value": value,
+                               "path": "/", "httpOnly": True, "sameSite": "Lax"}})
+                opened = open_captain(owner, origin, None)
+                row = next(row for row in opened["captains"] if row["ship"] == opened["ship"])
+                assert opened["ship"] == view["ship"] and row["name"] == view["name"]
+                assert opened["ship"] != berthed["ship"], "Boat account reused the device's ship"
+                owner.guest("await session.close(); sea.dispose()")
+                print("PASS mock OAuth account opened a distinct captain through the watched Place",
+                      flush=True)
+            finally:
+                owner.quit()
+
+        lifecycle(root, started=recovered, signed_in=signed_in)
+        baseline = (evidence / "ocean-before.log").read_text()
+        candidate = (evidence / "ocean.log").read_text()
+        before = re.findall(r"Ocean serving activation (\d+)", baseline)
+        after = re.findall(r"Ocean serving activation (\d+)", candidate)
+        assert len(before) == 1 and len(after) >= 2, "Runner activation receipts missing"
+        assert int(after[0]) == int(before[0]) + 1 and len(set(after)) == 1, (before, after)
+        print(f"PASS one standalone install, activation {before[0]} -> {after[0]}, same-build reopen",
+              flush=True)
 
 
 if __name__ == "__main__":

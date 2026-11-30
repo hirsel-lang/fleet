@@ -100,7 +100,8 @@ fn fault_is(r: Result[accounts.Reply, accounts.Fault], wanted: accounts.Fault) -
     }
 }
 
-fn work(mut db: store.Db, tables: berths.Tables, take user: String, code: u64) -> Result[accounts.Work, u64] waits {
+fn work(mut db: store.Db, tables: berths.Tables, take user: String, code: u64) -> Result[
+    accounts.Work, u64] waits {
     match act(mut db, tables, Load(user)) {
         Ok(Loaded(w)) => Ok(clone(w)),
         _ => Error(code),
@@ -118,8 +119,8 @@ fn open_disk(tasks: Tasks, volume: Dir, time: Clock, random: Random, mode: store
 }
 
 // Signs one browser in as `user` through a full ceremony and returns its session.
-fn sign_in(mut db: store.Db, tables: berths.Tables, take user: String, seed: Bytes, take scopes: List[String])
-    -> Result[accounts.Fresh, u64] waits {
+fn sign_in(mut db: store.Db, tables: berths.Tables, take user: String, seed: Bytes,
+    take scopes: List[String]) -> Result[accounts.Fresh, u64] waits {
     let mut visit_seed = std.http.copy_bytes(b"visit/")
     list.append(mut visit_seed, seed)
     let visitor = session_fresh(visit_seed)
@@ -129,8 +130,8 @@ fn sign_in(mut db: store.Db, tables: berths.Tables, take user: String, seed: Byt
     let state = bytes32(state_seed)
     act(mut db, tables, Begin(cred(visitor), clone(state), std.http.copy_bytes(b"wrapped-verifier"),
         string.from("http://localhost/auth/boat/callback"), endpoints())) ?=> |_| 101u64
-    act(mut db, tables, Consume(cred(visitor), clone(state), Some(string.from("https://boat.dev"))))
-        ?=> |_| 102u64
+    act(mut db, tables, Consume(cred(visitor), clone(state), Some(string.from(
+        "https://boat.dev")))) ?=> |_| 102u64
     act(mut db, tables, Stage(clone(state), tokens(take scopes))) ?=> |_| 103u64
     let mut signed_seed = std.http.copy_bytes(b"signed/")
     list.append(mut signed_seed, seed)
@@ -192,11 +193,12 @@ fn a_ceremony_is_spent_by_any_attempt(parent: Dir, wall: Clock, random: Random, 
         return Error(13u64)
     }
     // The staged exchange of a spent or unknown state never signs anyone in.
-    if !fault_is(act(mut db, tables, Accept(clone(late), string.from("u1"), None, session_fresh(b"x"))),
-        Stale) {
+    if !fault_is(act(mut db, tables, Accept(clone(late), string.from("u1"), None, session_fresh(
+        b"x"))), Stale) {
         return Error(14u64)
     }
-    if !fault_is(act(mut db, tables, Consume(cred(alice), bytes32(b"state/never"), None)), Missing) {
+    if !fault_is(act(mut db, tables, Consume(cred(alice), bytes32(b"state/never"), None)),
+        Missing) {
         return Error(15u64)
     }
     result.unwrap(store.close(take db))
@@ -220,16 +222,16 @@ fn one_ceremony_mints_one_session_and_one_captain(parent: Dir, wall: Clock, rand
     act(mut db, tables, Consume(cred(visitor), clone(state), None)) ?=> |_| 3u64
     act(mut db, tables, Stage(clone(state), tokens(all_scopes()))) ?=> |_| 4u64
     // A provider reply without user.id cannot claim anyone's captain.
-    if !fault_is(act(mut db, tables, Accept(clone(state), string.from(""), None, session_fresh(b"anon"))),
-        Invalid) {
+    if !fault_is(act(mut db, tables, Accept(clone(state), string.from(""), None, session_fresh(
+        b"anon"))), Invalid) {
         return Error(5u64)
     }
     let signed = session_fresh(b"tab/signed")
     let first = viewed(act(mut db, tables, Accept(clone(state), string.from("user-1"), None, clone(
         signed))), 6u64)?
     // A raced or replayed accept mints no second session.
-    if !fault_is(act(mut db, tables, Accept(clone(state), string.from("user-1"), None, session_fresh(
-        b"tab/raced"))), Stale) {
+    if !fault_is(act(mut db, tables, Accept(clone(state), string.from("user-1"), None,
+        session_fresh(b"tab/raced"))), Stale) {
         return Error(7u64)
     }
     if !fault_is(act(mut db, tables, Look(cred(visitor))), Unauthorized) {
@@ -275,8 +277,8 @@ fn tabs_orgs_and_restarts_keep_one_frozen_create(parent: Dir, wall: Clock, rando
         clone(body), epoch)) ?=> |_| 2u64
     // A second tab picking another org observes the first intent.
     act(mut db, tables, Create(cred(signed), string.from("org-b"), None, string.from(
-        "intent-other-456789ab"), string.from("idem.fixture.two.000000000000000000"), std.http.copy_bytes(
-        b"{}"), epoch)) ?=> |_| 3u64
+        "intent-other-456789ab"), string.from("idem.fixture.two.000000000000000000"),
+        std.http.copy_bytes(b"{}"), epoch)) ?=> |_| 3u64
     result.unwrap(store.close(take db))
     let (reopened0, again) = open_disk(tasks, volume, time, random, Open)
     let mut reopened = reopened0
@@ -290,8 +292,8 @@ fn tabs_orgs_and_restarts_keep_one_frozen_create(parent: Dir, wall: Clock, rando
     // The worker's crash after Issued replays the same request; Issued is idempotent.
     act(mut reopened, again, Advance(clone(user), clone(intent), Issued)) ?=> |_| 7u64
     act(mut reopened, again, Advance(clone(user), clone(intent), Issued)) ?=> |_| 8u64
-    act(mut reopened, again, Advance(clone(user), clone(intent), Created(string.from("sbx-1")))) ?=> |_|
-        9u64
+    act(mut reopened, again, Advance(clone(user), clone(intent), Created(string.from(
+        "sbx-1")))) ?=> |_| 9u64
     if !fault_is(act(mut reopened, again, Advance(clone(user), clone(intent), Created(string.from(
         "sbx-2")))), Stale) {
         return Error(10u64)
@@ -308,9 +310,10 @@ fn tabs_orgs_and_restarts_keep_one_frozen_create(parent: Dir, wall: Clock, rando
     let thief_epoch = (viewed(act(mut reopened, again, Look(cred(thief))), 14u64)?).epoch
     let other_intent = string.from("intent-thief-0123456")
     act(mut reopened, again, Create(cred(thief), string.from("org-a"), None, clone(other_intent),
-        string.from("idem.fixture.thief.0000000000000000"), std.http.copy_bytes(b"{}"), thief_epoch))
-        ?=> |_| 15u64
-    act(mut reopened, again, Advance(string.from("user-2"), clone(other_intent), Issued)) ?=> |_| 16u64
+        string.from("idem.fixture.thief.0000000000000000"), std.http.copy_bytes(b"{}"),
+        thief_epoch)) ?=> |_| 15u64
+    act(mut reopened, again, Advance(string.from("user-2"), clone(other_intent),
+        Issued)) ?=> |_| 16u64
     let _ = act(mut reopened, again, Advance(string.from("user-2"), clone(other_intent), Created(
         string.from("sbx-1"))))
     let held = work(mut reopened, again, string.from("user-2"), 17u64)?
@@ -340,8 +343,8 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     // Cancellation before the request is sent removes the intent.
     let a = sign_in(mut db, tables, string.from("a"), b"a", all_scopes())?
     let ea = (viewed(act(mut db, tables, Look(cred(a))), 1u64)?).epoch
-    act(mut db, tables, Create(cred(a), string.from("o"), None, clone(intent), clone(key), clone(body),
-        ea)) ?=> |_| 2u64
+    act(mut db, tables, Create(cred(a), string.from("o"), None, clone(intent), clone(key), clone(
+        body), ea)) ?=> |_| 2u64
     act(mut db, tables, Disconnect(cred(a), session_fresh(b"a/after"))) ?=> |_| 3u64
     if let Ok(_) = act(mut db, tables, Advance(string.from("a"), clone(intent), Issued)) {
         return Error(4u64)
@@ -352,8 +355,8 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     // Lost consent.
     let b = sign_in(mut db, tables, string.from("b"), b"b", all_scopes())?
     let eb = (viewed(act(mut db, tables, Look(cred(b))), 6u64)?).epoch
-    act(mut db, tables, Create(cred(b), string.from("o"), None, clone(intent), clone(key), clone(body),
-        eb)) ?=> |_| 7u64
+    act(mut db, tables, Create(cred(b), string.from("o"), None, clone(intent), clone(key), clone(
+        body), eb)) ?=> |_| 7u64
     let wb = work(mut db, tables, string.from("b"), 8u64)?
     let Some(gb) = view wb.grant else {
         return Error(9u64)
@@ -365,8 +368,8 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     // A refresh that drops a paid scope.
     let c = sign_in(mut db, tables, string.from("c"), b"c", all_scopes())?
     let ec = (viewed(act(mut db, tables, Look(cred(c))), 12u64)?).epoch
-    act(mut db, tables, Create(cred(c), string.from("o"), None, clone(intent), clone(key), clone(body),
-        ec)) ?=> |_| 13u64
+    act(mut db, tables, Create(cred(c), string.from("o"), None, clone(intent), clone(key), clone(
+        body), ec)) ?=> |_| 13u64
     let wc = work(mut db, tables, string.from("c"), 14u64)?
     let Some(gc) = view wc.grant else {
         return Error(15u64)
@@ -391,8 +394,8 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
     // Inactivity expiry fences sessions and stops a planned create.
     let e = sign_in(mut db, tables, string.from("e"), b"e", all_scopes())?
     let ee = (viewed(act(mut db, tables, Look(cred(e))), 21u64)?).epoch
-    act(mut db, tables, Create(cred(e), string.from("o"), None, clone(intent), clone(key), clone(body),
-        ee)) ?=> |_| 22u64
+    act(mut db, tables, Create(cred(e), string.from("o"), None, clone(intent), clone(key), clone(
+        body), ee)) ?=> |_| 22u64
     if !fault_is(act(mut db, tables, Expire(string.from("e"))), Stale) {
         return Error(23u64)
     }
@@ -406,8 +409,8 @@ fn paid_work_never_follows_cancel_consent_loss_or_scope_loss(parent: Dir, wall: 
 }
 
 @test
-fn one_rotation_and_no_late_reuse(parent: Dir, wall: Clock, random: Random, tasks: Tasks) ->
-    Result[(), u64] waits {
+fn one_rotation_and_no_late_reuse(parent: Dir, wall: Clock, random: Random, tasks: Tasks) -> Result[
+    (), u64] waits {
     let (time, hand0) = provide.clock(1000, T0)
     let mut hand = hand0
     let mut path = string.with_capacity(32)
@@ -458,8 +461,8 @@ fn borrowed_targets_survive_disconnect_and_owned_ones_are_retired(parent: Dir, w
     let mut db = db0
     let lender = sign_in(mut db, tables, string.from("lend"), b"lend", all_scopes())?
     let el = (viewed(act(mut db, tables, Look(cred(lender))), 1u64)?).epoch
-    act(mut db, tables, Attach(cred(lender), string.from("o"), string.from("sbx-mine"), el)) ?=> |_|
-        2u64
+    act(mut db, tables, Attach(cred(lender), string.from("o"), string.from("sbx-mine"),
+        el)) ?=> |_| 2u64
     act(mut db, tables, Disconnect(cred(lender), session_fresh(b"lend/after"))) ?=> |_| 3u64
     if !fault_is(act(mut db, tables, Advance(string.from("lend"), string.from(""), Delete)),
         Forbidden) {
@@ -473,8 +476,8 @@ fn borrowed_targets_survive_disconnect_and_owned_ones_are_retired(parent: Dir, w
     act(mut db, tables, Create(cred(owner), string.from("o"), None, clone(intent), string.from(
         "idem.fixture.one.000000000000000000"), std.http.copy_bytes(b"{}"), eo)) ?=> |_| 7u64
     act(mut db, tables, Advance(string.from("own"), clone(intent), Issued)) ?=> |_| 8u64
-    act(mut db, tables, Advance(string.from("own"), clone(intent), Created(string.from("sbx-own"))))
-        ?=> |_| 9u64
+    act(mut db, tables, Advance(string.from("own"), clone(intent), Created(string.from(
+        "sbx-own")))) ?=> |_| 9u64
     act(mut db, tables, Disconnect(cred(owner), session_fresh(b"own/after"))) ?=> |_| 10u64
     if !fault_is(act(mut db, tables, Advance(string.from("own"), clone(intent), Released)),
         Forbidden) {

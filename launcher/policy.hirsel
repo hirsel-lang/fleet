@@ -84,7 +84,8 @@ fn tools(argv: Args, images: Dir, out: Stdout) -> Result[(), Error] waits {
         "[[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"-C\"), Any, Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"archive\"), Rest]]",
         TOOL_ENV)?
     if args.len(argv) == 5 {
-        tool(mut text, images, "python", python, cwd, "[[Lit(\"-B\"), Lit(\"measure/install.py\"), Rest]]", TOOL_ENV)?
+        tool(mut text, images, "python", python, cwd,
+            "[[Lit(\"-B\"), Lit(\"measure/install.py\"), Rest]]", TOOL_ENV)?
         tool(mut text, images, "dev", hirsel, cwd, "[[Lit(\"dev\"), Lit(\".\")]]", HIRSEL_ENV)?
         let nginx = option.unwrap(args.get(argv, 4))
         tool(mut text, images, "nginx", nginx, cwd, "[[Lit(\"-p\"), Any, Lit(\"-c\"), Any]]", "[]")?

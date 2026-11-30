@@ -482,9 +482,9 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
             admission: serial, deadline: now + 5000000000, expiry: until, publish, boat,
-            room: take room, room_full: None, service: None, ice: None, slots: 0, limit, measure: take measure,
-            client_version: 0, proposal: None, offer: None, result: None, publication: None,
-            sfu_layers: 0, watches: list.new(), releases: list.new()))
+            room: take room, room_full: None, service: None, ice: None, slots: 0, limit,
+            measure: take measure, client_version: 0, proposal: None, offer: None, result: None,
+            publication: None, sfu_layers: 0, watches: list.new(), releases: list.new()))
         found = Some(i)
     }
     let Some(i) = found else {

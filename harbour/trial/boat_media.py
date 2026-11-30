@@ -555,12 +555,16 @@ def capture_suite(args, evidence):
         members = {name: member(fixture, captains[name]["device"], sessions[name])
                    for name in browsers}
 
+        guest_scope = f"hirsel-8031-desktop-{os.getpid()}.scope"
         helper = subprocess.run(
-            [sys.executable, str(ROOT / "web/guest/desktop.py"), ORIGIN, "--display", display,
+            ["systemd-run", "--user", "--scope", "--quiet", f"--unit={guest_scope}",
+             sys.executable, str(ROOT / "web/guest/desktop.py"), ORIGIN, "--display", display,
              "--chrome", str(args.chrome), "--ca", str(ca)], capture_output=True, text=True,
             timeout=60, env=dict(os.environ, DISPLAY=display))
         if helper.returncode != 0:
             raise Failed("guest helper: " + helper.stderr.strip()[-300:])
+        stack.callback(subprocess.run, ["systemctl", "--user", "stop", guest_scope],
+                       check=False, capture_output=True)
         ready = json.loads(helper.stdout.strip().splitlines()[-1])
         stack.callback(lambda: fixture.post("retire", {"owner": captains["owner"]["device"],
                                                        "publish_epoch": "1"}))
@@ -643,12 +647,19 @@ def capture_suite(args, evidence):
 
         time.sleep(3)
         keyframes = north.js("return (await inbound()).keyframes")
+        admission = north.js("return mediaState.admission")
         north.js("document.getElementById('rejoin').click()")
         fresh = north.until("(async () => { const s = await inbound(); "
                             "return s.frames > 0 && s.keyframes > 0 && s; })()", 20,
                             "fresh subscription keyframe on an idle desktop")
         law(results, "PLI keyframe on idle desktop", fresh["keyframes"] >= 1,
             {"before": keyframes, "fresh": fresh})
+        fresh_pixels = north.until("sailPixels()?.center?.[1] > 120 && sailPixels()", 30,
+                                   "fresh green frame from the original desktop")
+        new_admission = north.js("return mediaState.admission")
+        law(results, "rejoin negotiates a fresh admission with the current desktop",
+            admission != new_admission and dominant(fresh_pixels["center"], "green"),
+            {"admissionChanged": admission != new_admission, "pixels": fresh_pixels})
 
         for kind in ("Desktop", "Measurement"):
             refused = north.js("""try { await session.media(0, {Join: [true, args[0]]});
@@ -731,6 +742,27 @@ def capture_suite(args, evidence):
         status = guest_post(ca, secrets.token_hex(32), {"admission": "0", "epoch": "0", "ack": "0",
                                                         "lost": False, "action": "Leave"})
         law(results, "unknown ticket refused", status in (401, 403, 404), {"status": status})
+
+        subprocess.run(["systemctl", "--user", "freeze", guest_scope], check=True)
+        try:
+            stale = north.until("viewer.watches.get(" + str(own_ship) + ")?.stale", 15,
+                                "missing decoded frames become stale")
+            sailed = north.js("""
+                const own = f => f.fleet.find(s => s.hull.id === f.ship);
+                const start = own(session.prediction.current);
+                let next = await session.intent({Steer: {turn: 0, sheet: -1, anchored: false}});
+                const until = performance.now() + 8000;
+                while (own(next).hull.x === start.hull.x && own(next).hull.z === start.hull.z) {
+                    if (performance.now() >= until) throw Error('helm stopped with the guest');
+                    await new Promise(r => requestAnimationFrame(r));
+                    next = session.prediction.current;
+                }
+                return { moved: true, tick: next.tick };
+            """)
+            law(results, "helm accepts movement while decoded media is stale", stale and sailed["moved"],
+                {"tick": sailed["tick"]})
+        finally:
+            subprocess.run(["systemctl", "--user", "thaw", guest_scope], check=True)
 
         before = north.js("return await inbound()")
         status, _ = fixture.post("unbind", {"owner": owner, "publish_epoch": "1"})
@@ -898,6 +930,17 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         return result;""")
     law(results, "offers over 32000 bytes or 16 sections are refused",
         probe == {"bytes": 422, "sections": 422, "control": 200}, probe)
+    steer(0)
+    viewer.until(f"sailSamples({json.dumps(ships)}).every(s => s.meters >= 280)", 180,
+                 "viewer sailed outside every source AOI")
+    steer(0, True)
+    viewer.js("document.getElementById('rejoin').click()")
+    outside = viewer.until("(async () => {const s = await inbound(); return s.state === 'connected' && s;})()",
+                           45, "receive-only media rejoined outside AOI")
+    outside_rows = samples("outside")
+    law(results, "a rejoined viewer outside AOI has no decoded frames or retained textures",
+        outside["frames"] == 0 and all(row["meters"] >= 280 and row["color"] is None
+                                      for row in outside_rows), outside_rows)
     host.js("for (const s of owners) await s.close(); return true")
 
 

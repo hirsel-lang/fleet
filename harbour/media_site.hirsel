@@ -15,7 +15,8 @@ fn mount_media(mut routes: std.router.Builder[Harbour]) {
         steps: None)))
 }
 
-fn request_captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Principal, u16] waits {
+fn request_captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Principal,
+    u16] waits {
     let Some(site) = view state.browser else {
         return Error(503)
     }

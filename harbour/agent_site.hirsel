@@ -54,24 +54,25 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             let media = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
                 random, errors, credential: take credential, calls: take media_calls),
                 media.seats.serve)
-            let (ledger_to, ledger_calls): (Sender[LedgerCall], Receiver[LedgerCall]) =
-                channel.new(32)
-            let ledger_task = task.spawn(tasks, bytes 16777216, LedgerTask(ports: ocean.bridge.Ports(
-                address: ocean.ocean_route.resolve().address, keys: result.unwrap(
-                runner.client.entry_keys(code.describe(ocean.main.register))), net, clock, tasks,
-                random, errors), token: take gateway_seed, calls: take ledger_calls), serve_ledger)
+            let (ledger_to, ledger_calls): (Sender[LedgerCall], Receiver[LedgerCall]) = channel.new(
+                32)
+            let ledger_task = task.spawn(tasks, bytes 16777216, LedgerTask(
+                ports: ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
+                keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))),
+                net, clock, tasks, random, errors), token: take gateway_seed,
+                calls: take ledger_calls), serve_ledger)
             let (verify, checks): (Sender[BoatVerify], Receiver[BoatVerify]) = channel.new(16)
-            let verifier = task.spawn(tasks, bytes 8388608, MediaVerifier(
-                ledger: channel.sender(ledger_to), calls: take checks), verify_media)
-            let (worker_to, worker_calls): (Sender[WorkerCall], Receiver[WorkerCall]) =
-                channel.new(32)
+            let verifier = task.spawn(tasks, bytes 8388608, MediaVerifier(ledger: channel.sender(
+                ledger_to), calls: take checks), verify_media)
+            let (worker_to, worker_calls): (Sender[WorkerCall], Receiver[WorkerCall]) = channel.new(
+                32)
             let BoatConfig(vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
                 mock: take mock) = take boat
             let worker_task = task.spawn(tasks, bytes 33554432, Worker(net, clock, tasks, random,
                 vars, client_secret: take client_secret, wrapping_key: take wrapping_key,
                 mock: take mock, ledger: channel.sender(ledger_to), calls: take worker_calls,
-                errors, origin: clone(origin), helper: take helper, requests: channel.sender(requests),
-                boats: channel.sender(boats), verify: take verify), serve_worker)
+                errors, origin: clone(origin), helper: take helper, requests: channel.sender(
+                requests), boats: channel.sender(boats), verify: take verify), serve_worker)
             let place_key = match std.file.read_bounded(private_dir, "place.key", 128) {
                 Ok(take der) => match secret.seal(take der, "sign(ed25519)") {
                     Ok(take k) => Some(take k),
@@ -81,8 +82,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             }
             let site = AccountSite(clock, random, origin: clone(origin), ledger: take ledger_to,
                 worker: take worker_to, place_key: take place_key)
-            Some((take source, take media, take hub, take ledger_task, take worker_task, take verifier,
-                take site))
+            Some((take source, take media, take hub, take ledger_task, take worker_task,
+                take verifier, take site))
         },
         Error(_) => None,
     }
@@ -112,8 +113,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     }, make_stream: mcp.server.promote, drive: mcp.server.drive, retired: None, make_session: None)
     let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, errors,
         take cfg, take routing, promotion, None)
-    if let Some((take source, take media_worker, take hub, take ledger_task, take worker_task, take verifier, _)) =
-        take gateway {
+    if let Some((take source, take media_worker, take hub, take ledger_task, take worker_task,
+        take verifier, _)) = take gateway {
         let _ = std.task.cancel_join(take worker_task)
         let _ = std.task.cancel_join(take verifier)
         let _ = std.task.cancel_join(take ledger_task)
