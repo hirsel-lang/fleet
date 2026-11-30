@@ -575,7 +575,13 @@ def capture_suite(args, evidence):
         status, _ = fixture.post("pair", {"owner": captains["owner"]["device"],
                                           "session": sessions["owner"], "digest": ready["ticket"],
                                           "publish_epoch": "1", "ttl_ms": "300000"})
-        law(results, "replayed pair refused", status != 200, {"status": status})
+        law(results, "redelivered pair is idempotent", status == 200, {"status": status})
+        # The same ticket under a new binding is a replay, not a redelivery.
+        status, _ = fixture.post("pair", {"owner": captains["owner"]["device"],
+                                          "session": sessions["owner"], "digest": ready["ticket"],
+                                          "publish_epoch": "2", "ttl_ms": "300000"})
+        law(results, "replayed ticket under a new binding refused", status == 409,
+            {"status": status})
 
         paint("green")
         for name, c in browsers.items():
@@ -593,7 +599,10 @@ def capture_suite(args, evidence):
         law(results, "owner self-view decodes", routes["owner"]["frames"] > 0, routes["owner"])
 
         north = browsers["north"]
-        north.until("sailPixels() && sailPixels().width === 640", 60, "640 px near layer")
+        # A sail asks for the near layer only when it fills the screen or is focused.
+        focus = f"(window.viewer?.view.focusSail({int(captains['owner']['ship'])}), true)"
+        north.until(focus + " && sailPixels() && sailPixels().width === 640", 60,
+                    "640 px near layer")
         pixels = north.js("return sailPixels()")
         law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
             and max(pixels["top"]) < 40 and max(pixels["bottom"]) < 40, pixels)
@@ -751,6 +760,7 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
 def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     """Five guest sources against a viewer whose measured decoder cap is four."""
     host, viewer = browsers["stranger"], browsers["north"]
+    viewer.js("window.viewer?.view.focusSail(null)")  # Distance alone picks the tier from here.
     colors = list(DESK_RGB)
     devices = [secrets.token_hex(32) for _ in range(len(colors) + 1)]
     ships = host.js("""const {HarbourSession} = await import('/net/session.js');
