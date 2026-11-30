@@ -600,7 +600,7 @@ def capture_suite(args, evidence):
 
         north = browsers["north"]
         # A sail asks for the near layer only when it fills the screen or is focused.
-        focus = f"(window.viewer?.view.focusSail({int(captains['owner']['ship'])}), true)"
+        focus = f"(window.viewer?.view.focusSail({int(members['owner']['ship'])}), true)"
         north.until(focus + " && sailPixels() && sailPixels().width === 640", 60,
                     "640 px near layer")
         pixels = north.js("return sailPixels()")
