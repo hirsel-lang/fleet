@@ -242,10 +242,11 @@ export class HarbourSession {
     }
   }
 
-  snapshot(at = performance.now()) {
+  snapshot(at) {
     const link = this.link;
-    const sample = link?.peer === undefined ? undefined :
-      link.room.sample(link.peer, Math.floor(performance.now() * 1000));
+    // Only the frame callback advances Room playout. Untimed reads serve the helm.
+    const sample = at === undefined || link?.peer === undefined ? undefined :
+      link.room.sample(link.peer, Math.floor(at * 1000));
     return this.prediction.frame(at, sample);
   }
 
