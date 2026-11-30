@@ -158,7 +158,7 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     captain.append(info.isSelf ? 'Your desktop' : 'Desktop of ', ...(info.isSelf ? [] : [el('b', { text: info.owner })]));
     screen.classList.toggle('view-only', !canType);
     const src = info.source;
-    const w = src ? src.videoWidth || src.width : 640, h = src ? src.videoHeight || src.height : 480;
+    const w = src ? src.videoWidth || src.width : 960, h = src ? src.videoHeight || src.height : 540;
     if (screen.width !== w || screen.height !== h) { screen.width = w; screen.height = h; }
     const availW = root.clientWidth - 32, availH = root.clientHeight - 150;
     const fit = Math.min(availW / w, availH / h);

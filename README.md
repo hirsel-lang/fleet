@@ -70,7 +70,7 @@ losing the credential.
 Weigh anchor to leave the lighthouse. Nearby Boat desktops stream
 automatically, with up to eight incoming VP8 sails per connection. Enter
 focuses your desktop. Double Shift returns to the helm. The SFU
-sends 640×480 within 70 m, 320×240 within 160 m, and 160×120 beyond that.
+sends 960×540 within 70 m, 480×270 within 160 m, and 240×135 beyond that.
 A new subscription starts within 250 m and ends at 280 m.
 
 The SFU takes `--origin` with the page origin, followed by the UDP bind IPv4,

@@ -144,14 +144,14 @@ edges = ["std@1"]
 id = "hirsel.ai/turn@1"
 version = "1.0.0"
 root = "sha256:731bf9bc51711626f4b33edc7e795e1d43a397da81c5c5a2b560fa2930d10e7a"
-source = "git:https://github.com/hirsel-lang/realtime#7148bd38624f5cc2547c7897433bcd27fdfbd124/turn"
+source = "git:https://github.com/hirsel-lang/realtime#3688dded6c1a51985f53b9d35d1545bb8c6af090/turn"
 edges = ["hirsel.ai/stun_ice@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/webrtc_sfu@1"
 version = "1.0.0"
 root = "sha256:27a9c3df8185f92859b70178ff0baa080078a8b09103fb3a39939c454b53e568"
-source = "git:https://github.com/hirsel-lang/realtime#7148bd38624f5cc2547c7897433bcd27fdfbd124/webrtc_sfu"
+source = "git:https://github.com/hirsel-lang/realtime#3688dded6c1a51985f53b9d35d1545bb8c6af090/webrtc_sfu"
 edges = ["hirsel.ai/dtls@1", "hirsel.ai/media_bits@1", "hirsel.ai/moq@1", "hirsel.ai/quic@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "hirsel.ai/stun_ice@1", "hirsel.ai/turn@1", "hirsel.ai/webtransport@1", "lease_directory@1", "runner@1", "std@1", "store@1"]
 
 [[package]]

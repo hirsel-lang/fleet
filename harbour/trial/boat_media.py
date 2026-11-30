@@ -419,15 +419,15 @@ window.inbound = async () => {
 window.sailPixels = () => {
   const v = videos.filter(v => v.srcObject && v.videoWidth).at(-1);
   if (!v) return null;
-  const c = document.createElement('canvas'); c.width = 640; c.height = 480;
-  const ctx = c.getContext('2d'); ctx.drawImage(v, 0, 0, 640, 480);
+  const c = document.createElement('canvas'); c.width = 960; c.height = 540;
+  const ctx = c.getContext('2d'); ctx.drawImage(v, 0, 0, 960, 540);
   const mean = (x, y, w, h) => {
     const d = ctx.getImageData(x, y, w, h).data, rgb = [0, 0, 0];
     for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; ++k) rgb[k] += d[i + k];
     return rgb.map(n => Math.round(n / (d.length / 4)));
   };
-  return {width: v.videoWidth, height: v.videoHeight, center: mean(288, 208, 64, 64),
-          top: mean(0, 0, 640, 24), bottom: mean(0, 456, 640, 24)};
+  return {width: v.videoWidth, height: v.videoHeight, center: mean(448, 238, 64, 64),
+          top: mean(0, 0, 960, 24), bottom: mean(0, 516, 960, 24)};
 };
 window.negotiations = [];
 const remote = RTCPeerConnection.prototype.setRemoteDescription;
@@ -703,7 +703,7 @@ def capture_suite(args, evidence):
         probe = (f"const v = window.viewer, w = v?.watches.get({own_ship}); "
                  f"return {{req: v?.view.requestedSailLayer({own_ship}), tier: w?.tier, "
                  f"width: sailPixels()?.width, load: null}};")
-        while not owner.js("return " + focus + " && sailPixels()?.width === 640"):
+        while not owner.js("return " + focus + " && sailPixels()?.width === 960"):
             trace.append({"t": round(time.monotonic() - t0, 1), **owner.js(probe),
                           "load1": os.getloadavg()[0]})
             (evidence / "near-layer.json").write_text(json.dumps(trace, indent=1))
@@ -712,18 +712,18 @@ def capture_suite(args, evidence):
             for _ in range(10):
                 paint("white" if int(time.monotonic() * 10) % 2 else "green")
                 time.sleep(.1)
-        law(results, "near tier reaches the 640 px layer", trace == [] or
-            owner.js("return sailPixels()?.width") == 640, trace[-3:])
+        law(results, "near tier reaches the 960 px layer", trace == [] or
+            owner.js("return sailPixels()?.width") == 960, trace[-3:])
         paint("green")
-        try:  # The letterbox law below judges the frame; a slow one must not end the suite.
+        try:  # The frame law below judges the frame; a slow one must not end the suite.
             owner.until("sailPixels() && " + "((p) => p.center[1] > 120 && p.center[0] < 90)"
                         "(sailPixels())", 30, "green near frame")
         except Failed:
             pass
         pixels = owner.js("return sailPixels()")
         owner.js("window.viewer?.view.focusSail(null)")
-        law(results, "letterboxed 16:9 desktop in 640x480", dominant(pixels["center"], "green")
-            and max(pixels["top"]) < 40 and max(pixels["bottom"]) < 40, pixels)
+        law(results, "16:9 desktop fills the 960x540 frame", dominant(pixels["center"], "green")
+            and dominant(pixels["top"], "green") and dominant(pixels["bottom"], "green"), pixels)
 
         time.sleep(3)
         before = north.js("return await inbound()")
@@ -739,9 +739,9 @@ def capture_suite(args, evidence):
             time.sleep(1 / 30)
         end = north.js("return await inbound()")
         busy = (end["frames"] - start["frames"]) / 5
-        # Each simulcast encoding caps its own rate (160: 5, 320: 10, 640: 15 fps), so
+        # Each simulcast encoding caps its own rate (240: 5, 480: 10, 960: 15 fps), so
         # 30 Hz damage must reach the viewer at its layer's cap and no faster.
-        cap = {160: 5, 320: 10, 640: 15}[end["width"]]
+        cap = {240: 5, 480: 10, 960: 15}[end["width"]]
         law(results, "damage-driven capture reaches and holds the layer's frame cap",
             0.7 * cap <= busy <= cap + 1.5, {"fps": round(busy, 2), "width": end["width"],
                                              "cap": cap})
@@ -1021,7 +1021,7 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
                  "s => s.hull.id === scene.ships.find(h => h.isSelf).id).hull.heading)", 90,
                  "viewer turned away")
     steer(0)
-    for tier, meters, width in (("mid", 82, 320), ("far", 175, 160)):
+    for tier, meters, width in (("mid", 82, 480), ("far", 175, 240)):
         viewer.until(f"sailSamples({json.dumps(shown)}).every(s => s.meters >= {meters})", 180,
                      f"viewer {meters} m away")
         steer(0, True)
@@ -1051,7 +1051,7 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         pass
     waiting = next(s for s in ships if s not in shown)
     try:
-        viewer.until(f"((r) => r.lod === 'far' && r.width === 160 && r.color)"
+        viewer.until(f"((r) => r.lod === 'far' && r.width === 240 && r.color)"
                      f"(sailSamples([{waiting}])[0])", 60, "waiting sail promoted")
     except Failed:
         pass

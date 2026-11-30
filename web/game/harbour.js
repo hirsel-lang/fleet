@@ -21,7 +21,7 @@ const QUALITY = {
   medium: { dpr: 1.5, waterShips: 24, outlined: 3, grid: 112 },
   high: { dpr: 2, waterShips: WATER_SHIPS, outlined: 4, grid: 160 },
 };
-const LAYER_W = 640, LAYER_H = 480;
+const LAYER_W = 960, LAYER_H = 540;
 const INST = 20; // floats per instance (5 vec4)
 const TIERS = { near: 0, mid: 1, far: 2, pennant: 3 };
 const HUES = ['#E8553B', '#F2B134', '#4DBA6C', '#8E5BD6', '#E35D9C', '#22A6B3', '#F27F3D', '#5468D4'].map(hexRgb);

@@ -8,7 +8,7 @@ const output = document.querySelector('#result');
 const canvas = document.querySelector('#water');
 const stages = [0, 1, 4, 8];
 const tiers = [2, 2, 1, 1, 1, 1, 0, 0];
-const widths = [160, 320, 640];
+const widths = [240, 480, 960];
 const percentile = (sorted, p) => sorted[Math.ceil(sorted.length * p) - 1];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const account = new Account();

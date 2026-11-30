@@ -28,8 +28,11 @@ import urllib.parse
 import urllib.request
 
 
-WIDTH, HEIGHT = 640, 480
-PAGE = b'<!doctype html><meta charset="utf-8"><canvas width="640" height="480"></canvas><script type="module" src="/guest/publisher.js"></script>'
+# Chrome encodes all three simulcast layers only from a source of at least 960x540;
+# below that the top layer stays active with no frames.
+WIDTH, HEIGHT = 960, 540
+PAGE = (f'<!doctype html><meta charset="utf-8"><canvas width="{WIDTH}" height="{HEIGHT}"></canvas>'
+        '<script type="module" src="/guest/publisher.js"></script>').encode()
 SCRIPTS = {"/guest/publisher.js", "/net/media.js"}
 
 
