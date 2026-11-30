@@ -20,7 +20,7 @@ import browser
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--origin", default="http://localhost:8080")
+    parser.add_argument("--origin", required=True, help="the page address captain printed")
     parser.add_argument("--private", type=Path, required=True,
                         help="private directory of the disposable fixture harbour")
     parser.add_argument("--evidence", type=Path, required=True)

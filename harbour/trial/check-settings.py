@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 from browser import Chrome, start
+from room_browser import closed_port
 
 # The minimap's half-width in metres (web/game/minimap.js SPAN).
 SPAN = 80
@@ -209,7 +210,10 @@ def check(args):
         path = Path(scratch)
         origin = args.origin
         if origin is None:
-            port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
+            # The settings page needs no ocean or SFU; both peers are closed ports.
+            port = stack.enter_context(start([args.harbour, "0", f"127.0.0.1:{closed_port()}",
+                                              f"127.0.0.1:{closed_port()}"],
+                                             args.evidence / "harbour.log",
                                              r"^LISTEN 127\.0\.0\.1:(\d+)$"))
             origin = f"http://localhost:{port}"
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",

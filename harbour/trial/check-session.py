@@ -1,36 +1,17 @@
 """Drive two independent Chromium captains through Fleet's mounted session."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import base64
 import json
 import secrets
-import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-from browser import Chrome, start, wait_listener
-from room_browser import NEXT_FRAME, edge
-
-
-@contextmanager
-def ocean(args):
-    with subprocess.Popen([args.ocean], cwd=args.ocean_dir) as process:
-        try:
-            wait_listener(process, 18004)
-            yield
-        finally:
-            if process.poll() is None:
-                name = subprocess.check_output(["ps", "-o", "comm=", "-p", str(process.pid)],
-                                               text=True).strip()
-                if not Path(args.ocean).name.startswith(name):
-                    raise RuntimeError(f"Unexpected ocean process {name}")
-                process.terminate()
-            if process.wait() != 0:
-                raise RuntimeError(f"Ocean exited with status {process.returncode}")
+from browser import Chrome, start
+from room_browser import NEXT_FRAME, closed_port, edge, ocean
 
 
 def open_captain(chrome, origin, name):
@@ -191,12 +172,18 @@ def check(args):
     config = args.ocean_dir / "ocean-config"
     with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
         path = Path(scratch)
-        port = stack.enter_context(start([args.harbour, "0"], path / "harbour.log",
-                                         r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+        site_port = closed_port()
+        origin = f"http://localhost:{site_port}"
+        (config / "origin").write_text(origin)
+        log = path / "ocean.log"
+        # Harbour takes the ocean's address at start, and both ocean runs below listen there.
+        ocean_port = closed_port()
+        wire = f"127.0.0.1:{ocean_port}"
+        port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}"],
+                                         path / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$"))
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                           r"started successfully on port (\d+)"))
-        origin = stack.enter_context(edge(port))
-        (config / "origin").write_text(origin)
+        stack.enter_context(edge(port, wire, site_port))
 
         def browser(name):
             directory = path / name
@@ -205,10 +192,10 @@ def check(args):
             stack.callback(chrome.quit)
             return chrome
 
-        with ocean(args):
+        with ocean(args.ocean, args.ocean_dir, log, ocean_port):
             north, south = browser("north"), browser("south")
             last = run_pair(north, south, origin, config)
-        with ocean(args):
+        with ocean(args.ocean, args.ocean_dir, log, ocean_port):
             recovered = open_captain(south, origin, "south")
             assert recovered["ship"] == last["ship"] and int(recovered["generation"]) > int(last["generation"])
             assert any(s["hull"]["id"] == last["ship"] and s["berth"] == 3 and

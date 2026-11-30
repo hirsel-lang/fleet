@@ -28,6 +28,14 @@ def terminate(processes):
 # Ocean preserves Runner's diagnostic and uses this status only for NotCurrent(Active).
 NEEDS_INSTALL = 78
 
+# The machine's internal topology. nginx.conf names the same loopback ports, and
+# fly.toml publishes the TURN and media ports.
+OCEAN = "127.0.0.1:18004"
+SFU = "127.0.0.1:18005"
+HARBOUR_PORT = "8082"
+MEDIA_PORT = "17810"
+TURN_PORT = "13478"
+
 
 class InstallRefused(Exception):
     pass
@@ -35,10 +43,10 @@ class InstallRefused(Exception):
 
 def start_ocean(start, remove, stopping):
     def open_ocean():
-        ocean = start(["bin/ocean"], native_user=True)
+        ocean = start(["bin/ocean", "--listen", OCEAN], native_user=True)
         while (status := ocean.poll()) is None and not stopping():
             try:
-                with socket.create_connection(("127.0.0.1", 18004), timeout=0.1):
+                with socket.create_connection(("127.0.0.1", int(OCEAN.rsplit(":", 1)[1])), timeout=0.1):
                     return ocean, None
             except OSError:
                 time.sleep(0.05)
@@ -50,7 +58,7 @@ def start_ocean(start, remove, stopping):
 
     remove(ocean)
     print("Ocean release changed. Running bin/ocean --hirsel-install.", flush=True)
-    installer = start(["bin/ocean", "--hirsel-install"], native_user=True)
+    installer = start(["bin/ocean", "--listen", OCEAN, "--hirsel-install"], native_user=True)
     status = installer.wait()
     remove(installer)
     if stopping():
@@ -144,8 +152,8 @@ def main():
             if status is not None:
                 print(f"{ocean.args[0]} exited with status {status}", file=sys.stderr)
                 return 1
-            start(["bin/sfu", "--origin", origin, *media], native_user=True)
-            start(["/opt/hirsel/hirsel", "launcher", "run", "bin/harbour", "--", "8082"],
+            start(["bin/sfu", SFU, *media, MEDIA_PORT, TURN_PORT], native_user=True)
+            start(["/opt/hirsel/hirsel", "launcher", "run", "bin/harbour", "--", HARBOUR_PORT, OCEAN, SFU],
                   native_user=True, gateway_only=True)
             start(["/usr/sbin/nginx", "-c", "/etc/nginx/fleet.conf", "-g", "daemon off;"])
             exited = watch.select()

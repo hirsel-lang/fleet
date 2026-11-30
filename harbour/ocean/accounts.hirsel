@@ -147,25 +147,21 @@ fn now(mut tx: store.Tx) -> u64 {
     store.info(mut tx).at
 }
 
-// Read the committed lifetime and fence on each release without journaling the probe.
-pub fn session_current(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take proof: (
-    String, Bytes)) -> Result[bool, Fault] {
-    if !berths.gateway(caller) {
-        return Error(Forbidden)
-    }
-    let (take id, take subject) = take proof
-    let at = now(mut tx)
+// The Place's bind reader asks this at each release of a captain's
+// connection, on the newest committed Snapshot.
+pub fn session_live(reader: store.Reader, snap: store.Snapshot, tables: berths.Tables, id: String,
+    subject: Bytes, at: u64) -> bool waits {
     let t = view tables.account
-    let Ok(Some(row)) = store.fetch(tx, t.sessions, id) else {
-        return Ok(false)
+    let Ok(Some(row)) = store.get(reader, snap, t.sessions, id) else {
+        return false
     }
     let Some(user) = view row.user else {
-        return Ok(false)
+        return false
     }
-    let Ok(Some(grant)) = store.fetch(tx, t.grants, user) else {
-        return Ok(false)
+    let Ok(Some(grant)) = store.get(reader, snap, t.grants, user) else {
+        return false
     }
-    Ok(row.subject == subject && at < row.expires_at && grant.fence == row.epoch)
+    row.subject == subject && at < row.expires_at && grant.fence == row.epoch
 }
 
 pub fn captain_subject(user: String) -> Bytes {

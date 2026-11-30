@@ -22,12 +22,16 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
-from boat_oauth import (FLEET, HARBOUR_PORT, MOCK_PORT, PUBLIC_ORIGIN, Browser, Processes,
-                        lifecycle, mock_tls, private_file, provision, wait_for)
-from boat_media import (CAPTURE_SLICE, Edge, ORIGIN as GUEST_ORIGIN, KEY_A, X_KEY_A,
-                        capture_driver, capture_slice, dominant, service, tls)
+from boat_oauth import (FLEET, Browser, Processes, free_port, lifecycle, mock_tls, private_file,
+                        provision, wait_for)
+from boat_media import (Edge, ORIGIN as GUEST_ORIGIN, KEY_A, X_KEY_A, capture_driver,
+                        capture_slice, capture_slice_name, dominant, service, tls)
 from browser import Chrome, start, wait_listener
 from room_browser import edge
+from workspace import run_id
+
+# The 8026 baseline's ocean binds this fixed route; the candidate's ports are OS-assigned.
+BASELINE_OCEAN = 18004
 
 
 def wait_browser_load():
@@ -159,7 +163,7 @@ def deployed_room(origin, prior_profile):
             print("PASS prior live captain recovered " + json.dumps(record), flush=True)
 
 
-def build_baseline(hirsel, baseline, root, config):
+def build_baseline(hirsel, baseline, root, config, harbour_port):
     baseline.mkdir()
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git", "archive", "fde451c"], cwd=FLEET, stdout=archive, check=True)
@@ -179,8 +183,8 @@ def build_baseline(hirsel, baseline, root, config):
         "--dir", str(release), "--dir", str(config),
         "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
         "--grant", "Stderr",
-        "--grant", f"Net=Listen 127.0.0.1/32 {HARBOUR_PORT}-{HARBOUR_PORT};"
-                   "Connect 127.0.0.1/32 18004-18005"], cwd=root, check=True)
+        "--grant", f"Net=Listen 127.0.0.1/32 {harbour_port}-{harbour_port};"
+                   f"Connect 127.0.0.1/32 {BASELINE_OCEAN}-{BASELINE_OCEAN + 1}"], cwd=root, check=True)
 
 
 def main():
@@ -208,22 +212,25 @@ def install(args):
     with tempfile.TemporaryDirectory(prefix="fleet-cutover-") as directory:
         root = Path(directory)
         pem = mock_tls(root)
-        provision(root, PUBLIC_ORIGIN, pem)
-        procs = Processes(str(Path(shutil.which(args.hirsel)).resolve()), root, MOCK_PORT,
-                          HARBOUR_PORT, hashlib.sha256(pem).hexdigest())
+        # The page origin and the gateway port stay fixed for both the baseline and the
+        # candidate, so the browser profile and the edge carry over.
+        site_port, harbour_port = free_port(), free_port()
+        provision(root, f"http://localhost:{site_port}", pem)
+        procs = Processes(str(Path(shutil.which(args.hirsel)).resolve()), root, 0,
+                          hashlib.sha256(pem).hexdigest())
         build_baseline(str(Path(shutil.which(args.baseline_hirsel)).resolve()), root / "baseline",
-                       root, root / "ocean-volume/harbour-private")
+                       root, root / "ocean-volume/harbour-private", harbour_port)
         procs.build(media=True)
         os.environ["BOAT_OAUTH_HIRSEL"] = procs.hirsel
         try:
-            install_inner(root)
+            install_inner(root, site_port, harbour_port)
         finally:
             if evidence := os.environ.get("FLEET_CUTOVER_EVIDENCE"):
                 shutil.copytree(root / "logs", evidence, dirs_exist_ok=True)
 
 
 PIXEL_PROBE = """
-if (location.origin === 'http://localhost:8080') localStorage.setItem('fleet.graphics', 'low');
+if (location.protocol === 'http:') localStorage.setItem('fleet.graphics', 'low');
 window.decoded = [];
 const play = HTMLVideoElement.prototype.play;
 HTMLVideoElement.prototype.play = function () { decoded.push(this); return play.call(this); };
@@ -241,7 +248,7 @@ window.desktopPixel = () => {
 
 
 class Capture:
-    def __init__(self, root, stack, chrome):
+    def __init__(self, root, stack, chrome, harbour_port):
         self.root = root
         self.chrome = chrome
         self.scopes = []
@@ -255,8 +262,9 @@ class Capture:
             if path in (b"/guest/publisher.js", b"/net/media.js", b"/ocean/boat-guest"):
                 counts[f"{method.decode()} {path.decode()} {status}"] += 1
 
-        edge = Edge(cert, key, HARBOUR_PORT, observe=observe)
+        edge = Edge(cert, key, harbour_port, f"127.0.0.1:{BASELINE_OCEAN}", observe=observe)
         edge.start()
+        self.edge = edge
         stack.callback(lambda: print("Capture edge responses " + json.dumps(dict(counts)), flush=True))
         stack.callback(edge.close)
         private = root / "ocean-volume/harbour-private"
@@ -290,9 +298,9 @@ class Capture:
         # source and never interprets network input as a shell program.
         assert GUEST_ORIGIN + "/guest/desktop.py" in command and digest in command
         assert str(self.ca) in command and "sha256sum -c --quiet" in command
-        scope = f"hirsel-8031-integrated-capture-{os.getpid()}-{len(self.scopes)}.scope"
+        scope = f"{run_id()}-integrated-capture-{os.getpid()}-{len(self.scopes)}.scope"
         self.scopes.append(scope)
-        argv = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+        argv = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={capture_slice_name()}",
                 f"--unit={scope}",
                 sys.executable, str(helper), GUEST_ORIGIN, "--display", self.display,
                 "--chrome", str(self.chrome), "--ca", str(self.ca)]
@@ -344,9 +352,9 @@ def wait_pixels(browser, color):
     return rgb
 
 
-def install_inner(root):
+def install_inner(root, site_port, harbour_port):
     wait_browser_load()
-    for port in (8080, 8443, 13478, 18004, 18005, HARBOUR_PORT, MOCK_PORT):
+    for port in (BASELINE_OCEAN, BASELINE_OCEAN + 1):
         with socket.socket() as bind_check:
             bind_check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             bind_check.bind(("127.0.0.1", port))
@@ -357,8 +365,9 @@ def install_inner(root):
     evidence = root / "logs"
     with ExitStack() as stack:
         stack.enter_context(capture_slice())
-        origin = stack.enter_context(edge(HARBOUR_PORT, 8080))
-        assert origin == PUBLIC_ORIGIN
+        site = stack.enter_context(edge(harbour_port, f"127.0.0.1:{BASELINE_OCEAN}", site_port))
+        origin = site.origin
+        assert origin == (root / "ocean-config/origin").read_text()
         driver = capture_driver(stack, browser_dir / "chromedriver", evidence / "chromedriver.log")
         browser = Chrome(driver, SimpleNamespace(chrome=str(browser_dir / "chrome"), chrome_arg=[]),
                          evidence, profile, netlog=False)
@@ -369,8 +378,8 @@ def install_inner(root):
         with (evidence / "ocean-before.log").open("wb") as log:
             process = subprocess.Popen([root / "bin/ocean-before"], cwd=root, stdout=log, stderr=log)
             try:
-                wait_listener(process, 18004)
-                with start([str(root / "bin/harbour-before"), str(HARBOUR_PORT)],
+                wait_listener(process, BASELINE_OCEAN)
+                with start([str(root / "bin/harbour-before"), str(harbour_port)],
                     evidence / "harbour-before.log", r"^LISTEN 127\.0\.0\.1:(\d+)$", cwd=root):
                     opened = open_captain(browser, origin, name)
                     berthed = browser.guest("""
@@ -380,7 +389,7 @@ def install_inner(root):
                           name: frame.captains.find(row => row.ship === frame.ship).name };
                     """)
                     assert berthed == {"ship": opened["ship"], "berth": 3, "name": name}, berthed
-                    refusal = subprocess.run([root / "bin/ocean", "--hirsel-install"], cwd=root,
+                    refusal = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0", "--hirsel-install"], cwd=root,
                                              capture_output=True, text=True, timeout=30)
                     (evidence / "install-refused.log").write_text(refusal.stderr)
                     assert refusal.returncode != 0 and re.search(r"lock|busy|writer", refusal.stderr, re.I), (
@@ -395,18 +404,34 @@ def install_inner(root):
                 process.wait()
         print("PASS 8026 captain and berth " + json.dumps(berthed), flush=True)
 
-        def recovered():
+        # The pinned Hirsel reads a newer Store format than the 8026 baseline wrote. An old
+        # Store is refused by name, never opened or rewritten; the deployment starts a fresh
+        # Store (DECISIONS: a Store format change redeploys on a fresh volume).
+        old_format = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0"], cwd=root,
+                                    capture_output=True, text=True, timeout=60)
+        (evidence / "old-format-refused.log").write_text(old_format.stderr)
+        assert old_format.returncode != 0 and "UnsupportedDescribeVersion" in old_format.stderr, (
+            "the candidate did not refuse the baseline's Store format")
+        print("PASS candidate refused the 8026 Store format by name", flush=True)
+        volume = root / "ocean-volume"
+        for entry in volume.iterdir():
+            if entry.name != "harbour-private":
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+        device = {}
+
+        def recovered(procs):
+            site.route(procs.ocean_address)
+            capture.edge.route_ocean(procs.ocean_address)
             opener = build_opener(NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
             public_entry(origin, opener)
-            issued = open_captain(browser, origin, None)
+            issued = open_captain(browser, origin, name)
             row = next(row for row in issued["captains"] if row["ship"] == issued["ship"])
-            ship = next(ship for ship in issued["fleet"] if ship["hull"]["id"] == issued["ship"])
-            found = {"ship": issued["ship"], "berth": ship["berth"], "name": row["name"]}
-            assert found == berthed, f"device recovered different ownership {found}"
-            print("PASS original captain and berth recovered " + json.dumps(found), flush=True)
+            assert row["name"] == name, f"fresh Store captain is named {row['name']}"
+            device.update(ship=issued["ship"], name=row["name"])
+            print("PASS device opened a captain on the fresh Store " + json.dumps(device), flush=True)
             browser.guest("await session.close(); sea.dispose()")
 
-        capture = Capture(root, stack, browser_dir / "chrome")
+        capture = Capture(root, stack, browser_dir / "chrome", harbour_port)
         owner = None
 
         def signed_in(account, view):
@@ -426,18 +451,18 @@ def install_inner(root):
             owner.go(origin + "/")
             browser.go(origin + "/")
             owner.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(view['name'])}")
-            browser.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(berthed['name'])}")
+            browser.wait_js(f"document.querySelector('#captain')?.textContent === {json.dumps(device['name'])}")
             assert all(client.evaluate("return window.__fleetSettings.quality") == "low"
                        for client in (owner, browser)), "capture check needs the low graphics setting"
             attached = account.session()
             assert attached["ship"] == view["ship"] and int(attached["generation"]) > 0
-            assert attached["ship"] != berthed["ship"], "Boat account reused the device's ship"
+            assert attached["ship"] != device["ship"], "Boat account reused the device's ship"
             print("PASS mock OAuth account opened a distinct captain through the watched Place",
                   flush=True)
 
         def pixels(account):
             initial = {"owner": watch_pixels(owner, "green"), "guest": watch_pixels(browser, "green")}
-            guest = Browser(origin, HARBOUR_PORT)
+            guest = Browser(origin, harbour_port)
             guest.cookies = {row["name"]: row["value"] for row in browser.call("GET", "/cookie")}
             own, controller = (client.session() for client in (account, guest))
             target = {name: own[name] for name in ("ship", "generation")}
@@ -485,22 +510,14 @@ def install_inner(root):
                 print(f"FAIL integrated desktop pixels or control: {error}", flush=True)
 
         lifecycle(root, started=recovered, signed_in=signed_in,
-                  capture=capture.command, pixels=check_pixels)
-        baseline = (evidence / "ocean-before.log").read_text()
+                  capture=capture.command, pixels=check_pixels, harbour_port=harbour_port)
         candidate = (evidence / "ocean.log").read_text()
-        before = re.findall(r"Ocean serving activation (\d+)", baseline)
         after = re.findall(r"Ocean serving activation (\d+)", candidate)
-        assert len(before) == 1 and len(after) >= 2, "Runner activation receipts missing"
-        assert int(after[0]) > int(before[0]) and len(set(after)) == 1, (before, after)
-        assert candidate.count("starting one standalone install") == 1
-        print(f"PASS one standalone install, activation {before[0]} -> {after[0]}, same-build reopen",
-              flush=True)
+        assert len(after) >= 2 and len(set(after)) == 1, ("same-build reopen changed activation", after)
+        print(f"PASS same-build reopen kept activation {after[0]}", flush=True)
         if pixel_error is not None:
             raise pixel_error
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "_install":
-        install_inner(Path(sys.argv[2]))
-    else:
-        main()
+    main()

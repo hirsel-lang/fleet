@@ -32,10 +32,14 @@ fn reason(problem: ocean.berths.Refusal) -> u8 {
 }
 
 pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Stderr, out: Stdout,
-    net: Net) -> Result[(), Exit] waits {
+    net: Net, argv: Args) -> Result[(), Exit] waits {
     let bad = Exit(status: 1)
     let keys = runner.client.entry_keys(code.describe(ocean.main.register)) ?=> |_| bad
-    let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address, keys: take keys,
+    let Some(text) = args.get(argv, 0) else {
+        return Error(bad)
+    }
+    let address = std.net.parse_addr(string.from(text)) ?=> |_| bad
+    let ports = ocean.bridge.Ports(address, keys: take keys,
         net, clock, tasks, random, errors)
     let token_a = std.file.read_bounded(config, "north.device", 8192) ?=> |_| bad
     let token_b = std.file.read_bounded(config, "south.device", 8192) ?=> |_| bad

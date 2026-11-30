@@ -25,6 +25,7 @@ pub type Service: send {
     clock: Clock,
     random: Random,
     errors: Stderr,
+    room: Addr,
     credential: runner.credential.Handle,
     calls: Receiver[Call],
 }
@@ -464,7 +465,7 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
             return Error(SlotsFull)
         }
         let dial = room.dial(service.tasks, service.net, service.clock, service.random,
-            runner.credential.shared(service.credential))
+            service.room, runner.credential.shared(service.credential))
         let room: runner.room_client.Room[Bytes] = runner.room_client.join(
             take dial) ?=> |problem| match problem {
             Connect(Protocol(1013)) => Close1013,

@@ -30,29 +30,27 @@ import urllib.request
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from workspace import gateway_fixture
+from workspace import dev_address, gateway_fixture, run_id
 
 ROOT = Path(__file__).resolve().parents[2]
 HIRSEL = os.environ.get("HIRSEL", "hirsel")
 BROWSER = Path.home() / ".local/share/hirsel-browser/current"
 EDGE_PORT = 8443
 ORIGIN = f"https://localhost:{EDGE_PORT}"
-OCEAN_WIRE = 18006
 KEY_A = 38
 X_KEY_A = KEY_A + 8  # The desk logs X keycodes, which are evdev codes plus 8.
 SAIL_CAP = 4
-CAPTURE_SLICE = "hirsel-8031.slice"
 DESK_RGB = {"red": [224, 32, 32], "green": [0, 192, 64], "blue": [32, 64, 255],
             "yellow": [255, 208, 0], "white": [255, 255, 255]}
 
 
-def harbour_command(package):
+def harbour_command(package, ocean, sfu):
     return [HIRSEL, "run", str(package), "--locked", "--entry", "hirsel.ai/fleet/harbour@1/main/trial",
             "--dir", "web", "--dir", ".local/captain/ocean-volume/harbour-private",
             "--grant", "Clock", "--grant", "Tasks", "--grant", "Random", "--grant", "Stdout",
             "--grant", "Stderr", "--grant",
-            "Net=Listen 127.0.0.1/32 1024-65535;Connect 127.0.0.1/32 18004-18005",
-            "--", "0", "0"]
+            "Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535",
+            "--", "0", "0", ocean, sfu]
 
 
 HARBOUR_READY = r"^LISTEN 127\.0\.0\.1:(\d+) TRIAL 127\.0\.0\.1:(\d+)$"
@@ -119,8 +117,12 @@ def own_process(proc, *names):
     return any(n.startswith(name) for n in names) if name else False
 
 
+def capture_slice_name():
+    return run_id() + ".slice"
+
+
 def capture_units():
-    rows = subprocess.check_output(["systemctl", "--user", "list-units", "hirsel-8031*",
+    rows = subprocess.check_output(["systemctl", "--user", "list-units", run_id() + "*",
                                     "--all", "--plain", "--no-legend"], text=True)
     return [row.split()[0] for row in rows.splitlines() if row.strip()]
 
@@ -128,33 +130,34 @@ def capture_units():
 @contextmanager
 def capture_slice():
     stale = []
+    run = re.escape(run_id())
     for unit in capture_units():
-        owned = re.fullmatch(r"hirsel-8031-(?:browsers|desktop|guest-[a-z]+)-(\d+)\.scope", unit)
+        owned = re.fullmatch(run + r"-(?:browsers|desktop|guest-[a-z]+)-(\d+)\.scope", unit)
         if owned is None:
-            owned = re.fullmatch(r"hirsel-8031-integrated-capture-(\d+)(?:-\d+)?\.scope", unit)
+            owned = re.fullmatch(run + r"-integrated-capture-(\d+)(?:-\d+)?\.scope", unit)
         if owned is not None:
             if Path(f"/proc/{owned[1]}").exists():
                 raise Failed(f"Another Fleet capture check owns {unit}")
             stale.append(unit)
     if stale:
         subprocess.run(["systemctl", "--user", "stop", *stale], check=True)
-    subprocess.run(["systemctl", "--user", "start", CAPTURE_SLICE], check=True)
+    subprocess.run(["systemctl", "--user", "start", capture_slice_name()], check=True)
     try:
-        subprocess.run(["systemctl", "--user", "set-property", "--runtime", CAPTURE_SLICE,
+        subprocess.run(["systemctl", "--user", "set-property", "--runtime", capture_slice_name(),
                         "CPUQuota=600%"], check=True)
         yield
     finally:
-        subprocess.run(["systemctl", "--user", "stop", CAPTURE_SLICE], check=True)
+        subprocess.run(["systemctl", "--user", "stop", capture_slice_name()], check=True)
         assert not capture_units(), "Fleet capture scopes remain after their check"
         print("PASS no Fleet capture scopes remain", flush=True)
 
 
 def capture_driver(stack, binary, log):
-    scope = f"hirsel-8031-browsers-{os.getpid()}.scope"
+    scope = f"{run_id()}-browsers-{os.getpid()}.scope"
     stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope],
                    check=False, capture_output=True)
     return stack.enter_context(service(
-        ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+        ["systemd-run", "--user", "--scope", "--quiet", f"--slice={capture_slice_name()}",
          f"--unit={scope}", "-p", "MemoryMax=12G", str(binary), "--port=0"], log,
         r"started successfully on port (\d+)", names=("chromedriver",)))[0]
 
@@ -208,11 +211,13 @@ def service(command, log, ready=None, *, cwd=ROOT, env=None, timeout=900, names=
 class Edge(threading.Thread):
     """The public TLS edge: /ocean/wire to the ocean Place, everything else to the harbour."""
 
-    def __init__(self, cert, key, harbour_port, bind="127.0.0.1", helper=None, observe=None):
+    def __init__(self, cert, key, harbour_port, ocean, bind="127.0.0.1", helper=None,
+                 observe=None):
         super().__init__(daemon=True)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(cert, key)
-        self.harbour = harbour_port
+        self.harbour = ("127.0.0.1", harbour_port)
+        self.route_ocean(ocean)
         # Stands in for the public helper route of the deployed harbour.
         self.helper = helper.read_bytes() if helper else None
         self.observe = observe
@@ -221,6 +226,10 @@ class Edge(threading.Thread):
         # When armed, the next guest reply that carries input events is lost in transit.
         self.drop_events = threading.Event()
         self.dropped = 0
+
+    def route_ocean(self, ocean):
+        host, port = ocean.rsplit(":", 1)
+        self.ocean = (host, int(port))
 
     def run(self):
         while not self.closed:
@@ -250,10 +259,10 @@ class Edge(threading.Thread):
                 client.close()
                 return
             if path == b"/ocean/wire":
-                port, line = OCEAN_WIRE, b" ".join((method, b"/hirsel", version))
+                target, line = self.ocean, b" ".join((method, b"/hirsel", version))
             else:
-                port = self.harbour
-            upstream = socket.create_connection(("127.0.0.1", port))
+                target = self.harbour
+            upstream = socket.create_connection(target)
             upstream.sendall(line + b"\r\n" + rest)
         except (OSError, ValueError, ssl.SSLError):
             raw.close()
@@ -571,6 +580,18 @@ def desk_events(path, since=0):
     return lines[since:], len(lines)
 
 
+def dev_stack(stack, evidence, env):
+    """Serve the ocean and SFU Places under hirsel dev; returns their public addresses."""
+    members = ("harbour/ocean", "harbour/sfu")
+    for member in members:
+        (ROOT / member / ".hirsel-dev/addresses.json").unlink(missing_ok=True)
+    stack.enter_context(service([HIRSEL, "dev", ".", "--member", members[0], "--member", members[1],
+                                 "--fresh"], evidence / "dev.log",
+                                r"hirsel dev harbour/sfu: (Activated)", env=env,
+                                names=("hirsel",)))
+    return tuple(dev_address(member) for member in members)
+
+
 def capture_suite(args, evidence):
     results = []
     deadline = time.monotonic() + args.wait_host
@@ -605,13 +626,12 @@ def capture_suite(args, evidence):
     env = dict(os.environ, PATH=str(Path(shutil.which(HIRSEL)).parent) + ":/usr/bin:/bin")
     with ExitStack() as stack:
         stack.enter_context(capture_slice())
-        stack.enter_context(service([HIRSEL, "dev", ".", "--member", "harbour/ocean", "--member", "harbour/sfu", "--fresh"], evidence / "dev.log",
-                                    r"hirsel dev harbour/sfu: (Activated)", env=env,
-                                    names=("hirsel",)))
-        ports = stack.enter_context(service(harbour_command(gateway_fixture(work / "fixture", capture=True)),
+        ocean, sfu = dev_stack(stack, evidence, env)
+        ports = stack.enter_context(service(harbour_command(gateway_fixture(work / "fixture", capture=True),
+                                                            ocean, sfu),
                                             evidence / "harbour.log", HARBOUR_READY, env=env,
                                             names=("hirsel", "program")))
-        edge = Edge(cert, key, int(ports[0]))
+        edge = Edge(cert, key, int(ports[0]), ocean)
         edge.start()
         stack.callback(edge.close)
         fixture = Fixture(int(ports[1]))
@@ -646,9 +666,9 @@ def capture_suite(args, evidence):
         members = {name: member(fixture, captains[name]["device"], sessions[name])
                    for name in browsers}
 
-        guest_scope = f"hirsel-8031-desktop-{os.getpid()}.scope"
+        guest_scope = f"{run_id()}-desktop-{os.getpid()}.scope"
         helper = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+            ["systemd-run", "--user", "--scope", "--quiet", f"--slice={capture_slice_name()}",
              f"--unit={guest_scope}",
              sys.executable, str(ROOT / "web/guest/desktop.py"), ORIGIN, "--display", display,
              "--chrome", str(args.chrome), "--ca", str(ca)], capture_output=True, text=True,
@@ -912,11 +932,11 @@ def guest_desktop(stack, work, evidence, name, color, args, ca):
     painter = os.open(fifo, os.O_WRONLY)
     stack.callback(os.close, painter)
     os.write(painter, color.encode() + b"\n")
-    scope = f"hirsel-8031-guest-{name}-{os.getpid()}.scope"
+    scope = f"{run_id()}-guest-{name}-{os.getpid()}.scope"
     stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope],
                    check=False, capture_output=True)
     helper = subprocess.run(
-        ["systemd-run", "--user", "--scope", "--quiet", f"--slice={CAPTURE_SLICE}",
+        ["systemd-run", "--user", "--scope", "--quiet", f"--slice={capture_slice_name()}",
          f"--unit={scope}",
          "-p", "CPUQuota=200%", "-p", "MemoryMax=2G", sys.executable, str(ROOT / "web/guest/desktop.py"),
          ORIGIN, "--display", display, "--chrome", str(args.chrome), "--ca", str(ca)],

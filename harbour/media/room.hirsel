@@ -9,10 +9,6 @@ pub const CONNECTIONS: u32 = 18
 
 pub const PEERS: u32 = CONNECTIONS + 1
 
-pub fn address() -> Addr {
-    Addr(ip: V4(0x7f000001u32), port: 18005)
-}
-
 pub fn gateway(caller: runner.Caller) -> bool {
     caller.issuer == 3 && caller.subject == b"fleet.gateway"
 }
@@ -52,12 +48,12 @@ pub fn mint(seed: Arc[Keys], tables: (), env: ()) -> Result[Arc[Keys], Capacity]
     Ok(arc.share(seed))
 }
 
-pub fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random,
+pub fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
     take credential: runner.credential.Credential) -> runner.room_client.Dial {
     let mut arg: Bytes = list.new()
     std.codec.put_u32(0, mut arg)
     runner.room_client.Dial(tasks, budget: runner.client.worker_cost(SocketWorkers), net,
-        address: address(), clock, random, keys: result.unwrap(runner.client.entry_keys(
+        address, clock, random, keys: result.unwrap(runner.client.entry_keys(
         code.describe(register))), credential: take credential, socket: std.wsock.defaults(
         std.http_origin.native_origin()), entry: 0, arg: take arg, within_ms: 3000, idle_ms: 10000)
 }

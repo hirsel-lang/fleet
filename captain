@@ -20,7 +20,7 @@ case "${1:-}" in
         exec "${FLEET_HIRSEL_PREFIX:?set FLEET_HIRSEL_PREFIX to the pinned toolchain}/hirsel" \
             run launcher --locked --entry hirsel.ai/fleet/captain@1/up/main \
             --dir . --grant "Exec=$policy $profiles" \
-            --grant "$env_grant" \
+            --grant "$env_grant" --grant 'Net=Listen 127.0.0.1/32 1-65535' \
             --grant Clock --grant Process --grant Tasks --grant Stdout --grant Stderr -- "$PWD" "$@"
         ;;
     *) echo 'usage: captain up --local | captain up --fly' >&2; exit 2 ;;

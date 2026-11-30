@@ -54,36 +54,50 @@ fn mount_routes(mut routes: std.router.Builder[Harbour]) {
     }
 }
 
-// argv: [port] [--boat-mock https://localhost:N]. The mock's root certificate
-// is private_dir/boat-mock.pem; without the flag Harbour talks only to boat.dev.
-fn listen_port(argv: Args) -> Result[(u16, Option[String]), Exit] {
-    let n = args.len(argv)
-    if n != 0 && n != 1 && n != 3 {
+pub type Peers {
+    ocean: Addr,
+    sfu: Addr,
+}
+
+// The ocean and SFU loopback addresses, as hirsel dev or the deployment hands them over.
+pub fn peer_addresses(argv: Args, at: u64) -> Result[Peers, Exit] {
+    let (Some(ocean), Some(sfu)) = (args.get(argv, at), args.get(argv, at + 1)) else {
         return Error(Exit(status: 2))
     }
-    let port = match args.get(argv, 0) {
-        None => 8082u16,
-        Some(port) => {
-            let parsed: Result[u16, ParseError] = int.parse(port)
-            parsed ?=> |_| Exit(status: 2)
-        },
+    Ok(Peers(ocean: std.net.parse_addr(string.from(ocean)) ?=> |_| Exit(status: 2),
+        sfu: std.net.parse_addr(string.from(sfu)) ?=> |_| Exit(status: 2)))
+}
+
+// argv: PORT OCEAN SFU [--boat-mock https://localhost:N]. PORT 0 takes the listener
+// hirsel dev hands over, or any free loopback port. The mock's root certificate is
+// private_dir/boat-mock.pem; without the flag Harbour talks only to boat.dev.
+fn listen_port(argv: Args) -> Result[(u16, Peers, Option[String]), Exit] {
+    let n = args.len(argv)
+    if n != 3 && n != 5 {
+        return Error(Exit(status: 2))
     }
-    if n == 3 {
-        if args.get(argv, 1) != Some("--boat-mock") {
+    let Some(text) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let parsed: Result[u16, ParseError] = int.parse(text)
+    let port = parsed ?=> |_| Exit(status: 2)
+    let peers = peer_addresses(argv, 1)?
+    if n == 5 {
+        if args.get(argv, 3) != Some("--boat-mock") {
             return Error(Exit(status: 2))
         }
-        let Some(mock) = args.get(argv, 2) else {
+        let Some(mock) = args.get(argv, 4) else {
             return Error(Exit(status: 2))
         }
-        return Ok((port, Some(string.from(mock))))
+        return Ok((port, peers, Some(string.from(mock))))
     }
-    Ok((port, None))
+    Ok((port, peers, None))
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
     private_dir: Dir, errors: Stderr, vars: Env, client_secret: Secret, wrapping_key: Secret) ->
     Result[(), Exit] waits {
-    let (port, mock_origin) = listen_port(argv)?
+    let (port, peers, mock_origin) = listen_port(argv)?
     let mock: Option[(String, Bytes)] = match take mock_origin {
         Some(take origin) => {
             let pem = std.file.read_bounded(private_dir, "boat-mock.pem", 8192) ?=> |_| Exit(
@@ -114,7 +128,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         Error(_) => None,
     }
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
+    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port),
         128))
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
@@ -134,7 +148,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         Harbour(web_files: arc.share(web_files), browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
-        take routing, make, private_dir, address.port, take boat, take helper)
+        take routing, make, private_dir, address.port, peers, take boat, take helper)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }

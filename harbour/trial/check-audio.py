@@ -2,27 +2,14 @@
 moored crossfade, saved settings, the berth bell and wind gain."""
 import argparse
 import json
-import subprocess
-import sys
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 from browser import Chrome, start
-from room_browser import NEXT_FRAME, edge
-
-
-@contextmanager
-def ocean(args):
-    with subprocess.Popen([args.ocean], cwd=args.ocean_dir) as process:
-        try:
-            yield
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            process.wait()
+from room_browser import NEXT_FRAME, closed_port, edge, ocean
 
 
 SETUP = NEXT_FRAME + """
@@ -87,11 +74,16 @@ def check(args):
                                            r"started successfully on port (\d+)"))
         origin = args.origin
         if origin is None:
-            port = stack.enter_context(start([args.harbour, "0"], args.evidence / "harbour.log",
-                                             r"^LISTEN 127\.0\.0\.1:(\d+)$"))
-            origin = stack.enter_context(edge(port))
+            site_port = closed_port()
+            origin = f"http://localhost:{site_port}"
             (args.ocean_dir / "ocean-config/origin").write_text(origin)
-            stack.enter_context(ocean(args))
+            ocean_port = stack.enter_context(ocean(args.ocean, args.ocean_dir,
+                                                   args.evidence / "ocean.log"))
+            wire = f"127.0.0.1:{ocean_port}"
+            port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}"],
+                                             args.evidence / "harbour.log",
+                                             r"^LISTEN 127\.0\.0\.1:(\d+)$"))
+            stack.enter_context(edge(port, wire, site_port))
         chrome = Chrome(driver, args, path, path / "profile")
         stack.callback(chrome.quit)
         chrome.go(origin + "/blank.html")

@@ -7,8 +7,9 @@ type Keys: shareable + send {
     origin: String,
 }
 
-pub type Grant: send = Binding(Arc[Keys], Clock, Sender[std.stream_watch.Probe]) | Requests(Sender[
-    peers.Request])
+pub type Grant: send = Binding(Arc[Keys], Clock, berths.Tables) | Requests(Sender[peers.Request])
+
+type Seed: send = Keyed(Arc[Keys], Clock) | Calls(Sender[peers.Request])
 
 // The gateway signs short-lived Place credentials; the Place holds only the public key.
 pub const PLACE_ISSUER: String = "fleet.gateway"
@@ -32,8 +33,6 @@ pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[()
     runner.granted(mut entries, code.describe(access), 65536, runner.DEFAULT_STEPS)?
     // Native Room clients use the ocean's established slot order.
     runner.transact_recovered(mut entries, code.describe(accounts.change), 65536,
-        runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut entries, code.describe(accounts.session_current), 65536,
         runner.DEFAULT_STEPS)
 }
 
@@ -77,10 +76,10 @@ pub fn access(grant: Grant, caller: runner.Caller, take request: peers.Access) -
     }
 }
 
-fn mint(grant: Grant, tables: berths.Tables, input: ()) -> Result[Grant, Capacity] {
-    match view grant {
-        Binding(key, clock, probe) => Ok(Binding(arc.share(key), clock, channel.sender(probe))),
-        Requests(to) => Ok(Requests(channel.sender(to))),
+fn mint(seed: Seed, tables: berths.Tables, input: ()) -> Result[Grant, Capacity] {
+    match view seed {
+        Keyed(key, clock) => Ok(Binding(arc.share(key), clock, clone(tables))),
+        Calls(to) => Ok(Requests(channel.sender(to))),
     }
 }
 
@@ -89,7 +88,7 @@ pub fn replay() -> runner.ReplayEntry[Grant, berths.Tables] {
 }
 
 type Host: send {
-    place: runner.PlaceConfig[Grant, berths.Tables, Grant],
+    place: runner.PlaceConfig[Grant, berths.Tables, Seed],
     stop: Receiver[()],
     errors: Stderr,
     status: Latest[runner.Status],
@@ -105,18 +104,30 @@ fn run_host(take job: Host) -> Result[runner.Ended, runner.StartError] waits {
 type ActivationReport: send {
     phases: Receiver[Receiver[runner.Phase]],
     status: Latest[runner.Status],
+    listening: Sender[Addr],
     errors: Stderr,
 }
 
+// Runner reports the bound address before Ready; the ocean's own clients dial it.
 fn report_activation(take report: ActivationReport) waits {
     if let Ok(take phases) = channel.receive(report.phases) {
         while let Ok(phase) = channel.receive(phases) {
-            if let Ready = phase {
-                let mut line = string.from("Ocean serving activation ")
-                string.push_u64(mut line, latest.read(report.status).activation)
-                string.push(mut line, "\n")
-                let _ = stderr.write(report.errors, line)
-                return
+            match phase {
+                Starting(Listening(address)) => {
+                    let mut line = string.from("Ocean listening ")
+                    string.push(mut line, ocean_route.address_text(address))
+                    string.push(mut line, "\n")
+                    let _ = stderr.write(report.errors, line)
+                    let _ = channel.send(report.listening, address)
+                },
+                Ready => {
+                    let mut line = string.from("Ocean serving activation ")
+                    string.push_u64(mut line, latest.read(report.status).activation)
+                    string.push(mut line, "\n")
+                    let _ = stderr.write(report.errors, line)
+                    return
+                },
+                _ => {},
             }
         }
     }
@@ -142,6 +153,13 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
     runner.main(args, process, errors, tasks, clock, code.describe(register), code.describe(
         berths.schema), scoped fn(take stop: Receiver[()]) -> Result[runner.Ended,
         runner.MainError] waits {
+        let listen = match ocean_route.listen(args) {
+            Ok(address) => address,
+            Error(e) => {
+                let _ = stderr.write(errors, "ocean: --listen ADDR is required\n")
+                return Error(Usage(e))
+            },
+        }
         let token = std.file.read_bounded(config, "world.token", 32) ?=> |_| Usage(Exit(status: 64))
         let gateway = std.file.read_bounded(config, "gateway.token", 32) ?=> |_| Usage(Exit(
             status: 64))
@@ -164,29 +182,17 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             Some(clone(seed))
         }))
         let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
-        let (probe_to, probe_from): (Sender[std.stream_watch.Probe], Receiver[
-            std.stream_watch.Probe]) = channel.new(32)
-        let (event_to, events): (Sender[SessionEvent], Receiver[SessionEvent]) = channel.new(64)
-        let (check_to, check_from): (Sender[Bytes], Receiver[Bytes]) = channel.new(64)
-        let forward = task.spawn(tasks, bytes 65536, Forward(calls: take probe_from,
-            events: channel.sender(event_to)), forward_probes)
-        let checker = task.spawn(tasks, bytes 16777216, SessionChecks(ports: bridge.Ports(
-            address: ocean_route.resolve().address, keys: result.unwrap(runner.client.entry_keys(
-            code.describe(register))), net, clock, tasks, random, errors), token: clone(gateway),
-            keys: take check_from, events: take event_to), check_sessions)
-        let cache = task.spawn(tasks, bytes 1048576, SessionCache(clock, events: take events,
-            checks: take check_to), serve_sessions)
-        let binding = runner.Mint(seed: Binding(arc.new(Keys(world: take token,
-            gateway: take gateway, place: take place_key, origin: take audience)), clock,
-            take probe_to), mint: mint, mint_bytes: 65536, mint_steps: runner.DEFAULT_STEPS)
-        let opens = runner.Mint(seed: Requests(take to), mint: mint, mint_bytes: 65536,
+        let binding = runner.Mint(seed: Keyed(arc.new(Keys(world: take token,
+            gateway: take gateway, place: take place_key, origin: take audience)), clock),
+            mint: mint, mint_bytes: 65536, mint_steps: runner.DEFAULT_STEPS)
+        let opens = runner.Mint(seed: Calls(take to), mint: mint, mint_bytes: 65536,
             mint_steps: runner.DEFAULT_STEPS)
         let mut allowed = runner.triggers.empty_entries()
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
             code.describe(open)))))
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
             code.describe(access)))))
-        let grants: runner.Grants[Grant, berths.Tables, Grant] = runner.Grants(attempt: None,
+        let grants: runner.Grants[Grant, berths.Tables, Seed] = runner.Grants(attempt: None,
             call: Some(runner.CallMint(mint: take opens, entries: take allowed)), claim: None,
             bind: Some(take binding))
         let mut wire = runner.wire_defaults(65536, take policy)
@@ -196,66 +202,81 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 32, 12, 2, 128))
         let mut storage = store.default_settings()
         storage.resident_limit = Some(16777216)
-        let place = runner.PlaceConfig(backing: runner.disk_backing(directory), sizes: take storage,
+        let place = runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory), sizes: take storage,
             selection: runner.launch_selection(args) ?=> Usage, place: code.describe(register),
             n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(berths.schema),
             session: take wire, max_sessions: 32, proxies: list.new(), publisher_bytes: Some(
-            8388608), listen: Tcp(ocean_route.resolve().address), net, tasks, clock, random,
+            8388608), listen: Tcp(listen), net, tasks, clock, random,
             stop: runner.Stop(lag_ms: 0, grace_ms: 1000), wire: Some(runner.watched_wire(
-            code.describe(verify), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants),
+            code.describe(verify), code.describe(live), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants),
             triggers: None, idle: None)
-        let env = peers.Environment(address: ocean_route.resolve().address, keys: result.unwrap(
-            runner.client.entry_keys(code.describe(register))), credential: take credential, net,
-            clock, random, tasks, errors)
-        let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
-        let world = task.spawn(tasks, bytes 134217728, peers.Job(env: take env,
-            requests: take requests, stop: take stop, drained: take drain, seed: 8004,
-            cap: match std.file.read_string_bounded(config, "ocean-cap", 16) {
+        let cap: u64 = match std.file.read_string_bounded(config, "ocean-cap", 16) {
             Ok(n) => int.parse(std.string.trim_ascii(n)) ?=> |_| Usage(Exit(status: 64)),
             Error(_) => ocean_route.CAPACITY,
-        }), peers.run)
+        }
+        let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let grant = runner.operate_task_bytes(place) ?=> Start
         let status = result.unwrap(runner.status_root())
         let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
             channel.new(1)
+        let (listening, listened): (Sender[Addr], Receiver[Addr]) = channel.new(1)
         let reporter = task.spawn(tasks, bytes 8192, ActivationReport(phases: take phases,
-            status: latest.handle(status), errors), report_activation)
+            status: latest.handle(status), listening: take listening, errors), report_activation)
         let host = task.spawn(tasks, bytes grant, Host(place: take place, stop: take drained,
             errors, status, watch: take watch), run_host)
+        let keys = result.unwrap(runner.client.entry_keys(code.describe(register)))
+        let world = match channel.receive(listened) {
+            Ok(address) => Some(task.spawn(tasks, bytes 134217728, peers.Job(
+                env: peers.Environment(address, keys: take keys, credential: take credential,
+                net, clock, random, tasks, errors), requests: take requests, stop: take stop,
+                drained: take drain, seed: 8004, cap), peers.run)),
+            Error(_) => None,
+        }
         let ended = result.unwrap(task.join(take host))
-        let _ = task.cancel_join(take world)
-        let _ = std.task.cancel_join(take forward)
-        let _ = std.task.cancel_join(take cache)
-        let _ = std.task.cancel_join(take checker)
+        if let Some(take running) = take world {
+            let _ = task.cancel_join(take running)
+        }
         let _ = std.task.cancel_join(take source)
         let _ = task.join(take reporter)
         Ok(ended ?=> |problem| start_error(errors, take problem))
     })
 }
 
-fn verify(grant: Grant, credential: Bytes) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
-    let Binding(key, clock, monitor) = view grant else {
+// Each bind names a key the Place's bind reader checks against the newest
+// committed Snapshot at every release. The Place's own tokens and devices are
+// not revocable, so their key is STATIC; a captain's key is its session.
+const STATIC: u8 = 0
+
+const SESSION: u8 = 1
+
+fn verify(grant: Grant, credential: Bytes) -> Result[runner.WatchedCaller, runner.BindRefusal] {
+    let Binding(key, clock, _) = view grant else {
         return Error(Rejected)
     }
     if let Some(caller) = berths.device(credential) {
-        return Ok(runner.LiveBinding(binding: runner.BoundCaller(caller: take caller,
-            expires_at_ms: None), guard: None))
+        return Ok(static_caller(take caller))
     }
     let subject = if std.hmac.equal(credential, key.world) {
         b"fleet.world"
     } else if std.hmac.equal(credential, key.gateway) {
         b"fleet.gateway"
     } else {
-        return captain_credential(key, clock, monitor, credential)
+        return captain_credential(key, clock, credential)
     }
-    Ok(runner.LiveBinding(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
-        subject: take subject), expires_at_ms: None), guard: None))
+    Ok(static_caller(store.Caller(issuer: 2, subject: take subject)))
 }
 
-// The signed token gives a session ID and claimed subject. The live guard
-// checks the committed session and disconnect fence, including on existing connections.
-fn captain_credential(key: Keys, c: Clock, monitor: Sender[std.stream_watch.Probe],
-    credential: Bytes) -> Result[runner.LiveBinding, runner.BindRefusal] waits {
+fn static_caller(take caller: store.Caller) -> runner.WatchedCaller {
+    let mut key: Bytes = list.new()
+    list.push(mut key, STATIC)
+    runner.WatchedCaller(binding: runner.BoundCaller(caller: take caller, expires_at_ms: None),
+        key: take key)
+}
+
+// The signed token gives a session ID and claimed subject; `live` checks the
+// committed session and its disconnect fence.
+fn captain_credential(key: Keys, c: Clock, credential: Bytes) -> Result[runner.WatchedCaller,
+    runner.BindRefusal] {
     let public = std.jwt.ed25519_key(clone(key.place)) ?=> |_| Rejected
     let verifier = auth.scoped_credential(take public, EdDsa, place_scope(key.origin))
     let session = (code.callable(verifier.bind))(verifier.verifier, credential, host.wall_ms(c))?
@@ -265,214 +286,32 @@ fn captain_credential(key: Keys, c: Clock, monitor: Sender[std.stream_watch.Prob
     runner.check_subject_length(list.len(session.subject))?
     let format: std.codec.Codec[(String, Bytes)] = std.codec.of()
     let mut raw: Bytes = list.new()
+    list.push(mut raw, SESSION)
     std.codec.encode(format, (clone(session.id), clone(session.subject)),
         mut raw) ?=> |_| Unavailable
-    // A new connection waits for its first committed check. The 100 ms idle
-    // probe bound applies once that check is cached.
-    let (reply, answer): (Sender[bool], Receiver[bool]) = channel.new(1)
-    if let Error(_) = channel.try_send(monitor, std.stream_watch.Probe(key: arc.new(clone(raw)),
-        reply: take reply)) {
-        return Error(Unavailable)
+    Ok(runner.WatchedCaller(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
+        subject: clone(session.subject)), expires_at_ms: Some(session.expires_at_ms)), key: take raw))
+}
+
+// A fault here would stop the Place's bind reader and close every guarded
+// connection, so every malformed key and missing row answers false.
+fn live(grant: Grant, reader: store.Reader, snap: store.Snapshot, key: Bytes) -> bool waits {
+    let Binding(_, clock, tables) = view grant else {
+        return false
     }
-    match channel.receive_until(answer, At(c, clock.deadline_after_ms(host.mono_ns(c),
-        SESSION_BIND_MS))) {
-        Ok(true) => (),
-        Ok(false) => return Error(Rejected),
-        Error(_) => return Error(Unavailable),
+    let Some(kind) = list.get(key, 0) else {
+        return false
     }
-    let guard = Some(std.stream_watch.release_guard(monitor, take raw))
-    Ok(runner.LiveBinding(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
-        subject: clone(session.subject)), expires_at_ms: Some(session.expires_at_ms)),
-        guard: take guard))
-}
-
-// A guarded connection is reprobed at most 100 ms apart and fails closed when
-// a probe gets no answer in that time (std.stream_watch). A Runner call cannot
-// meet that bound under load, so probes are answered from the last committed
-// check while a separate task keeps rechecking. A revocation is seen within
-// one refresh and its call. A session whose checks stop answering fails closed
-// SESSION_FRESH_MS after its last confirmation.
-const SESSION_REFRESH_NS: u64 = 250000000
-
-const SESSION_FRESH_NS: u64 = 2000000000
-
-const SESSION_IDLE_NS: u64 = 10000000000
-
-const SESSION_SWEEP_NS: u64 = 1000000000
-
-const SESSION_CALL_MS: u32 = 1000
-
-const SESSION_BIND_MS: u64 = 3000
-
-type Checked: send = Current | Ended | Unknown
-
-type SessionEvent: send = Asked(std.stream_watch.Probe) | Answered(Bytes, Checked)
-
-type Session: send {
-    live: bool,
-    known: bool,
-    checked_ns: u64,
-    asked_ns: u64,
-    checking: bool,
-}
-
-type Forward: send {
-    calls: Receiver[std.stream_watch.Probe],
-    events: Sender[SessionEvent],
-}
-
-fn forward_probes(take job: Forward) waits {
-    let Forward(calls: take calls, events: take events) = take job
-    while let Ok(take probe) = channel.receive(calls) {
-        if let Error(_) = channel.send(events, Asked(take probe)) {
-            return
-        }
-    }
-}
-
-type SessionCache: send {
-    clock: Clock,
-    events: Receiver[SessionEvent],
-    checks: Sender[Bytes],
-}
-
-fn serve_sessions(take job: SessionCache) waits {
-    let SessionCache(clock: c, events: take events, checks: take checks) = take job
-    let mut sessions: Map[Bytes, Session] = map.new()
-    let mut waiting: List[(Bytes, Sender[bool])] = list.new()
-    let mut swept = host.mono_ns(c)
-    while let Ok(take event) = channel.receive(events) {
-        let now = host.mono_ns(c)
-        match take event {
-            Asked(take probe) => {
-                let std.stream_watch.Probe(key: shared, reply: take reply) = take probe
-                let key = std.http.copy_bytes(shared)
-                if !map.contains(sessions, key) {
-                    map.insert(mut sessions, clone(key), Session(live: false, known: false,
-                        checked_ns: 0, asked_ns: now, checking: false))
-                }
-                let (answer, wanted) = option.unwrap(map.update(mut sessions, key, scoped fn(
-                    mut s: Session) -> (Option[bool], bool) {
-                    s.asked_ns = now
-                    let fresh = s.known && now - s.checked_ns <= SESSION_FRESH_NS
-                    let wanted = !s.checking && (!fresh || now - s.checked_ns >= SESSION_REFRESH_NS)
-                    if fresh {
-                        (Some(s.live), wanted)
-                    } else {
-                        (None, wanted)
-                    }
-                }))
-                if wanted {
-                    if let Ok(_) = channel.try_send(checks, clone(key)) {
-                        let _ = map.update(mut sessions, key, scoped fn(mut s: Session) {
-                            s.checking = true
-                        })
-                    }
-                }
-                match answer {
-                    Some(live) => {
-                        let _ = channel.try_send(reply, live)
-                    },
-                    None => list.push(mut waiting, (take key, take reply)),
-                }
-            },
-            Answered(take key, checked) => {
-                let live = match checked {
-                    Current => true,
-                    _ => false,
-                }
-                let _ = map.update(mut sessions, key, scoped fn(mut s: Session) {
-                    s.checking = false
-                    if let Unknown = checked {} else {
-                        s.live = live
-                        s.known = true
-                        s.checked_ns = now
-                    }
-                })
-                let pending = replace(mut waiting, list.new())
-                for take (asked, reply) in take pending {
-                    if asked == key {
-                        let _ = channel.try_send(reply, live)
-                    } else {
-                        list.push(mut waiting, (take asked, take reply))
-                    }
-                }
-            },
-        }
-        if now - swept >= SESSION_SWEEP_NS {
-            swept = now
-            let mut idle: List[Bytes] = list.new()
-            for (key, s) in sessions {
-                if !s.checking && now - s.asked_ns > SESSION_IDLE_NS {
-                    list.push(mut idle, clone(key))
-                }
+    match kind {
+        0 => list.len(key) == 1,
+        1 => {
+            let format: std.codec.Codec[(String, Bytes)] = std.codec.of()
+            let Ok((take id, take subject)) = std.codec.decode(format, list.slice(key, 1,
+                list.len(key))) else {
+                return false
             }
-            for key in idle {
-                let _ = map.remove(mut sessions, key)
-            }
-        }
-    }
-}
-
-type SessionChecks: send {
-    ports: bridge.Ports,
-    token: Bytes,
-    keys: Receiver[Bytes],
-    events: Sender[SessionEvent],
-}
-
-fn check_sessions(take job: SessionChecks) waits {
-    let SessionChecks(ports: take ports, token: take token, keys: take keys, events: take events) =
-        take job
-    let (take credential, take source) = result.unwrap(runner.credential.source(ports.tasks,
-        runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
-        Some(clone(seed))
-    }))
-    let format: std.codec.Codec[(String, Bytes)] = std.codec.of()
-    let entry = runner.client.unrecovered_entry(code.describe(accounts.session_current))
-    let mut active: Option[runner.client.Client] = None
-    while let Ok(take key) = channel.receive(keys) {
-        let checked = match std.codec.decode(format, key) {
-            Error(_) => Ended,
-            Ok((take id, take subject)) => match replace(mut active, None) {
-                Some(take client) => call_session(mut active, take client, entry, take id,
-                    take subject),
-                None => match runner.client.client_at(ports.tasks, runner.client.worker_cost(
-                    SocketWorkers), ports.net, ports.clock, ports.random, ports.keys,
-                    std.wsock.defaults(std.http_origin.native_origin()), ports.address,
-                    ocean_route.authority(), runner.credential.shared(credential), None, 1000) {
-                    Ok(take client) => call_session(mut active, take client, entry, take id,
-                        take subject),
-                    Error(_) => Unknown,
-                },
-            },
-        }
-        if let Error(_) = channel.send(events, Answered(take key, checked)) {
-            break
-        }
-    }
-    if let Some(take link) = take active {
-        runner.client.close(take link)
-    }
-    let _ = std.task.cancel_join(take source)
-}
-
-fn call_session(mut active: Option[runner.client.Client], take client: runner.client.Client,
-    entry: runner.client.Callee[(String, Bytes), Result[bool, accounts.Fault]], take id: String,
-    take subject: Bytes) -> Checked waits {
-    let mut link = take client
-    match runner.client.call(mut link, entry, (take id, take subject), SESSION_CALL_MS) {
-        Ok(result) => {
-            active = Some(take link)
-            match view result.answer {
-                Returned(Ok(true)) => Current,
-                Returned(Ok(false)) => Ended,
-                _ => Unknown,
-            }
+            accounts.session_live(reader, snap, tables, id, subject, host.wall_ms(clock))
         },
-        Error(_) => {
-            runner.client.close(take link)
-            Unknown
-        },
+        _ => false,
     }
 }

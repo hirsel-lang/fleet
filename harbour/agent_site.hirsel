@@ -16,7 +16,7 @@ fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Respo
 
 fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
     random: Random, errors: Stderr, take cfg: std.http.Config, take routing: std.router.Router[
-    Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, port: u16,
+    Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, port: u16, peers: Peers,
     take boat: BoatConfig, take helper: Option[String]) -> Result[(), std.http.ServeError] waits {
     let mut loopback = string.from("http://127.0.0.1:")
     string.push_u64(mut loopback, int.widen(port))
@@ -38,7 +38,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         3600000))
     let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
         16)
-    let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
+    let ports = ocean.bridge.Ports(address: peers.ocean,
         keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))), net,
         clock, tasks, random, errors)
     let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
@@ -58,12 +58,13 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 credential: runner.credential.shared(credential), requests: take receive),
                 ocean.agents.serve)
             let media = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
-                random, errors, credential: take credential, calls: take media_calls),
+                random, errors, room: peers.sfu, credential: take credential,
+                calls: take media_calls),
                 media.seats.serve)
             let (ledger_to, ledger_calls): (Sender[LedgerCall], Receiver[LedgerCall]) = channel.new(
                 32)
             let ledger_task = task.spawn(tasks, bytes 16777216, LedgerTask(
-                ports: ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
+                ports: ocean.bridge.Ports(address: peers.ocean,
                 keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))),
                 net, clock, tasks, random, errors), token: take gateway_seed,
                 calls: take ledger_calls), serve_ledger)

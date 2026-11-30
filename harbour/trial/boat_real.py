@@ -30,13 +30,16 @@ import boat_media as m
 
 KEY = "/home/sam/.config/hirsel/boat-fleet.key"
 PUBLIC_IP = os.environ.get("FLEET_PUBLIC_IP", "188.40.230.165")
-INGRESS = ("8443/tcp", "17810/udp", "13478/tcp", "13478/udp")
+
 VM_CA = "/tmp/fleet-ca.pem"
 NET = ("Net=Resolve boat.dev;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;"
        "Tls boat.dev 443-443 System")
-# The root dev SFU's loopback addresses, matched across the formatter's line breaks.
-SFU_LOCAL = re.compile(r'Literal\(\s*"http://localhost:8080"\),\s*Literal\(\s*"127\.0\.0\.1"\),'
-                       r'\s*Literal\(\s*"127\.0\.0\.1"\),\s*Literal\(\s*"127\.0\.0\.1"\)')
+MEDIA_PORT, TURN_PORT = 17810, 13478
+INGRESS = ("8443/tcp", f"{MEDIA_PORT}/udp", f"{TURN_PORT}/tcp", f"{TURN_PORT}/udp")
+# The root dev SFU's bind, advertise, TURN/TCP and port arguments, matched across the
+# formatter's line breaks.
+SFU_LOCAL = re.compile(r'Literal\(\s*"127\.0\.0\.1"\),\s*Literal\(\s*"127\.0\.0\.1"\),'
+                       r'\s*Literal\(\s*"127\.0\.0\.1"\),\s*Literal\(\s*"0"\),\s*Literal\(\s*"0"\)')
 
 
 class Boat:
@@ -151,16 +154,16 @@ def run(args, evidence):
         stack.enter_context(m.capture_slice())
         # The SFU must advertise the public address for an off-host publisher.
         manifest.write_text(SFU_LOCAL.sub(
-            f'Literal("http://localhost:8080"), Literal("0.0.0.0"), Literal("{PUBLIC_IP}"), '
-            'Literal("0.0.0.0")', original, count=1))
+            f'Literal("0.0.0.0"), Literal("{PUBLIC_IP}"), Literal("0.0.0.0"), '
+            f'Literal("{MEDIA_PORT}"), Literal("{TURN_PORT}")', original, count=1))
         stack.callback(manifest.write_text, original)
-        stack.enter_context(m.service([m.HIRSEL, "dev", ".", "--member", "harbour/ocean", "--member", "harbour/sfu", "--fresh"], evidence / "dev.log",
-                                      r"hirsel dev harbour/sfu: (Activated)", env=env,
-                                      names=("hirsel",)))
-        ports = stack.enter_context(m.service(m.harbour_command(m.gateway_fixture(work / "fixture", capture=True)),
+        ocean, sfu = m.dev_stack(stack, evidence, env)
+        ports = stack.enter_context(m.service(m.harbour_command(m.gateway_fixture(work / "fixture", capture=True),
+                                                                ocean, sfu),
                                               evidence / "harbour.log", m.HARBOUR_READY, env=env,
                                               names=("hirsel", "program")))
-        edge = m.Edge(cert, key, int(ports[0]), bind="0.0.0.0", helper=m.ROOT / "web/guest/desktop.py")
+        edge = m.Edge(cert, key, int(ports[0]), ocean, bind="0.0.0.0",
+                      helper=m.ROOT / "web/guest/desktop.py")
         edge.start()
         stack.callback(edge.close)
         fixture = m.Fixture(int(ports[1]))

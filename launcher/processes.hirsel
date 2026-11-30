@@ -88,24 +88,6 @@ fn watch_stop(take watch: Stop) waits {
     let _ = channel.try_send(sender, ())
 }
 
-fn first(ctx: Context, mut children: List[Child], stop: Receiver[()]) -> Result[(), Error] waits {
-    loop {
-        if let Ok(()) = channel.try_receive(stop) {
-            return Error(Interrupted)
-        }
-        let mut i = 0u64
-        while i < list.len(children) {
-            let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), 25)
-            match std.process.wait(mut children[i].proc, At(ctx.clock, deadline)) {
-                Ok(status) => return Error(Status(string.from(children[i].name), status)),
-                Error(TimedOut) => {},
-                Error(e) => return Error(Wait(string.from(children[i].name), e)),
-            }
-            i = i + 1
-        }
-    }
-}
-
 fn stop_children(ctx: Context, take children: List[Child]) -> Result[(), Error] waits {
     let mut active = take children
     let mut i = 0u64
@@ -138,33 +120,78 @@ fn stop_children(ctx: Context, take children: List[Child]) -> Result[(), Error] 
     take outcome
 }
 
-pub fn run_group(ctx: Context, launches: List[Launch]) -> Result[(), Error] waits {
+// A running group of children that stops as a whole: on Process stop, when any child
+// exits, or when its owner ends it.
+pub type Group {
+    children: List[Child],
+    watcher: Task[()],
+    stopped: Receiver[()],
+}
+
+pub fn group(ctx: Context) -> Group {
     let (take signal, take stopped): (Sender[()], Receiver[()]) = channel.new(1)
     let watcher = task.spawn(ctx.tasks, bytes 4096, Stop(ctx.stop, take signal), watch_stop)
-    let mut children: List[Child] = list.with_capacity(list.len(launches))
-    let mut outcome: Result[(), Error] = Ok(())
-    for launch in launches {
-        if let Ok(()) = channel.try_receive(stopped) {
-            outcome = Error(Interrupted)
-            break
-        }
-        match start(ctx, launch) {
-            Ok(take child) => list.push(mut children, take child),
-            Error(take e) => {
-                outcome = Error(take e)
-                break
-            },
-        }
+    Group(children: list.new(), watcher: take watcher, stopped: take stopped)
+}
+
+pub fn add(ctx: Context, mut running: Group, launch: Launch) -> Result[(), Error] waits {
+    if let Ok(()) = channel.try_receive(running.stopped) {
+        return Error(Interrupted)
     }
-    if let Ok(()) = outcome {
-        outcome = first(ctx, mut children, stopped)
+    let child = start(ctx, launch)?
+    list.push(mut running.children, take child)
+    Ok(())
+}
+
+// Waits about 25 ms per child; an error means the group must end.
+pub fn check(ctx: Context, mut running: Group) -> Result[(), Error] waits {
+    if let Ok(()) = channel.try_receive(running.stopped) {
+        return Error(Interrupted)
     }
+    let mut i = 0u64
+    while i < list.len(running.children) {
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), 25)
+        match std.process.wait(mut running.children[i].proc, At(ctx.clock, deadline)) {
+            Ok(status) => return Error(Status(string.from(running.children[i].name), status)),
+            Error(TimedOut) => {},
+            Error(e) => return Error(Wait(string.from(running.children[i].name), e)),
+        }
+        i = i + 1
+    }
+    Ok(())
+}
+
+pub fn finish(ctx: Context, take running: Group, take outcome: Result[(), Error]) -> Result[(),
+    Error] waits {
+    let Group(children: take children, watcher: take watcher, ..) = take running
     let _ = std.task.cancel_join(take watcher)
     stop_children(ctx, take children)?
     match take outcome {
         Error(Status(_, Exited(0))) => Ok(()),
         other => take other,
     }
+}
+
+// Runs until the first child exits or Process stops.
+pub fn supervise(ctx: Context, mut running: Group) -> Result[(), Error] waits {
+    loop {
+        check(ctx, mut running)?
+    }
+}
+
+pub fn run_group(ctx: Context, launches: List[Launch]) -> Result[(), Error] waits {
+    let mut running = group(ctx)
+    let mut outcome: Result[(), Error] = Ok(())
+    for launch in launches {
+        if let Error(take e) = add(ctx, mut running, launch) {
+            outcome = Error(take e)
+            break
+        }
+    }
+    if let Ok(()) = outcome {
+        outcome = supervise(ctx, mut running)
+    }
+    finish(ctx, take running, take outcome)
 }
 
 pub fn run(ctx: Context, take launch: Launch) -> Result[(), Error] waits {

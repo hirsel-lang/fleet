@@ -14,7 +14,7 @@ fn asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, out: Stdout, web: Dir, errors: Stderr) -> Result[
     (), Exit] waits {
     let files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port: 0),
+    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0),
         64))
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)

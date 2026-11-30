@@ -19,8 +19,8 @@ pkg_v1.Package(
             policy: "tls_send(boat.dev)"),
         Secret(parameter: "wrapping_key", source: File(
             ".local/captain/ocean-volume/harbour-private/boat-wrap.key"), policy: "wrap"),
-        Net(Listen(cidr: "127.0.0.1/32", first_port: 8082, last_port: 8082)),
-        Net(Connect(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18005)),
+        Net(Listen(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+        Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
         Net(Resolve("boat.dev")),
         Net(Connect(cidr: "0.0.0.0/0", first_port: 443, last_port: 443, public_only: Some(true))),
         Net(Connect(cidr: "::/0", first_port: 443, last_port: 443, public_only: Some(true))),

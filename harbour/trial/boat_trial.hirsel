@@ -300,16 +300,17 @@ fn trial_port(argv: Args, index: u64) -> Result[u16, Exit] {
 }
 
 fn trial_listener(net: Net, port: u16) -> Result[(Listener, u16), Exit] waits {
-    let (listener, address) = host.listen(net, Addr(ip: V4(0x7f000001u32), port), 128) ?=> |_| Exit(
+    let (listener, address) = host.listen(net, Addr(ip: V4(127, 0, 0, 1), port), 128) ?=> |_| Exit(
         status: 1)
     Ok((take listener, address.port))
 }
 
 pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args,
     web: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
-    if args.len(argv) != 2 {
+    if args.len(argv) != 4 {
         return Error(Exit(status: 2))
     }
+    let peers = peer_addresses(argv, 2)?
     let (harbour_listener, harbour_port) = trial_listener(net, trial_port(argv, 0)?)?
     let (fixture_listener, fixture_port) = trial_listener(net, trial_port(argv, 1)?)?
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
@@ -319,7 +320,7 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
         runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
         Some(clone(seed))
     }))
-    let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
+    let ports = ocean.bridge.Ports(address: peers.ocean,
         keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))), net,
         clock, tasks, random, errors)
     let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
@@ -330,7 +331,8 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
         channel.new(16)
     let media_worker = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
-        random, errors, credential: take credential, calls: take media_calls), media.seats.serve)
+        random, errors, room: peers.sfu, credential: take credential, calls: take media_calls),
+        media.seats.serve)
     let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
     let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
         media_to), calls: take boat_calls), serve_boats)

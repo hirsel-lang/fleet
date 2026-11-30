@@ -130,7 +130,7 @@ fn pump(take peer: Peer) waits {
 fn writer(env: Environment) -> Result[runner.client.Client, berths.Refusal] waits {
     Ok(runner.client.client_at(env.tasks, runner.client.worker_cost(SocketWorkers), env.net,
         env.clock, env.random, env.keys, std.wsock.defaults(std.http_origin.native_origin()),
-        env.address, ocean_route.authority(), runner.credential.shared(env.credential), None,
+        env.address, ocean_route.authority(env.address), runner.credential.shared(env.credential), None,
         3000) ?=> |_| Storage)
 }
 

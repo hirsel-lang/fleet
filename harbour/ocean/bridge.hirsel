@@ -44,7 +44,7 @@ fn join(ports: Ports, name: Option[String], credential: runner.credential.Handle
     let socket = std.wsock.defaults(std.http_origin.native_origin())
     let mut client = runner.client.client_at(ports.tasks, runner.client.worker_cost(SocketWorkers),
         ports.net, ports.clock, ports.random, ports.keys, socket, ports.address,
-        ocean_route.authority(), runner.credential.shared(credential), None,
+        ocean_route.authority(ports.address), runner.credential.shared(credential), None,
         3000) ?=> |reason| match reason {
         ConnectDenied => Forbidden,
         ConnectUnavailable(_) => ConnectUnavailable,

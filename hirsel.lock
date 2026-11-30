@@ -14,7 +14,7 @@ edges = ["runner@1", "std@1", "store@1"]
 [[package]]
 id = "hirsel.ai/dtls@1"
 version = "1.0.0"
-root = "sha256:20a07809c27d847a0018e74832f7d64ee864dcd3e250e34286e7bfacf3bec7d8"
+root = "sha256:07392da1a3abfbb19e7e3a5f58ec842d434fae765fec239cbd14166735e03c99"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["std@1"]
 
@@ -87,77 +87,77 @@ edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/turn@1", "hirsel.ai/webrtc_sfu@1"
 [[package]]
 id = "hirsel.ai/media_bits@1"
 version = "1.0.0"
-root = "sha256:2b7351f5509d5e425b1f7fd392e3293afed4b04d75a9d4e8252c85045f5b5ff8"
+root = "sha256:1b01d3a9c4514233110c1638241b4fb04be6ff90c4bba1e50fb4af8dcdb6c6bb"
 source = "via:hirsel.ai/rtp_jitter@1"
 edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/moq@1"
 version = "1.0.0"
-root = "sha256:227c6d40cbf449476e07710282e5d01c0ce27fed0d5240e2c10de4e35151427c"
+root = "sha256:2664b4f292911c5225299c9525070251b7b2d9b077f1fb7a1de3eb6c5de1e89c"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["hirsel.ai/quic@1", "hirsel.ai/sframe@1", "hirsel.ai/webtransport@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/quic@1"
 version = "1.0.0"
-root = "sha256:05abd204af91f9a61a2d2c58a89af600d4d11a5fb5830d31ae3cd44ac374a5f3"
+root = "sha256:07d8e6453188e0818954598a366c2772bab50bd5e527f4d8d67ab62be0bf2a76"
 source = "via:hirsel.ai/moq@1"
 edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/rtp@1"
 version = "1.0.0"
-root = "sha256:86762c2c669f7ac2974df5b7780a294235f4939b6c368638bf5ca1833b8b2673"
+root = "sha256:5d7d2a6b1e40c81e0960e7ec695ef814b0dc3d49835c3ce6b317c779a94ae3ee"
 source = "via:hirsel.ai/rtp_jitter@1"
 edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/rtp_jitter@1"
 version = "1.0.0"
-root = "sha256:b40462c066f07b7a797e49cad22f0e412219e44dd2a2f406d0a29bac50a9941f"
+root = "sha256:3a6cd8f7eb6adcc6810be3a66b8b6f02c5176771d219922c1c7ad58595b49247"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["hirsel.ai/media_bits@1", "hirsel.ai/rtp@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/sframe@1"
 version = "1.0.0"
-root = "sha256:b2b8ce23a91e388b7f8bd2bbf40d520fad7e8c0f0eb21789e407592ed8da7d04"
+root = "sha256:8e01afe94abe5811972fc8a5dcdb0f556a7bbf8c9fc4811787bcd659659c63fd"
 source = "via:hirsel.ai/moq@1"
 edges = ["hirsel.ai/media_bits@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/srtp@1"
 version = "1.0.0"
-root = "sha256:112e00cb8512b7483c94de9b656cfc49153717acec141a0b6efb73f1c6208617"
+root = "sha256:5e4a87baea5611e1892748cad13b724a1465977a1e9c157b6f6b060181f51f7a"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["hirsel.ai/rtp@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/stun_ice@1"
 version = "1.0.0"
-root = "sha256:15cb6b8c7fdc37b80f2317e0c227eecb6000e7bc6f192e9c0bd89c875776e22f"
+root = "sha256:ab1e3cfbbd0b6051e0237782403fc6d14f7f19bf84d97a2bf83423574abab5b4"
 source = "via:hirsel.ai/turn@1"
 edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/turn@1"
 version = "1.0.0"
-root = "sha256:731bf9bc51711626f4b33edc7e795e1d43a397da81c5c5a2b560fa2930d10e7a"
-source = "git:https://github.com/hirsel-lang/realtime#3688dded6c1a51985f53b9d35d1545bb8c6af090/turn"
+root = "sha256:aa13ea1982af9cca77ee5fc3cc3ac910636ba6949dc9bcc1de4b8099815ad20e"
+source = "git:https://github.com/hirsel-lang/realtime#1e0a43f224ab096b9bb09f62ef739472e4c1a13a/turn"
 edges = ["hirsel.ai/stun_ice@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/webrtc_sfu@1"
 version = "1.0.0"
-root = "sha256:fb185337a4509137cd30c26a2a8f4b565efdadc6b2f4ebbb32cab9b5c81a3cd2"
-source = "git:https://github.com/hirsel-lang/realtime#3688dded6c1a51985f53b9d35d1545bb8c6af090/webrtc_sfu"
+root = "sha256:d652af6e43928a38ea2f08fa9d6aa2c718d6da95efcd531119f9aee54d2aa58c"
+source = "git:https://github.com/hirsel-lang/realtime#1e0a43f224ab096b9bb09f62ef739472e4c1a13a/webrtc_sfu"
 edges = ["hirsel.ai/dtls@1", "hirsel.ai/media_bits@1", "hirsel.ai/moq@1", "hirsel.ai/quic@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "hirsel.ai/stun_ice@1", "hirsel.ai/turn@1", "hirsel.ai/webtransport@1", "lease_directory@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/webtransport@1"
 version = "1.0.0"
-root = "sha256:3bce4219dd5825e4fcc412a7ec5efb0ee89ee2b07431239c79c4d4eba895eb3b"
+root = "sha256:6f521b4ec9ae14714e465f3e8b76cb3a9d1222243d89919f11f275ae1d576840"
 source = "via:hirsel.ai/moq@1"
 edges = ["hirsel.ai/quic@1", "std@1"]
 

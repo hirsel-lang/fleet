@@ -15,9 +15,10 @@ fn serve_room(take host_config: RoomHost) -> Result[runner.Ended, runner.StartEr
         take watch), errors)
 }
 
+// Returns the running Room and the address Runner bound for it.
 fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, errors: Stderr,
-    take origin: std.http_origin.OriginPolicy, take stop: Receiver[()]) -> Result[Task[Result[
-    runner.Ended, runner.StartError]], Exit] waits {
+    listen: Addr, take origin: std.http_origin.OriginPolicy, take stop: Receiver[()]) -> Result[(
+    Task[Result[runner.Ended, runner.StartError]], Addr), Exit] waits {
     let keys = media.room.Keys(gateway: std.file.read_bounded(config, "gateway.token",
         32) ?=> |_| Exit(status: 2), sfu: std.file.read_bounded(config, "sfu.token",
         32) ?=> |_| Exit(status: 2))
@@ -32,11 +33,11 @@ fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random,
         media.room.PEERS) : u64) + 2u64, 1, media.room.PEERS, 4))
     let mut sizes = store.default_settings()
     sizes.resident_limit = Some(1048576)
-    let place = runner.PlaceConfig(backing: runner.memory_backing(), sizes: take sizes,
+    let place = runner.PlaceConfig(startup: None, backing: runner.memory_backing(), sizes: take sizes,
         selection: Current(0), place: code.describe(media.room.register), n_place: 1048576,
         on_migrate: None, schema: code.describe(schema), session: take wire,
         max_sessions: (int.widen(media.room.PEERS) : u64) + 2u64, proxies: list.new(),
-        publisher_bytes: Some(4194304), listen: Tcp(media.room.address()), net, tasks, clock,
+        publisher_bytes: Some(4194304), listen: Tcp(listen), net, tasks, clock,
         random, stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(code.describe(
         media.room.bind), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None,
         idle: None)
@@ -45,10 +46,19 @@ fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random,
         channel.new(1)
     let host = task.try_spawn(tasks, bytes grant, RoomHost(config: take place, stop: take stop,
         watch: take watch, errors), serve_room) ?=> |_| Exit(status: 3)
+    let mut listened: Option[Addr] = None
     if let Ok(take events) = channel.receive(phases) {
         while let Ok(phase) = channel.receive(events) {
-            if let Ready = phase {
-                return Ok(take host)
+            match phase {
+                Starting(Listening(address)) => {
+                    listened = Some(address)
+                },
+                Ready => {
+                    if let Some(address) = listened {
+                        return Ok((take host, address))
+                    }
+                },
+                _ => {},
             }
         }
     }

@@ -2,9 +2,9 @@
 """Boat sign-in and sandbox lifecycle against a loopback TLS mock Boat.
 
 --suite lifecycle runs the Store laws (provided clock, disposable Disk Store,
-Store restarts) and then the real processes: a disposable Ocean Place on
-127.0.0.1:18004 and the Harbour gateway under the Hirsel launcher, driven
-through its HTTP entry. The mock counts provider operations per Boat identity
+Store restarts) and then the real processes: a disposable Ocean Place and the
+Harbour gateway under the Hirsel launcher, each on an OS-assigned loopback port,
+driven through the gateway's HTTP entry. The mock counts provider operations per Boat identity
 and never prints a token; every log and the Store volume are scanned for the
 sentinel tokens at the end.
 """
@@ -37,10 +37,6 @@ CLIENT_SECRET = "fixture +&=% client secret"
 ISSUER = "https://boat.dev"
 SCOPES = "account.read sandbox.read desktop exec sandbox.create sandbox.delete-own"
 SENTINEL = "SENTINEL"
-# Fixed ports inside the private network namespace; grants are baked at build time.
-MOCK_PORT = 18443
-HARBOUR_PORT = 18080
-PUBLIC_ORIGIN = "http://localhost:8080"
 
 
 class Fail(Exception):
@@ -467,6 +463,19 @@ def free_port():
         return s.getsockname()[1]
 
 
+def logged_address(process, log, pattern, what, timeout=60):
+    """The address a child prints in its log, once it is listening."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = re.search(pattern, log.read_text(errors="replace"))
+        if found:
+            return found[1]
+        if process.poll() is not None:
+            return None
+        time.sleep(0.1)
+    raise Fail(f"{what} did not report its listener")
+
+
 def private_file(path, data):
     path.unlink(missing_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -475,11 +484,14 @@ def private_file(path, data):
 
 
 class Processes:
-    def __init__(self, hirsel, root, mock_port, harbour_port, digest):
+    # Each service first binds port 0 and keeps the port it was given across restarts.
+    def __init__(self, hirsel, root, mock_port, digest, harbour_port=0):
         self.hirsel = hirsel
         self.root = root
         self.mock_port = mock_port
         self.port = harbour_port
+        self.ocean_address = "127.0.0.1:0"
+        self.sfu_address = None
         self.digest = digest
         self.ocean = None
         self.harbour = None
@@ -512,37 +524,43 @@ class Processes:
                            stdout=subprocess.DEVNULL)
 
     def start_sfu(self):
-        log = open(self.logs / "sfu.log", "ab")
-        self.sfu = subprocess.Popen([self.root / "bin/sfu", "--origin", PUBLIC_ORIGIN,
-            "127.0.0.1", "127.0.0.1", "127.0.0.1"], env=self.env, cwd=self.root,
+        path = self.logs / "sfu.log"
+        path.write_bytes(b"")
+        log = open(path, "ab")
+        self.sfu = subprocess.Popen([self.root / "bin/sfu", "127.0.0.1:0", "127.0.0.1",
+            "127.0.0.1", "127.0.0.1", "0", "0"], env=self.env, cwd=self.root,
             stdout=log, stderr=log)
+        self.sfu_address = logged_address(self.sfu, path, r"SFU listening (\S+)", "sfu")
+        if self.sfu_address is None:
+            raise Fail(f"sfu exited {self.sfu.returncode}")
 
     def start_ocean(self):
+        path = self.logs / "ocean.log"
         for attempt in range(2):
-            log = open(self.logs / "ocean.log", "ab")
-            self.ocean = subprocess.Popen([str(self.root / "bin/ocean")], cwd=self.root,
+            mark = path.stat().st_size if path.exists() else 0
+            log = open(path, "ab")
+            self.ocean = subprocess.Popen([str(self.root / "bin/ocean"), "--listen",
+                                           self.ocean_address], cwd=self.root,
                                           env=self.env, stdout=log, stderr=log)
             deadline = time.monotonic() + 60
             while self.ocean.poll() is None and time.monotonic() < deadline:
-                try:
-                    with socket.create_connection(("127.0.0.1", 18004), timeout=0.2):
-                        return
-                except OSError:
-                    time.sleep(0.1)
+                found = re.search(rb"Ocean listening (\S+)", path.read_bytes()[mark:])
+                if found:
+                    self.ocean_address = found[1].decode()
+                    return
+                time.sleep(0.1)
             status = self.ocean.poll()
             if status == 78 and attempt == 0:
                 log.write(b"Ocean mock fixture starting one standalone install\n")
                 log.flush()
-                subprocess.run([str(self.root / "bin/ocean"), "--hirsel-install"], cwd=self.root,
+                subprocess.run([str(self.root / "bin/ocean"), "--listen", "127.0.0.1:0", "--hirsel-install"], cwd=self.root,
                                env=self.env, check=True, stdout=log, stderr=log)
                 continue
             raise Fail(f"ocean did not listen (status {status})")
 
     def harbour_build(self):
-        net = (f"Net=Listen 127.0.0.1/32 {self.port}-{self.port};"
-               f"Connect 127.0.0.1/32 18004-18005;Resolve localhost;"
-               f"Connect 127.0.0.1/32 {self.mock_port}-{self.mock_port};"
-               f"Tls localhost {self.mock_port}-{self.mock_port} Roots=sha256:{self.digest}")
+        net = (f"Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535;Resolve localhost;"
+               f"Tls localhost 1-65535 Roots=sha256:{self.digest}")
         return [self.hirsel, "build", str(self.fixture), "--locked", "-o", str(self.root / "bin/harbour"),
                 "--dir", str(self.root / "web"),
                 "--dir", str(self.root / "ocean-volume/harbour-private"),
@@ -553,22 +571,27 @@ class Processes:
 
     def start_harbour(self):
         env = dict(self.env, BOAT_CLIENT_ID=CLIENT_ID, BOAT_CLIENT_SECRET=CLIENT_SECRET)
-        log = open(self.logs / "harbour.log", "ab")
-        # Native DNS needs the launcher, so Harbour starts under hirsel run.
+        path = self.logs / "harbour.log"
+        mark = path.stat().st_size if path.exists() else 0
+        log = open(path, "ab")
+        # Native DNS needs the launcher, so Harbour starts under hirsel run. Without an SFU
+        # its media peer is a closed port.
         command = self.harbour_build()
         command[1] = "run"
-        command += ["--", str(self.port), "--boat-mock", f"https://localhost:{self.mock_port}"]
+        command += ["--", str(self.port), self.ocean_address,
+                    self.sfu_address or f"127.0.0.1:{free_port()}",
+                    "--boat-mock", f"https://localhost:{self.mock_port}"]
         self.harbour = subprocess.Popen(command, cwd=self.root, env=env,
                                         stdout=log, stderr=log)
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             if self.harbour.poll() is not None:
                 raise Fail(f"harbour exited {self.harbour.returncode}")
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
-                    return
-            except OSError:
-                time.sleep(0.2)
+            found = re.search(rb"^LISTEN 127\.0\.0\.1:(\d+)$", path.read_bytes()[mark:], re.M)
+            if found:
+                self.port = int(found[1])
+                return
+            time.sleep(0.2)
         raise Fail("harbour did not listen")
 
     @staticmethod
@@ -683,13 +706,14 @@ def prepare(hirsel):
     store_laws(hirsel)
     root = Path(tempfile.mkdtemp(prefix="boat-oauth-", dir=os.environ.get("TMPDIR")))
     pem = mock_tls(root)
-    provision(root, PUBLIC_ORIGIN, pem)
+    # The lifecycle drives the gateway directly; this origin only names the page.
+    provision(root, f"http://localhost:{free_port()}", pem)
     print("building ocean and harbour", flush=True)
-    Processes(hirsel, root, MOCK_PORT, HARBOUR_PORT, hashlib.sha256(pem).hexdigest()).build()
+    Processes(hirsel, root, 0, hashlib.sha256(pem).hexdigest()).build()
     return root
 
 
-def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
+def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, harbour_port=0):
     boat = Boat()
     boat.capture = capture
     boat.users = {
@@ -700,17 +724,17 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         "u-erin": {"login": "erin", "display": "Erin", "scopes": SCOPES, "lifetime": 3600},
     }
     server_tls, client_tls, pem = tls_contexts(root)
-    httpd = MockServer(("127.0.0.1", MOCK_PORT), Provider)
+    httpd = MockServer(("127.0.0.1", 0), Provider)
     httpd.daemon_threads = True
     httpd.boat = boat
     httpd.origin = f"https://localhost:{httpd.server_port}"
     httpd.socket = server_tls.wrap_socket(httpd.socket, server_side=True)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
-    port = HARBOUR_PORT
-    origin = PUBLIC_ORIGIN
+    origin = (root / "ocean-config/origin").read_text()
     procs = Processes(os.environ["BOAT_OAUTH_HIRSEL"], root, httpd.server_port,
-                      port, hashlib.sha256(pem).hexdigest())
+                      hashlib.sha256(pem).hexdigest(), harbour_port)
+    port = None
     passed = []
 
     def law(name):
@@ -728,8 +752,9 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         if capture:
             procs.start_sfu()
         procs.start_harbour()
+        port = procs.port
         if started is not None:
-            started()
+            started(procs)
         print("lifecycle", flush=True)
 
         # Sign-in with reserved characters in the code, secret and tokens.
@@ -870,7 +895,7 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None):
         procs.start_ocean()
         procs.start_harbour()
         if started is not None:
-            started()
+            started(procs)
         bound = wait_for(lambda: (lambda v: v if v.get("phase") == "bound" else None)(
             erin.session()), "erin's create did not recover after restarts", timeout=60)
         check(boat.n("u-erin", "charged") == 1, "a crash charged a second sandbox")
@@ -963,30 +988,21 @@ def main():
     if not hirsel:
         parser.error("pinned Hirsel CLI not found")
     os.umask(0o077)
-    inner = os.environ.get("BOAT_OAUTH_ROOT")
-    if inner:
-        try:
-            lifecycle(Path(inner))
-        except Fail as error:
-            print(f"FAIL {error}", flush=True)
-            return 1
-        return 0
     try:
         root = prepare(str(Path(hirsel).resolve()))
     except Fail as error:
         print(f"FAIL {error}", flush=True)
         return 1
-    # Ocean's route is fixed at 127.0.0.1:18004; a private network namespace
-    # keeps the disposable Place off any other Ocean on this host.
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        parser.error("bwrap is required for an isolated loopback")
-    env = dict(os.environ, BOAT_OAUTH_ROOT=str(root), BOAT_OAUTH_HIRSEL=str(Path(hirsel).resolve()))
-    status = subprocess.run([bwrap, "--dev-bind", "/", "/", "--unshare-net",
-                             "--die-with-parent", sys.executable, __file__,
-                             *sys.argv[1:]], env=env).returncode
-    if not os.environ.get("BOAT_OAUTH_KEEP"):
-        shutil.rmtree(root, ignore_errors=True)
+    os.environ["BOAT_OAUTH_HIRSEL"] = str(Path(hirsel).resolve())
+    try:
+        lifecycle(root)
+        status = 0
+    except Fail as error:
+        print(f"FAIL {error}", flush=True)
+        status = 1
+    finally:
+        if not os.environ.get("BOAT_OAUTH_KEEP"):
+            shutil.rmtree(root, ignore_errors=True)
     print("PASS lifecycle" if status == 0 else "FAIL lifecycle", flush=True)
     return status
 

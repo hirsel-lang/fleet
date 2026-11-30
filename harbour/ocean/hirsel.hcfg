@@ -15,7 +15,7 @@ pkg_v1.Package(
     place: Some(Place(n_place: Some(16777216))),
     program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
         grants: Some([Dir("ocean-volume"), Dir("ocean-config"), Clock, Random, Tasks, Process, Stderr,
-            Net(Connect(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18004)),
-            Net(Listen(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18004))]))),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535))]))),
     tests: Some(Tests(sources: [("authority_law.hirsel", "world"), ("account_law.hirsel", "world")], grants: [Clock, Random, Tasks, Dir(".")], runs: [])),
 )

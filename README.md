@@ -23,9 +23,11 @@ mkdir -p .local
 
 Regenerate the policy if the checkout moves or a pinned tool changes.
 
-Open http://localhost:8080 and choose a captain name. Hirsel dev supervises
-Ocean, the SFU and the HTTP gateway, and generates the Ocean browser SDK.
-Captain runs nginx and shuts down both jobs on Ctrl-C. Use the TLS fixture for
+Open the address captain prints and choose a captain name. Every listener takes
+a free loopback port, so checkouts run side by side. Hirsel dev supervises
+Ocean, the SFU and the HTTP gateway, generates the Ocean browser SDK and records
+each member's address in `<member>/.hirsel-dev/addresses.json`. Captain writes
+nginx's config from those addresses, runs nginx and shuts down both jobs on Ctrl-C. Use the TLS fixture for
 local Boat OAuth qualification.
 
 ## Audio credits
@@ -73,10 +75,12 @@ focuses your desktop. Double Shift returns to the helm. The SFU
 sends 960×540 within 70 m, 480×270 within 160 m, and 240×135 beyond that.
 A new subscription starts within 250 m and ends at 280 m.
 
-The SFU takes `--origin` with the page origin, followed by the UDP bind IPv4,
-advertised IPv4 and TURN/TCP bind IPv4. The media port is 17810 and TURN uses
-13478. The service credential joins the private signaling Room on the SFU
-loopback listener at port 18005.
+The SFU takes its signaling listen address, the UDP bind IPv4, advertised IPv4,
+TURN/TCP bind IPv4, media port and TURN port; a port of 0 takes a free one. It
+reads the page origin from `ocean-config/origin` and prints `SFU listening ADDR`.
+Fly runs media on 17810, TURN on 13478 and signaling on 127.0.0.1:18005. The
+gateway takes its port and the Ocean and SFU addresses, and its service credential
+joins the private signaling Room at the SFU address.
 The harbour checks the captain's authenticated ship generation for every
 signaling request. The gateway retires seats after five seconds without
 a fresh authorized heartbeat. TURN credentials last five minutes.

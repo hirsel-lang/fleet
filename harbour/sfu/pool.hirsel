@@ -15,19 +15,30 @@ pub fn main(_directory: Dir, config: Dir, parent_net: Net, clock: Clock, tasks: 
 
 fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
     errors: Stderr, argv: Args) -> Result[(), Exit] waits {
-    let endpoint = media_endpoint.resolve(argv)?
+    let endpoint = media_endpoint.resolve(argv, parent_net)?
+    let origin = std.file.read_string_bounded(config, "origin", 512) ?=> |_| Exit(status: 2)
+    let mut origins: List[String] = list.new()
+    list.push(mut origins, take origin)
+    let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Exit(status: 2)
     // The baked grant covers the host address selected at deployment.
     let relay_slots = 16u16
     let net = media_endpoint.narrow(parent_net, endpoint, relay_slots)?
     let token = std.file.read_bounded(config, "sfu.token", 32) ?=> |_| Exit(status: 2)
     let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
-    let host_task = start_room(config, net, clock, tasks, random, errors, clone(endpoint.origin),
-        take stop)?
+    let (take host_task, room_at) = start_room(config, net, clock, tasks, random, errors,
+        endpoint.listen, take policy, take stop)?
+    let mut line = string.from("SFU listening ")
+    std.net.push_ip(mut line, room_at.ip)
+    string.push(mut line, ":")
+    string.push_u64(mut line, int.widen(room_at.port))
+    string.push(mut line, "\n")
+    let _ = stderr.write(errors, line)
     let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
         runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
         Some(clone(seed))
     }))
-    let dial = media.room.dial(tasks, net, clock, random, runner.credential.shared(credential))
+    let dial = media.room.dial(tasks, net, clock, random, room_at, runner.credential.shared(
+        credential))
     let name = webrtc_sfu.signal.room_name(dial.arg)
     let media_at = option.unwrap(webrtc_sfu.signal.advertised(endpoint.media,
         endpoint.media.bind.port))
@@ -41,7 +52,7 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     let plan = webrtc_sfu.signal.RelayPlan(server: relay, realm: b"fleet", lifetime_s: 300,
         media: take allowed, host: take hosts, settings: None)
     let local = match endpoint.media.bind.ip {
-        V4(0) => V4(0x7f000001u32),
+        V4(0, 0, 0, 0) => V4(127, 0, 0, 1),
         ip => ip
     }
     let route = webrtc_sfu.turn_runtime.MediaRoute(local, public_ip: media_at.ip, lo: media_at.port,
@@ -58,7 +69,7 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     let cfg = result.unwrap(webrtc_sfu.signal.relay_config(plan))
     let queues = webrtc_sfu.units.media_queues(media.room.CONNECTIONS)
     let repair = webrtc_sfu.peer.DEFAULT_REPAIR
-    // Port 13478 receives TURN requests. Ports 13479–13494 serve the relay allocations.
+    // The TURN port receives TURN requests; the next 16 ports serve the relay allocations.
     let sockets = option.unwrap(webrtc_sfu.signal.relay_socket_plan(relay_slots,
         queues.datagram_bytes, repair.packets_per_second))
     let bytes_needed = webrtc_sfu.turn_runtime.reserve_bytes(sockets, cfg.streams)
