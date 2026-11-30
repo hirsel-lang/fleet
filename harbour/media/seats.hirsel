@@ -1,9 +1,20 @@
+pub type Failure: send = Status(u16) | Full | ConnectUnavailable | Close1013
+
+pub fn status(failure: Failure) -> u16 {
+    match failure {
+        Status(code) => code,
+        Full => 429,
+        ConnectUnavailable => 503,
+        Close1013 => 503,
+    }
+}
+
 pub type Call: send {
     image: Policy,
     request: Request,
     limit: u8,
     boat: bool,
-    reply: Sender[Result[State, u16]],
+    reply: Sender[Result[State, Failure]],
 }
 
 pub type Service: send {
@@ -11,6 +22,7 @@ pub type Service: send {
     net: Net,
     clock: Clock,
     random: Random,
+    errors: Stderr,
     credential: runner.credential.Handle,
     calls: Receiver[Call],
 }
@@ -43,7 +55,7 @@ type Seat {
     limit: u8,
     client_version: u64,
     proposal: Option[Proposal],
-    offer: Option[Offer],
+    offer: Option[(u64, String)],
     result: Option[OfferResult],
     publication: Option[u64],
     watches: List[Subscription],
@@ -105,7 +117,7 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
             }
         },
         Offer(version, take text) if seat.service == Some(from) => {
-            seat.offer = Some(Offer(version, sdp: result.unwrap(string.from_utf8(take text))))
+            seat.offer = Some((version, result.unwrap(string.from_utf8(take text))))
         },
         Published(owner, id, _, _) if seat.service == Some(from) => {
             if let Some(me) = runner.room_client.member(seat.room).you {
@@ -277,7 +289,7 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
         },
         Answer(version, text) => {
             let pending = match view seat.offer {
-                Some(o) => o.version,
+                Some((pending, _)) => pending,
                 None => return Error(409)
             }
             if pending != version || string.byte_len(text) > webrtc_sfu.sdp.TEXT_LIMIT {
@@ -290,8 +302,8 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
             if list.len(requested) > int.widen(MAX_WATCHES) {
                 return Error(422)
             }
-            for r in requested {
-                if r.layer > 2 || r.ceiling > 2 {
+            for (_, layer, ceiling) in requested {
+                if layer > 2 || ceiling > 2 {
                     return Error(422)
                 }
             }
@@ -304,10 +316,10 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
                     subscribe(mut seat, sail, sea, live)?
                 }
             }
-            for r in requested {
-                if let Some(i) = watching(seat, r.publication) {
-                    seat.watches[i].requested = r.layer
-                    seat.watches[i].ceiling = r.ceiling
+            for (publication, layer, ceiling) in requested {
+                if let Some(i) = watching(seat, publication) {
+                    seat.watches[i].requested = layer
+                    seat.watches[i].ceiling = ceiling
                 }
             }
         },
@@ -341,9 +353,9 @@ fn act(mut seat: Seat, action: Action, sea: Policy, live: List[ocean.world.Sail]
 }
 
 fn handle(mut seats: List[Seat], service: Service, request: Request, image: Policy, sea: Policy,
-    limit: u8, boat: bool, serial: u64, now: u64) -> Result[State, u16] waits {
+    limit: u8, boat: bool, serial: u64, now: u64) -> Result[State, Failure] waits {
     if image.generation != request.generation || !attached(sea, image.ship, request.generation) {
-        return Error(409)
+        return Error(Status(409))
     }
     let mut found: Option[u64] = None
     for i in 0u64 .. list.len(seats) {
@@ -354,7 +366,7 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
     }
     if let Join(publish, _) = request.action {
         if request.admission != 0 {
-            return Error(409)
+            return Error(Status(409))
         }
         if let Some(i) = found {
             retire(mut seats, i)
@@ -369,11 +381,20 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
             }
         }
         if list.len(seats) >= int.widen(room.PEERS - 1) {
-            return Error(429)
+            return Error(Full)
         }
         let dial = room.dial(service.tasks, service.net, service.clock, service.random,
             runner.credential.shared(service.credential))
-        let room: runner.room_client.Room[Bytes] = runner.room_client.join(take dial) ?=> |_| 503u16
+        let room: runner.room_client.Room[Bytes] = runner.room_client.join(
+            take dial) ?=> |problem| match problem {
+            Connect(Protocol(1013)) => Close1013,
+            Connect(Http(503)) => ConnectUnavailable,
+            Underfunded(_) => {
+                let _ = stderr.write(service.errors, "media Room: Underfunded\n")
+                Status(503)
+            },
+            _ => Status(503),
+        }
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
             admission: serial, deadline: now + 5000000000, publish, boat, room: take room,
@@ -383,13 +404,17 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
         found = Some(i)
     }
     let Some(i) = found else {
-        return Error(409)
+        return Error(Status(409))
     }
     if let Join(_, _) = request.action {} else if seats[i].admission != request.admission {
-        return Error(409)
+        return Error(Status(409))
+    }
+    if runner.room_client.member(seats[i].room).full {
+        retire(mut seats, i)
+        return Error(Full)
     }
     let live = publications(seats)
-    let state = act(mut seats[i], request.action, sea, live)?
+    let state = act(mut seats[i], request.action, sea, live) ?=> Status
     if let Leave = request.action {
         retire(mut seats, i)
     } else {

@@ -156,15 +156,25 @@ def run_pair(a, b, origin, config):
     # A new browser attachment opens while its predecessor still exists.
     changed = b.guest("""
         const old = session, prior = await image();
+        const room = old.link.room;
+        const before = {seat:room.self, peers:room.peers().size, revision:String(room.revision)};
+        const revoked = Promise.withResolvers();
+        old.onError = error => revoked.resolve({reason:error.reason, seat:room.self ?? null,
+            peers:room.peers().size, incarnation:room.incarnation ?? null, revision:room.revision ?? null});
         session = await openCaptain();
         const replacement = await image();
+        const after = await revoked.promise;
         let stale;
         try { await old.intent('CastOff'); } catch (e) { stale = e.status; }
         await old.close();
         const current = await image();
-        return [prior, replacement, current, stale, opens];
+        return [prior, replacement, current, stale, opens, before, after];
     """)
-    old, replacement, current, stale, opens = changed
+    old, replacement, current, stale, opens, before, after = changed
+    assert before["seat"] is not None and before["peers"] > 0 and before["revision"] != "undefined"
+    assert after == {"reason": "Denied", "seat": None, "peers": 0, "incarnation": None,
+                     "revision": None}, after
+    print("Revoked Room:", json.dumps({"before": before, "after": after}), flush=True)
     assert old["ship"] == replacement["ship"] == current["ship"] and opens == 2
     assert int(replacement["generation"]) > int(old["generation"]) and stale == 409
     assert current["accepted"] == "0" and current["generation"] == replacement["generation"]

@@ -16,7 +16,7 @@ try {
     window.mediaFailure = error.message;
   }});
 } catch (error) {
-  diagnostics.push({roomOpen: error.stack});
+  diagnostics.push({roomOpen: error.stack, refusal: error.reason});
   throw error;
 }
 const canvas = document.createElement('canvas');
@@ -118,7 +118,7 @@ session.media = async (admission, action) => {
   if (kind !== 'Pulse' || row.result || row.offer || row.released?.length) diagnostics.push(row);
   if (glare?.armed && state.offer && !state.result && !peer.pending) {
     glare.armed = false;
-    glare.offer = state.offer.version;
+    glare.offer = state.offer[0];
     // The room really has the proposal outstanding. Delay its delivery by one
     // response so the live client offer crosses it.
     return {...state, offer: null, needed: peer.slots + 1};

@@ -10,7 +10,7 @@ as [the local launcher](../../README.md). Install Fly's CLI and sign in.
 Captain builds the image and deploys it with this directory's `fly.toml`
 from the same Fleet commit. Release builds require explicit root memory budgets.
 
-The Machine needs one encrypted `fleet_store_v20` volume in the configured region,
+The Machine needs one encrypted `fleet_store_v21` volume in the configured region,
 a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted
 app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
@@ -28,9 +28,9 @@ the same credentials when its sockets reconnect. Browsers authenticate with
 their device credential and receive authoritative snapshots over the Room
 WebSocket.
 
-Hirsel embeds grants at link time. The image prebuilds the SFU, then the
-Machine links it against the bundled cache with the IPv4 of
-`fly-global-services` in its UDP bind grant.
+Hirsel embeds grants at image build time. At startup the SFU narrows its
+Net grant to the configured Room, TURN and media endpoints, including the
+IPv4 of `fly-global-services` for UDP binds.
 
 The public page asks first-time captains for a name. Nearby screens stream
 automatically. The `/licenses` page links to the matching VM sources.

@@ -219,8 +219,8 @@ async function enter(name) {
     }
   } catch (e) {
     el('join').hidden = false;
-    status(e.status === 409 ? 'That name is taken. Choose another.' :
-      e.status === 422 ? 'Choose a name with 1 to 24 characters.' : e.message);
+    status(e.reason === 'NameTaken' ? 'That name is taken. Choose another.' :
+      e.reason === 'Invalid' ? 'Choose a name with 1 to 24 characters.' : e.message);
   } finally { el('join').querySelector('button').disabled = false; }
 }
 el('reconnect').onclick = () => enter(null);

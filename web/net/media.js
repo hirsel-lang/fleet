@@ -115,7 +115,7 @@ export class SailMedia {
       this.pending = null;
     }
     if (!this.pending && state.offer) {
-      const {version, sdp} = state.offer;
+      const [version, sdp] = state.offer;
       await pc.setRemoteDescription({ type: 'offer', sdp });
       await pc.setLocalDescription(await pc.createAnswer());
       await this.exchange({ Answer: [version, pc.localDescription.sdp] });
@@ -217,8 +217,8 @@ export class SailMedia {
 
   requests() {
     return Array.from(this.watches.values(), w =>
-      ({publication: w.sail.publication, layer: this.view.requestedSailLayer(w.sail.ship),
-        ceiling: this.view.sailLayerCeiling?.(w.sail.ship) ?? 2}));
+      [w.sail.publication, this.view.requestedSailLayer(w.sail.ship),
+        this.view.sailLayerCeiling?.(w.sail.ship) ?? 2]);
   }
 
   currentCaptain(sail) {

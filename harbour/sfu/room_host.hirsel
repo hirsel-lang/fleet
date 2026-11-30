@@ -6,23 +6,16 @@ type RoomHost: send {
     config: runner.PlaceConfig[Arc[media.room.Keys], (), Arc[media.room.Keys]],
     stop: Receiver[()],
     watch: Sender[Receiver[runner.Phase]],
-    out: Stdout,
+    errors: Stderr,
 }
 
 fn serve_room(take host_config: RoomHost) -> Result[runner.Ended, runner.StartError] waits {
-    let RoomHost(config: take config, stop: take stop, watch: take watch, out) = take host_config
-    let ended = runner.operate(take config, take stop, result.unwrap(runner.status_root()), Some(
-        take watch))
-    if let Error(problem) = ended {
-        let mut line = string.from("media Room: ")
-        string.push(mut line, runner.start_text(problem))
-        string.push(mut line, "\n")
-        let _ = stdout.write(out, line)
-    }
-    take ended
+    let RoomHost(config: take config, stop: take stop, watch: take watch, errors) = take host_config
+    runner.operate_report(take config, take stop, result.unwrap(runner.status_root()), Some(
+        take watch), errors)
 }
 
-fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
+fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, errors: Stderr,
     take origin: std.http_origin.OriginPolicy, take stop: Receiver[()]) -> Result[Task[Result[
     runner.Ended, runner.StartError]], Exit] waits {
     let keys = media.room.Keys(gateway: std.file.read_bounded(config, "gateway.token",
@@ -51,7 +44,7 @@ fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random,
     let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
         channel.new(1)
     let host = task.try_spawn(tasks, bytes grant, RoomHost(config: take place, stop: take stop,
-        watch: take watch, out), serve_room) ?=> |_| Exit(status: 3)
+        watch: take watch, errors), serve_room) ?=> |_| Exit(status: 3)
     if let Ok(take events) = channel.receive(phases) {
         while let Ok(phase) = channel.receive(events) {
             if let Ready = phase {

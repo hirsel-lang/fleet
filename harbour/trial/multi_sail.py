@@ -32,7 +32,7 @@ def voyage(args, driver, origin, stack, profiles, route, browsers, wait):
         const kind = typeof action === 'string' ? action : Object.keys(action || {})[0];
         try {
           const res = await fetch(url,init);
-          diagnostics.push([Math.round(performance.now()), path, kind, res.status]);
+          diagnostics.push([Math.round(performance.now()), path, kind, res.status, res.headers.get('Fleet-Refusal')]);
           if (diagnostics.length > 40) diagnostics.shift();
           return res;
         } catch(e) { diagnostics.push([Math.round(performance.now()), path, kind, e.message]); throw e; }

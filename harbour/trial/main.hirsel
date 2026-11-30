@@ -27,15 +27,16 @@ fn reason(problem: ocean.berths.Refusal) -> u8 {
         Storage => 5,
         NameTaken => 6,
         Queued(_) => 7,
+        ConnectUnavailable => 8,
     }
 }
 
-pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, out: Stdout, net: Net) ->
-    Result[(), Exit] waits {
+pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Stderr, out: Stdout,
+    net: Net) -> Result[(), Exit] waits {
     let bad = Exit(status: 1)
     let keys = runner.client.entry_keys(code.describe(ocean.main.register)) ?=> |_| bad
     let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address, keys: take keys,
-        net, clock, tasks, random)
+        net, clock, tasks, random, errors)
     let token_a = std.file.read_bounded(config, "north.device", 8192) ?=> |_| bad
     let token_b = std.file.read_bounded(config, "south.device", 8192) ?=> |_| bad
     let mut a = ocean.bridge.connect(ports, token_a, Some("North")) ?=> |problem| Exit(status: 10 +

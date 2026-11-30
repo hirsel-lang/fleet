@@ -36,23 +36,12 @@ pub type Ice: codec + send {
     password: String,
 }
 
-pub type LayerRequest: codec + send {
-    publication: u64,
-    layer: u8,
-    ceiling: u8,
-}
-
-pub type Offer: codec + send {
-    version: u64,
-    sdp: String,
-}
-
 pub type OfferResult: codec + send = Accepted(u64, String) | Glare(u64) | Refused(u32, u64)
 
 pub type Device: codec + send = Desktop | Phone | Measurement
 
 pub type Action: codec + send = Join(bool, Device) | Offer(u64, String) | Answer(u64, String)
-    | Pulse(List[LayerRequest]) | Leave
+    | Pulse(List[(u64, u8, u8)]) | Leave
 
 pub type Request: codec + send {
     generation: u64,
@@ -68,7 +57,7 @@ pub type State: codec + send {
     watches: List[Watch],
     limit: u8,
     needed: u8,
-    offer: Option[Offer],
+    offer: Option[(u64, String)],
     releases: List[Release],
     own: Option[ocean.world.Sail],
 }

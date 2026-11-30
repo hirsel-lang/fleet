@@ -1,4 +1,6 @@
-import { openPlace } from './sdk/ocean/place.js';
+import { BrowserStorage } from './sdk/client/durable-browser.js';
+import { Client } from './sdk/client/live.js';
+import { bind, identity, kind, want } from './sdk/ocean/entries.js';
 import { loadPrediction } from './prediction.js';
 
 const encoder = new TextEncoder();
@@ -6,9 +8,11 @@ const decoder = new TextDecoder();
 const refusalStatus = { NameTaken: 409, Stale: 409, Forbidden: 403, Occupied: 429, Invalid: 422, Storage: 503 };
 
 class Refused extends Error {
-  constructor(status) {
-    super(`Harbour request refused (HTTP ${status})`);
+  constructor(status, reason) {
+    super(`Harbour request refused (${[status === undefined ? null : `HTTP ${status}`, reason]
+      .filter(Boolean).join(' ')})`);
     this.status = status;
+    this.reason = reason;
   }
 }
 
@@ -18,7 +22,7 @@ async function post(url, link, packet) {
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + link.token },
     body: JSON.stringify(packet), signal: link.controller.signal,
   });
-  if (!reply.ok) throw new Refused(reply.status);
+  if (!reply.ok) throw new Refused(reply.status, reply.headers.get('Fleet-Refusal'));
   return reply.json();
 }
 
@@ -71,7 +75,6 @@ export class HarbourSession {
     if (!old) return;
     old.controller.abort();
     old.pending?.reject(new Refused(409));
-    old.unobserve?.();
     old.room?.leave();
     return old.place?.close();
   }
@@ -84,37 +87,58 @@ export class HarbourSession {
     const signal = link.controller.signal;
     try {
       link.token = await this.credential();
-      const place = await openPlace('/ocean/wire', {
-        profile: location.protocol === 'http:' ? 'dev' : 'production',
+      const url = new URL('/ocean/wire', location.href);
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const client = await Client.open({
+        url: url.href, storage: new BrowserStorage('hirsel:' + url.href + ':' + identity.n_place),
+        crashDurable: true, wants: want, kinds: kind, identity,
         credential: async () => encoder.encode(link.token),
+        socket: (address, protocol) => {
+          const socket = new WebSocket(address, protocol);
+          socket.addEventListener('close', event => {
+            if (event.code === 1013) this.refuse(link, new Refused(undefined, 'WebSocket close 1013'));
+          });
+          return socket;
+        },
         onState: state => {
-          if (['Fenced', 'Unbound', 'Incompatible', 'StorageUnavailable'].includes(state)) {
-            this.disconnected(link, new Refused(state === 'Unbound' ? 401 : 503));
+          if (['ConnectDenied', 'Fenced', 'Unbound', 'Incompatible', 'StorageUnavailable'].includes(state)) {
+            this.refuse(link, new Refused(undefined, state));
           }
+        },
+        onPublication: unit => {
+          if (!link.room || unit.tag !== 'Ended' || unit.handle !== link.room.id) return;
+          const reason = unit.reason;
+          this.refuse(link, new Refused(undefined,
+            reason?.tag === 'Refused' ? reason.value.tag : reason?.tag ?? reason ?? 'Room ended'));
         },
       });
       if (signal.aborted) {
-        await place.close();
-        throw new Error('Harbour session closed');
+        await client.close();
+        signal.throwIfAborted();
       }
-      link.place = place;
+      link.place = client;
+      if (link.refusal) throw link.refusal;
+      const place = bind(client);
       let ticket;
       while (!signal.aborted) {
         const result = await place.call.main.open(this.name == null ? { tag: 'None' } :
           { tag: 'Some', value: this.name });
-        if (result.tag !== 'Returned') throw new Refused(result.tag === 'Refused' ? 429 : 503);
+        if (result.tag !== 'Returned') {
+          throw new Refused(undefined, result.tag === 'Refused' ? result.value.tag : result.tag);
+        }
         if (result.value.tag === 'Ok') {
           ticket = result.value.value;
           break;
         }
         const problem = result.value.value;
-        if (problem.tag !== 'Queued') throw new Refused(refusalStatus[problem.tag] ?? 503);
+        if (problem.tag !== 'Queued') throw new Refused(refusalStatus[problem.tag], problem.tag);
         this.onQueue?.(problem.value);
         await new Promise(resolve => setTimeout(resolve, 2000));
       }
       signal.throwIfAborted();
       link.ticket = ticket;
       const opening = Promise.withResolvers();
+      link.rejectOpening = opening.reject;
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
       deadline.addEventListener('abort', () => opening.reject(new Refused(503)), { once: true });
       link.room = place.room.berths.admit({ captain: ticket.captain, generation: ticket.generation }, {
@@ -122,39 +146,36 @@ export class HarbourSession {
           if (this.readRoom(link)) opening.resolve();
         },
         onSeat: self => {
-          if (self === undefined) {
+          if (self !== undefined) return;
+          const grant = link.room.value();
+          if (grant.tag === 'Ready' && grant.value.tag === 'Denied') {
+            this.refuse(link, new Refused(409, 'Denied'));
+          } else {
             link.peer = undefined;
             link.pending?.reject(new Refused(409));
           }
         },
-        onFull: () => {
-          opening.reject(new Refused(429));
-          this.disconnected(link, new Refused(429));
-        },
-        onLost: () => link.pending?.reject(new Refused(429)),
-      });
-      link.unobserve = place.observe(unit => {
-        let status;
-        if (unit.tag === 'Batch' && unit.content.some(change => change.handle === link.room.id)) {
-          const grant = link.room.value();
-          if (grant.tag === 'Ready' && grant.value.tag === 'Denied') status = 409;
-        } else if (unit.tag === 'Ended' && unit.handle === link.room.id) {
-          const reason = unit.reason;
-          const overloaded = reason?.tag === 'Refused' && ['Budget', 'Overloaded'].includes(reason.value.tag);
-          status = overloaded ? 429 : 409;
-        }
-        if (status === undefined) return;
-        const error = new Refused(status);
-        opening.reject(error);
-        this.disconnected(link, error);
+        onFull: () => this.refuse(link, new Refused(undefined, 'Full')),
+        onLost: () => link.pending?.reject(new Refused(undefined, 'Room messages lost')),
       });
       if (this.readRoom(link)) opening.resolve();
       await opening.promise;
+      if (link.refusal) throw link.refusal;
+      link.rejectOpening = undefined;
       link.opening = false;
     } catch (error) {
       if (this.link === link) await this.detach();
-      throw error;
+      throw link.refusal ?? error;
     }
+  }
+
+  refuse(link, error) {
+    if (this.link !== link || link.refusal) return;
+    link.refusal = error;
+    link.rejectOpening?.(error);
+    link.pending?.reject(error);
+    if (link.opening) void link.place?.close();
+    else this.disconnected(link, error);
   }
 
   disconnected(link, error) {

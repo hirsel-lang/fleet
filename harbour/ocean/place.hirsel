@@ -97,10 +97,11 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Usage(Exit(
             status: 64))
         let signing_bytes: Bytes = clone(token)
-        let (take credential, take source) = runner.credential.source(tasks, take signing_bytes, fn(
-            seed: Bytes) -> Option[Bytes] {
+        let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
+            runner.client.worker_cost(CredentialSource), take signing_bytes, fn(seed: Bytes) ->
+            Option[Bytes] {
             Some(clone(seed))
-        })
+        }))
         let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
         let binding = runner.Mint(seed: Binding(arc.new(Keys(world: take token,
             gateway: take gateway))), mint: mint, mint_bytes: 65536,
@@ -132,7 +133,7 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             idle: None)
         let env = peers.Environment(address: ocean_route.resolve().address, keys: result.unwrap(
             runner.client.entry_keys(code.describe(register))), credential: take credential, net,
-            clock, random, tasks)
+            clock, random, tasks, errors)
         let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let world = task.spawn(tasks, bytes 134217728, peers.Job(env: take env,
             requests: take requests, stop: take stop, drained: take drain, seed: 8004,

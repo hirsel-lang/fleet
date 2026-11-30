@@ -7,6 +7,7 @@ pub type Ports: send {
     clock: Clock,
     tasks: Tasks,
     random: Random,
+    errors: Stderr,
 }
 
 pub type Membership {
@@ -20,10 +21,10 @@ pub type Membership {
 pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membership,
     berths.Refusal] waits {
     let value: Bytes = clone(token)
-    let (take credential, take source) = runner.credential.source(ports.tasks, take value, fn(
-        seed: Bytes) -> Option[Bytes] {
+    let (take credential, take source) = result.unwrap(runner.credential.source(ports.tasks,
+        runner.client.worker_cost(CredentialSource), take value, fn(seed: Bytes) -> Option[Bytes] {
         Some(clone(seed))
-    })
+    }))
     let captain_name: Option[String] = clone(name)
     match join(ports, captain_name, credential) {
         Ok((take room, take principal, take ticket)) => Ok(Membership(room: take room,
@@ -39,11 +40,12 @@ fn join(ports: Ports, name: Option[String], credential: runner.credential.Handle
     runner.room_client.Membership[world.Snapshot, world.Intent], runner.Caller, peers.Opened),
     berths.Refusal] waits {
     let socket = std.wsock.defaults(std.http_origin.native_origin())
-    let mut client = runner.client.client_at(ports.tasks, ports.net, ports.clock, ports.random,
-        ports.keys, socket, ports.address, ocean_route.authority(), runner.credential.shared(
-        credential), None, 3000) ?=> |reason| match reason {
+    let mut client = runner.client.client_at(ports.tasks, runner.client.worker_cost(SocketWorkers),
+        ports.net, ports.clock, ports.random, ports.keys, socket, ports.address,
+        ocean_route.authority(), runner.credential.shared(credential), None,
+        3000) ?=> |reason| match reason {
         ConnectDenied => Forbidden,
-        ConnectUnavailable => Occupied,
+        ConnectUnavailable => ConnectUnavailable,
         _ => Storage
     }
     let who = runner.client.bound_caller(client)
@@ -61,12 +63,18 @@ fn join(ports: Ports, name: Option[String], credential: runner.credential.Handle
         _ => return Error(Storage),
     }
     let arg = berths.room_key(who.subject, ticket.generation)
-    let dial = runner.room_client.Dial(tasks: ports.tasks, net: ports.net, address: ports.address,
-        clock: ports.clock, random: ports.random, keys: clone(ports.keys),
-        credential: runner.credential.shared(credential), socket: take socket, entry: 1,
-        arg: take arg, within_ms: 5000, idle_ms: 3000)
+    let dial = runner.room_client.Dial(tasks: ports.tasks, budget: runner.client.worker_cost(
+        SocketWorkers), net: ports.net, address: ports.address, clock: ports.clock,
+        random: ports.random, keys: clone(ports.keys), credential: runner.credential.shared(
+        credential), socket: take socket, entry: 1, arg: take arg, within_ms: 5000, idle_ms: 3000)
     let room: runner.room_client.Membership[world.Snapshot, world.Intent] = runner.room_client.join(
-        take dial) ?=> |_| Forbidden
+        take dial) ?=> |problem| match problem {
+        Underfunded(_) => {
+            let _ = stderr.write(ports.errors, "ocean Room: Underfunded\n")
+            Storage
+        },
+        _ => Forbidden,
+    }
     Ok((take room, take who, take ticket))
 }
 

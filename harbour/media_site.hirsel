@@ -67,6 +67,7 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     }
     let image = match ocean.agents.submit(who, Observe(Some(request.generation))) {
         Ok(take s) => take s,
+        Error(ConnectUnavailable) => return media_refusal(ConnectUnavailable),
         Error(problem) => return Ok(Reply(std.http.response(match problem {
             Stale => 409,
             Occupied => 429,
@@ -76,7 +77,7 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     }
     let answer = match exchange_media(site.media, image, take request, limit, false) {
         Ok(take s) => take s,
-        Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
+        Error(problem) => return media_refusal(problem),
     }
     let wire: std.json.Format[media.seats.State] = result.unwrap(std.json.typed())
     let mut response = result.unwrap(std.http.response_typed(200, wire, answer))
@@ -92,17 +93,29 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     Ok(Reply(take response))
 }
 
+fn media_refusal(problem: media.seats.Failure) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(media.seats.status(problem), b"", false)?
+    let reason: Bytes = match problem {
+        Full => b"Full",
+        ConnectUnavailable => b"ConnectUnavailable",
+        Close1013 => b"WebSocket close 1013",
+        Status(_) => return Ok(Reply(take reply)),
+    }
+    std.http.header(mut reply, b"Fleet-Refusal", take reason)?
+    Ok(Reply(take reply))
+}
+
 fn exchange_media(to: Sender[media.seats.Call], image: ocean.world.Snapshot,
     take request: media.seats.Request, limit: u8, boat: bool) -> Result[media.seats.State,
-    u16] waits {
-    let (reply, response_from): (Sender[Result[media.seats.State, u16]], Receiver[Result[
-        media.seats.State, u16]]) = channel.new(1)
+    media.seats.Failure] waits {
+    let (reply, response_from): (Sender[Result[media.seats.State, media.seats.Failure]], Receiver[
+        Result[media.seats.State, media.seats.Failure]]) = channel.new(1)
     if let Error(_) = channel.try_send(to, media.seats.Call(image: media.seats.policy(image),
         request: take request, limit, boat, reply: take reply)) {
-        return Error(503)
+        return Error(Status(503))
     }
     match channel.receive(response_from) {
         Ok(take answer) => take answer,
-        Error(_) => Error(503),
+        Error(_) => Error(Status(503)),
     }
 }

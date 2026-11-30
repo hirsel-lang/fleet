@@ -382,7 +382,7 @@ def verify_slow_range(origin, entry, suffix):
     length = min(size, suffix)
     sha256 = entry["sha256"]
     if length < size:
-        packed_path = VM / "dist" / RELEASE["release"] / "public" / url.lstrip("/")
+        packed_path = VM / "dist" / url.removeprefix(BASE)
         with packed_path.open("rb") as packed:
             packed.seek(-length, 2)
             sha256 = hashlib.file_digest(packed, "sha256").hexdigest()

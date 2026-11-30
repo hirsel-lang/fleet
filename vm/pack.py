@@ -82,7 +82,13 @@ def pack(cache, root, release, lock, alpine, write_manifest, source_output):
     for name in ("build.py", "terminal.c"):
         source_files["terminal/" + name] = VM / "terminal" / name
     source_files["terminal/guest.js"] = VM.parent / "web" / "vm" / "guest.js"
-    source_files["pack.py"] = VM / "pack.py"
+    # Reproduce the corresponding-source archive already published for this release.
+    published_packer = (
+        "https://raw.githubusercontent.com/hirsel-lang/fleet/"
+        "cd70aa094c20f9abf28807437f830b99ce77a36f/vm/pack.py",
+        "14184a6608b0c4fa944be74079953b363978a7e46d714372a05652dc3ef34cd4",
+    )
+    source_files["pack.py"] = fetch(cache, "pack.py", published_packer)
     binaries = dict(lock["published_modules"], **{"alpine.erofs": inputs["alpine.erofs"][1]})
     binaries[terminal["binary"]] = terminal["sha256"]
     terminal_source = {
@@ -101,9 +107,8 @@ def pack(cache, root, release, lock, alpine, write_manifest, source_output):
         "guest_terminal": terminal_source,
     }
 
-    with tempfile.TemporaryDirectory(dir=root) as scratch:
-        payload = Path(scratch) / release
-        stage = payload / "public" / "vm" / "assets" / release
+    with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
+        stage = Path(scratch) / "dist"
         stage.mkdir(parents=True)
         package = fetch(cache, "unkernel.tgz", inputs["unkernel.tgz"])
         with tarfile.open(package, "r:gz") as archive:
@@ -163,15 +168,15 @@ def pack(cache, root, release, lock, alpine, write_manifest, source_output):
             with path.open("rb") as original, path.with_name(path.name + ".gz").open("wb") as encoded:
                 with gzip.GzipFile(filename="", mode="wb", fileobj=encoded, mtime=0) as compressed:
                     shutil.copyfileobj(original, compressed)
-        destination = root / release
+        destination = root
         if destination.exists():
-            for path in sorted(payload.rglob("*")):
+            for path in sorted(stage.rglob("*")):
                 if path.is_file():
-                    existing = destination / path.relative_to(payload)
+                    existing = destination / path.relative_to(stage)
                     if not existing.is_file() or digest(existing) != digest(path):
                         raise ValueError(f"Existing version differs at {existing}. Move it away before packing.")
         else:
-            payload.rename(destination)
+            stage.rename(destination)
         if write_manifest:
             put_json(manifest, public)
         if source_output is not None:
@@ -192,7 +197,6 @@ def main():
     args = parser.parse_args()
     root = VM / "dist"
     args.cache.mkdir(parents=True, exist_ok=True)
-    root.mkdir(exist_ok=True)
     lock = json.loads((VM / "unkernel.lock.json").read_text(encoding="utf-8"))
     alpine = json.loads((VM / "alpine-sources.lock.json").read_text(encoding="utf-8"))
     print(pack(args.cache, root, lock["release"], lock, alpine,

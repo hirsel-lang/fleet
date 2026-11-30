@@ -1,7 +1,0 @@
-#!/bin/sh
-set -eu
-
-hirsel build harbour/sfu --frozen --package-store /opt/fleet-packages --store /opt/fleet-products -o bin/sfu --dir ocean-config \
-  --grant Clock --grant Tasks --grant Random --grant Stdout \
-  --grant "Net=Connect 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 18005-18005;Listen 0.0.0.0/0 13478-13478;UdpBind ${UDP_BIND}/32 13478-13494;UdpBind ${UDP_BIND}/32 17810-17810;UdpSend 0.0.0.0/0 1-65535" \
-  --set build.root_limit=1610612736

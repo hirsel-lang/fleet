@@ -10,7 +10,7 @@ pub type Change: codec + send = Attach(Bytes, Option[String], bool) | Berth(Byte
     u32])
 
 pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage | NameTaken
-    | Queued(u32)
+    | Queued(u32) | ConnectUnavailable
 
 pub type Tables: shareable + send {
     captains: store.Table[Bytes, Ownership],

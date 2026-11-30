@@ -25,6 +25,7 @@ pub type Environment: send {
     clock: Clock,
     random: Random,
     tasks: Tasks,
+    errors: Stderr,
 }
 
 type Peer: send {
@@ -32,6 +33,7 @@ type Peer: send {
     captain: Bytes,
     session: world.Session,
     alive: Latest[bool],
+    errors: Stderr,
 }
 
 pub type Job: send {
@@ -44,11 +46,14 @@ pub type Job: send {
 }
 
 fn pump(take peer: Peer) waits {
-    let Peer(room: take dial, captain: take captain, session: take session, alive: take alive) =
-        take peer
+    let Peer(room: take dial, captain: take captain, session: take session, alive: take alive,
+        errors) = take peer
     let clock = dial.clock
     let room: Result[runner.room_client.Membership[world.Snapshot, world.Intent],
         runner.room_client.RoomError] = runner.room_client.join(take dial)
+    if let Error(Underfunded(_)) = view room {
+        let _ = stderr.write(errors, "ocean Room: Underfunded\n")
+    }
     if let Ok(take joined) = take room {
         let mut r = take joined
         let mut messages: List[runner.room_client.RoomIn[world.Snapshot, world.Intent]] = list.new()
@@ -120,9 +125,10 @@ fn pump(take peer: Peer) waits {
 }
 
 fn writer(env: Environment) -> Result[runner.client.Client, berths.Refusal] waits {
-    Ok(runner.client.client_at(env.tasks, env.net, env.clock, env.random, env.keys,
-        std.wsock.defaults(std.http_origin.native_origin()), env.address, ocean_route.authority(),
-        runner.credential.shared(env.credential), None, 3000) ?=> |_| Storage)
+    Ok(runner.client.client_at(env.tasks, runner.client.worker_cost(SocketWorkers), env.net,
+        env.clock, env.random, env.keys, std.wsock.defaults(std.http_origin.native_origin()),
+        env.address, ocean_route.authority(), runner.credential.shared(env.credential), None,
+        3000) ?=> |_| Storage)
 }
 
 fn persist(mut link: runner.client.Client, request: berths.Change) -> Result[(berths.Ownership,
@@ -203,12 +209,14 @@ fn open_seat(mut sea: world.Ocean, mut link: runner.client.Client, env: Environm
     }
     let arg = berths.room_key(caller.subject, vessel.generation)
     let alive = latest.new(arc.new(true))
-    let dial = runner.room_client.Dial(tasks: env.tasks, net: env.net, address: env.address,
-        clock: env.clock, random: env.random, keys: clone(env.keys),
-        credential: runner.credential.shared(env.credential), socket: std.wsock.defaults(
-        std.http_origin.native_origin()), entry: 1, arg: take arg, within_ms: 5000, idle_ms: 3000)
+    let dial = runner.room_client.Dial(tasks: env.tasks, budget: runner.client.worker_cost(
+        SocketWorkers), net: env.net, address: env.address, clock: env.clock, random: env.random,
+        keys: clone(env.keys), credential: runner.credential.shared(env.credential),
+        socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 1, arg: take arg,
+        within_ms: 5000, idle_ms: 3000)
     let worker = task.spawn(env.tasks, bytes 8388608, Peer(room: take dial, captain: clone(
-        caller.subject), session: take session, alive: latest.handle(alive)), pump)
+        caller.subject), session: take session, alive: latest.handle(alive), errors: env.errors),
+        pump)
     list.push(mut peers, Connection(ship: vessel.ship, alive: take alive, task: take worker))
     Ok(Opened(captain: clone(caller.subject), ship: vessel.ship, generation: vessel.generation))
 }

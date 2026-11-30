@@ -5,17 +5,20 @@ fn secret_bytes(random: Random) -> Bytes {
     take key
 }
 
-pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
-    argv: Args) -> Result[(), Exit] waits {
+pub fn main(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
+    errors: Stderr, argv: Args) -> Result[(), Exit] waits {
     let endpoint = media_endpoint.resolve(argv)?
+    // The baked grant covers the host address selected at deployment.
+    let relay_slots = 16u16
+    let net = media_endpoint.narrow(parent_net, endpoint, relay_slots)?
     let token = std.file.read_bounded(config, "sfu.token", 32) ?=> |_| Exit(status: 2)
     let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
-    let host_task = start_room(config, net, clock, tasks, random, out, clone(endpoint.origin),
+    let host_task = start_room(config, net, clock, tasks, random, errors, clone(endpoint.origin),
         take stop)?
-    let (take credential, take source) = runner.credential.source(tasks, take token, fn(
-        seed: Bytes) -> Option[Bytes] {
+    let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
+        runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
         Some(clone(seed))
-    })
+    }))
     let dial = media.room.dial(tasks, net, clock, random, runner.credential.shared(credential))
     let name = webrtc_sfu.signal.room_name(dial.arg)
     let media_at = option.unwrap(webrtc_sfu.signal.advertised(endpoint.media,
@@ -48,7 +51,6 @@ pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, o
     let queues = webrtc_sfu.units.media_queues(media.room.CONNECTIONS)
     let repair = webrtc_sfu.peer.DEFAULT_REPAIR
     // Port 13478 receives TURN requests. Ports 13479–13494 serve the relay allocations.
-    let relay_slots = 16u16
     let sockets = option.unwrap(webrtc_sfu.signal.relay_socket_plan(relay_slots,
         queues.datagram_bytes, repair.packets_per_second))
     let bytes_needed = webrtc_sfu.turn_runtime.reserve_bytes(sockets, cfg.streams)
@@ -101,7 +103,7 @@ pub fn main(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, o
     let pool = webrtc_sfu.signal.Pool(tasks, net, clock, random, endpoints: take endpoints,
         policy: webrtc_sfu.sdp.default_policy(), session, limits: pool_limits,
         timing: webrtc_sfu.signal.DEFAULT_TIMING, queues, orders: take orders,
-        reports: take reports, until, relay: Some(webrtc_sfu.signal.RelayLink(
+        reports: take reports, room_log: Some(out), until, relay: Some(webrtc_sfu.signal.RelayLink(
         allocations: take allocations, master: take signal_key, plan: take plan,
         revokes: take revokes)), bridge: None, cascade: None)
     let result = webrtc_sfu.signal.serve_pool(take pool)

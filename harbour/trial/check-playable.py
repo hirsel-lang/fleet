@@ -50,7 +50,7 @@ window.fetch = async (...args) => {
       window.selection = state.watches[0]?.sail;
     }
     const kind = typeof action === 'string' ? action : Object.keys(action)[0];
-    if (!r.ok || kind !== 'Pulse') trace({kind, status:r.status});
+    if (!r.ok || kind !== 'Pulse') trace({kind, status:r.status, refusal:r.headers.get('Fleet-Refusal')});
   }
   return r;
 };

@@ -7,8 +7,8 @@ fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Respo
 }
 
 fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
-    random: Random, take cfg: std.http.Config, take routing: std.router.Router[Harbour],
-    make: scoped[view] fn() -> Harbour, private_dir: Dir, port: u16) -> Result[(),
+    random: Random, errors: Stderr, take cfg: std.http.Config, take routing: std.router.Router[
+    Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, port: u16) -> Result[(),
     std.http.ServeError] waits {
     let mut loopback = string.from("http://127.0.0.1:")
     string.push_u64(mut loopback, int.widen(port))
@@ -27,20 +27,22 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         16)
     let ports = ocean.bridge.Ports(address: ocean.ocean_route.resolve().address,
         keys: result.unwrap(runner.client.entry_keys(code.describe(ocean.main.register))), net,
-        clock, tasks, random)
+        clock, tasks, random, errors)
     let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
         channel.new(16)
     let gateway = match std.file.read_bounded(private_dir, "gateway.token", 32) {
         Ok(take token) => {
-            let (take credential, take source) = runner.credential.source(tasks, take token, fn(
-                seed: Bytes) -> Option[Bytes] {
+            let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
+                runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[
+                Bytes] {
                 Some(clone(seed))
-            })
+            }))
             let hub = task.spawn(tasks, bytes 8388608, ocean.agents.Hub(ports: take ports,
                 credential: runner.credential.shared(credential), requests: take receive),
                 ocean.agents.serve)
             let media = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
-                random, credential: take credential, calls: take media_calls), media.seats.serve)
+                random, errors, credential: take credential, calls: take media_calls),
+                media.seats.serve)
             Some((take source, take media, take hub))
         },
         Error(_) => None,
@@ -72,8 +74,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         mcp.server.Invocation[ocean.agents.Principal]]] {
         plan()
     }, make_stream: mcp.server.promote, drive: mcp.server.drive, retired: None, make_session: None)
-    let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, take cfg,
-        take routing, promotion, None)
+    let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, errors,
+        take cfg, take routing, promotion, None)
     if let Some((take source, take media_worker, take hub)) = take gateway {
         let _ = std.task.cancel_join(take media_worker)
         let _ = std.task.cancel_join(take hub)

@@ -72,10 +72,6 @@ def main():
     write_private(config, "origin", origin.encode(), fleet)
 
     service_credentials(config, fleet)
-    subprocess.run(["/srv/fleet/bin/build-sfu"], env={
-        "PATH": "/opt/hirsel:" + os.defpath, "UDP_BIND": str(ipaddress.IPv4Address(media[0])),
-        "HIRSEL_JOBS": "2",
-    }, check=True)
 
     stopping = False
     native = []

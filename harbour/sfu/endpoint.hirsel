@@ -34,3 +34,26 @@ fn ip_arg(argv: Args, i: u64) -> Option[Ip] {
     }
     std.ingress_policy.parse_ip(text)
 }
+
+fn rule(dir: NetDirection, prefix: Ip, ports: (u16, u16)) -> Rule {
+    Rule(dir, prefix, bits: if prefix == V4(0) {
+        0
+    } else {
+        32
+    }, ports, reach: Any)
+}
+
+pub fn narrow(parent: Net, endpoint: Resolved, relay_slots: u16) -> Result[Net, Exit] {
+    let room = media.room.address()
+    let media_addr = endpoint.media.bind
+    let turn_addr = endpoint.turn.bind
+    let mut rules: List[Rule] = list.new()
+    list.push(mut rules, rule(Connect, room.ip, (room.port, room.port)))
+    list.push(mut rules, rule(Listen, room.ip, (room.port, room.port)))
+    list.push(mut rules, rule(Listen, endpoint.tcp, (turn_addr.port, turn_addr.port)))
+    list.push(mut rules, rule(UdpBind, turn_addr.ip, (turn_addr.port, turn_addr.port +
+        relay_slots)))
+    list.push(mut rules, rule(UdpBind, media_addr.ip, (media_addr.port, media_addr.port)))
+    list.push(mut rules, rule(UdpSend, V4(0), (1, 65535)))
+    Ok(net.narrow(parent, rules) ?=> |_| Exit(status: 2))
+}
