@@ -10,7 +10,7 @@ as [the local launcher](../../README.md). Install Fly's CLI and sign in.
 Captain builds the image and deploys it with this directory's `fly.toml`
 from the same Fleet commit. Release builds require explicit root memory budgets.
 
-The Machine needs one encrypted `fleet_store` volume in the configured region,
+The Machine needs one encrypted `fleet_store_v20` volume in the configured region,
 a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted
 app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
