@@ -84,12 +84,26 @@ label{color:var(--dim);font-size:13px}
 .desk{display:flex;flex-direction:column;gap:2px}
 .panel{display:flex;flex-direction:column;gap:8px;padding:10px 0 4px;border-top:1px solid var(--line)}
 .panel h2{margin:0;font-size:12px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px}
+.panel-head .small{min-height:36px}
+.hint:empty{display:none}
 .panel h3{margin:0;font-size:14px;font-weight:700}
 .panel p{margin:0}
 .panel a{color:var(--accent)}
 .stack{display:flex;flex-direction:column;gap:8px}
-details summary{cursor:pointer;color:var(--dim);font-size:13px;min-height:28px;display:flex;align-items:center}
-details .hint{margin-top:4px}
+/* Helm and Connection fold away so the desktop stays in view; the summary keeps their one-line state. */
+.fold{display:block;padding:0}
+.fold>summary{display:flex;align-items:center;gap:10px;min-height:44px;padding:4px 2px;cursor:pointer;list-style:none;border-radius:8px}
+.fold>summary::-webkit-details-marker{display:none}
+.fold>summary .meta{flex:1;min-width:0;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fold>summary::after{content:"";flex:none;width:7px;height:7px;margin:0 6px 3px 0;border:solid var(--dim);border-width:0 2px 2px 0;
+  transform:rotate(45deg);transition:transform .2s ease}
+.fold[open]>summary::after{transform:rotate(-135deg);margin-bottom:-3px}
+.fold>summary:hover h2{color:var(--accent-hover)}
+.fold>.stack{padding:2px 0 8px}
+.helm-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.helm-row button{padding:8px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (prefers-reduced-motion:reduce){.fold>summary::after{transition:none}}
 
 .phase{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;background:rgba(244,251,255,.06);font-size:13.5px}
 .phase .dot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--warn)}

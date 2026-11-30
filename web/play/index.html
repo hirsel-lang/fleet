@@ -92,32 +92,34 @@
       <div id="nearby-list" class="stack"></div>
     </section>
 
-    <section class="panel" aria-labelledby="helm-h">
-      <h2 id="helm-h">Helm</h2>
-      <div class="row"><button id="moor" class="secondary" type="button">Moor</button>
-        <button id="cast" class="secondary" type="button">Cast off</button>
-        <button id="anchor" class="secondary" type="button">Drop anchor</button></div>
-      <p id="position" class="meta"></p>
-      <label for="route">Charted route</label>
-      <select id="route"><option value="home">Lighthouse berth</option><option value="north">Northern islets</option>
-        <option value="east">Eastern passage</option></select>
-      <p id="waypoint" class="meta"></p>
-      <details><summary>Helm keys</summary><p class="hint">A/D steer. W/S trim. Space anchors. Enter opens your sail. Press Shift twice to return to the helm.</p></details>
-    </section>
+    <details class="panel fold" id="helm-panel">
+      <summary><h2 id="helm-h">Helm</h2><span id="position" class="meta"></span></summary>
+      <div class="stack">
+        <div class="helm-row"><button id="moor" class="secondary" type="button">Moor</button>
+          <button id="cast" class="secondary" type="button">Cast off</button>
+          <button id="anchor" class="secondary" type="button">Drop anchor</button></div>
+        <label for="route">Charted route</label>
+        <select id="route"><option value="home">Lighthouse berth</option><option value="north">Northern islets</option>
+          <option value="east">Eastern passage</option></select>
+        <p id="waypoint" class="meta"></p>
+        <p class="hint">A/D steer. W/S trim. Space anchors. Enter opens your sail. Press Shift twice to return to the helm.</p>
+      </div>
+    </details>
 
-    <section class="panel" aria-labelledby="link-h">
-      <h2 id="link-h">Connection</h2>
-      <p id="media-state" class="meta" role="status"></p>
-      <div class="row"><button id="rejoin" class="ghost" type="button">Reconnect media</button>
-        <label class="check"><input type="checkbox" id="tcp"> TCP relay only</label></div>
-      <p><a href="/measure">Measure this device</a></p>
-    </section>
+    <details class="panel fold" id="link-panel">
+      <summary><h2 id="link-h">Connection</h2><span id="media-state" class="meta" role="status"></span></summary>
+      <div class="stack">
+        <div class="row"><button id="rejoin" class="ghost" type="button">Reconnect media</button>
+          <label class="check"><input type="checkbox" id="tcp"> TCP relay only</label></div>
+        <p><a href="/measure">Measure this device</a></p>
+      </div>
+    </details>
 
     <section id="account" class="panel" aria-labelledby="account-h" hidden>
-      <h2 id="account-h">Boat account</h2>
+      <div class="panel-head"><h2 id="account-h">Boat account</h2>
+        <button id="disconnect" class="danger small" type="button" aria-describedby="disconnect-help">Disconnect boat</button></div>
       <p id="cleanup" class="hint" role="status"></p>
-      <button id="disconnect" class="danger" type="button">Disconnect boat</button>
-      <p class="hint">Signs you out and returns you to this device's guest ship. A desktop Fleet created is deleted; one you attached keeps running at boat.</p>
+      <p id="disconnect-help" class="hint">Returns you to this device's guest ship. A desktop Fleet created is deleted; an attached one keeps running.</p>
     </section>
   </div>
   <button id="reconnect" class="secondary" type="button" hidden>Reconnect now</button>

@@ -217,7 +217,8 @@ export function createControls({ canvas, root, emit, view, touch, reducedMotion 
     e.stopPropagation();
     if (e.repeat) return;
     if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-      const now = performance.now();
+      // Time the gesture by when the keys were pressed, not when this busy page got to them.
+      const now = e.timeStamp;
       if (now - lastShift < 380) {
         lastShift = -1e9;
         view.exitFocus('double-shift');

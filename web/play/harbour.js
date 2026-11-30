@@ -741,6 +741,9 @@ async function start() {
   }
   const shown = NOTICES[account.state.notice];
   if (shown) notice(...shown);
+  // The card itself says who is signed in; the welcome line only needs a moment.
+  if (account.state.notice === 'signed-in')
+    setTimeout(() => { if (el('notice-text').textContent === shown[0]) el('notice').hidden = true; }, 6000);
   if (account.state.signedIn) {
     el('desk').hidden = false;
     el('desk-toggle').setAttribute('aria-expanded', 'true');

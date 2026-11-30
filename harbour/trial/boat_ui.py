@@ -704,6 +704,17 @@ class Browser:
                 actions += [{"type": "keyDown", "value": item}, {"type": "keyUp", "value": item}]
         self.call("POST", "/actions", {"actions": [{"type": "key", "id": "kb", "actions": actions}]})
 
+    def double_shift(self):
+        """Two Shift taps 120 ms apart, stamped with when a person pressed them. WebDriver waits for
+        the page to take each key before it sends the next, so on a busy host its own gaps exceed
+        the gesture's window; the stamped times say what the person did."""
+        start = time.time()
+        for i, kind in enumerate(["rawKeyDown", "keyUp", "rawKeyDown", "keyUp"]):
+            self.call("POST", "/goog/cdp/execute", {"cmd": "Input.dispatchKeyEvent", "params": {
+                "type": kind, "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16,
+                "nativeVirtualKeyCode": 16, "location": 1, "modifiers": 8 if kind == "rawKeyDown" else 0,
+                "timestamp": start + [0, .04, .12, .16][i]}})
+
     def release(self):
         self.call("DELETE", "/actions")
 
@@ -963,6 +974,7 @@ def ocean(suite):
         assert [p["body"] for p in posts] == [{"org": "org-harbour", "sandboxId": "sbx-2c9e04"}], posts
         assert st["counters"]["create"] == st["counters"]["resume"] == st["counters"]["fork"] == 0, st["counters"]
         time.sleep(.8)
+        A.js("document.getElementById('deck').scrollTop = 0")  # the card at rest, as a person first sees it
         A.screenshot(s.evidence / "signed-in-desktop.png")
     s.law("sign-in switches to the boat ship; picking a running sandbox posts that org/id, no create", "mock OAuth+Boat", attach)
 
@@ -1106,10 +1118,7 @@ def ocean(suite):
         assert all(x["status"] == 200 for x in sent if x["sender"] == s.principal(A)), sent
         tail = events[[i for i, e in enumerate(events) if isinstance(e, dict) and e.get("Key") == [16, True]][-1] + 1:]
         assert "Release" in tail or {"Key": [16, False]} in tail, f"blur did not release the held key: {events}"
-        A.keys("", "")
-        # Double-Shift has a 380 ms window; on a loaded host fall back to the Helm button.
-        if A.js(f"return {visible('.hv-focus')}"):
-            A.click(".hv-helm")
+        A.double_shift()
         A.wait("!(" + visible(".hv-focus") + ")", "helm return")
     s.law("take-back (touch) fences the visitor at once and shows pending release until the guest confirms; blur releases",
           "mock Boat (held guest ack)", take_back)
@@ -1188,7 +1197,7 @@ def ocean(suite):
         mark = len(s.state()["inputs"])
         E.js("document.querySelector('.hv-screen').focus()")
         E.keys("a")
-        E.keys("", "")
+        E.double_shift()
         E.wait("!(" + visible(".hv-focus") + ")", "helm")
         E.wait(f"document.getElementById('live').hidden && {text('#phase-text')}.includes('consent changed')", "controls cleared")
         assert not s.state()["inputs"][mark:], "input sent after consent loss"
@@ -1215,6 +1224,7 @@ def ocean(suite):
         assert not problems, problems
         P.js("document.getElementById('deck').scrollTop = 0")
         time.sleep(.8)
+        P.js("document.getElementById('deck').scrollTop = 0")  # the card at rest, as a person first sees it
         P.screenshot(s.evidence / "signed-in-360.png")
         P.tap("#focus-desktop")
         P.wait(visible(".hv-focus"), "phone focus")

@@ -102,7 +102,13 @@ export class SailMedia {
       const retired = this.watches.get(w.sail.ship) !== w || w.video !== video;
       // A callback already queued for a retired watch can still fire; it must not paint anyone's sail.
       if (retired) { log.late.push({ ship: w.sail.ship, generation: w.sail.generation }); return; }
-      if (!this.currentCaptain(w.sail)) { this.clear(w); this.update(this); return; }
+      if (!this.currentCaptain(w.sail)) {
+        this.clear(w);
+        this.update(this);
+        // A held decoder keeps calling back whichever of this callback or sync() retired it first.
+        if (log.holdRetired) w.frame = video.requestVideoFrameCallback(decoded);
+        return;
+      }
       if (w.canvas.width !== video.videoWidth) { w.canvas.width = video.videoWidth; w.canvas.height = video.videoHeight; }
       ctx.drawImage(video, 0, 0);
       const first = !w.last;
