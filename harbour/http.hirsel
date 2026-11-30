@@ -1,21 +1,15 @@
 type Harbour: send {
     web_files: Arc[std.assets.Manifest],
-    release_files: Arc[std.assets.Manifest],
     browser: Option[BrowserSite],
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
 
-const VERSION: String = "unkernel-0.2.0-261128-df6d726-fleet.3"
-
 const STREAMS_MAX: u64 = 16
 
 fn document_headers(mut reply: std.http.Response) -> Result[(), std.http.HandlerError] {
-    std.http.header(mut reply, b"Cross-Origin-Opener-Policy", b"same-origin")?
-    std.http.header(mut reply, b"Cross-Origin-Embedder-Policy", b"require-corp")?
-    std.http.header(mut reply, b"Cross-Origin-Resource-Policy", b"same-origin")?
     std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
     std.http.header(mut reply, b"Content-Security-Policy",
-        b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'")
+        b"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'")
 }
 
 fn asset(req: std.http.Request, files: std.assets.Manifest) -> Result[std.http.Outcome,
@@ -27,67 +21,66 @@ fn asset(req: std.http.Request, files: std.assets.Manifest) -> Result[std.http.O
 
 fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let segments = std.http.segments(req)
-    if list.len(segments) >= 2 && segments[0] == "vm" && segments[1] == "assets" {
-        return asset(req, state.release_files)
-    }
     asset(req, state.web_files)
 }
 
-fn licenses(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    _state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let mut url = string.from("/vm/assets/")
-    string.push(mut url, VERSION)
-    string.push(mut url, "/licenses.html")
-    let mut reply = std.http.response(302, b"", false)?
-    std.http.header(mut reply, b"Location", std.http.copy_bytes(string.as_bytes(url)))?
-    document_headers(mut reply)?
-    Ok(Reply(take reply))
-}
-
-fn boot_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+fn play_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     _state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut reply = std.http.response(302, b"", false)?
-    std.http.header(mut reply, b"Location", if let Some(_) = view _state.browser {
-        b"/play/index.html"
-    } else {
-        b"/vm/boot.html"
-    })?
+    std.http.header(mut reply, b"Location", b"/play/index.html")?
     document_headers(mut reply)?
     Ok(Reply(take reply))
 }
 
 fn mount_routes(mut routes: std.router.Builder[Harbour]) {
     for method in["GET", "HEAD"] {
-        result.unwrap(std.router.add(mut routes, method, "/", std.router.raw(boot_page)))
-        result.unwrap(std.router.add(mut routes, method, "/licenses", std.router.raw(licenses)))
+        result.unwrap(std.router.add(mut routes, method, "/", std.router.raw(play_page)))
         result.unwrap(std.router.add(mut routes, method, "/{path...}", std.router.raw(
             static_asset)))
     }
 }
 
-fn listen_port(argv: Args) -> Result[u16, Exit] {
-    if args.len(argv) > 1 {
+// argv: [port] [--boat-mock https://localhost:N]. The mock's root certificate
+// is private_dir/boat-mock.pem; without the flag Harbour talks only to boat.dev.
+fn listen_port(argv: Args) -> Result[(u16, Option[String]), Exit] {
+    let n = args.len(argv)
+    if n != 0 && n != 1 && n != 3 {
         return Error(Exit(status: 2))
     }
-    match args.get(argv, 0) {
-        None => Ok(8080),
+    let port = match args.get(argv, 0) {
+        None => 8080u16,
         Some(port) => {
             let parsed: Result[u16, ParseError] = int.parse(port)
-            Ok(parsed ?=> |_| Exit(status: 2))
+            parsed ?=> |_| Exit(status: 2)
         },
     }
+    if n == 3 {
+        if args.get(argv, 1) != Some("--boat-mock") {
+            return Error(Exit(status: 2))
+        }
+        let Some(mock) = args.get(argv, 2) else {
+            return Error(Exit(status: 2))
+        }
+        return Ok((port, Some(string.from(mock))))
+    }
+    Ok((port, None))
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
-    vm: Dir, private_dir: Dir, errors: Stderr) -> Result[(), Exit] waits {
-    let port = listen_port(argv)?
+    private_dir: Dir, errors: Stderr, vars: Env, client_secret: Secret,
+    wrapping_key: Secret) -> Result[(), Exit] waits {
+    let (port, mock_origin) = listen_port(argv)?
+    let mock: Option[(String, Bytes)] = match take mock_origin {
+        Some(take origin) => {
+            let pem = std.file.read_bounded(private_dir, "boat-mock.pem", 8192) ?=> |_| Exit(
+                status: 2)
+            Some((take origin, take pem))
+        },
+        None => None,
+    }
+    let boat = BoatConfig(vars, client_secret: secret.share(client_secret), wrapping_key: secret.share(wrapping_key),
+        mock: take mock)
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let mut mount: List[String] = list.new()
-    list.push(mut mount, "vm")
-    list.push(mut mount, "assets")
-    list.push(mut mount, string.from(VERSION))
-    let release_files = arc.new(result.unwrap(std.assets.from_dir(vm, take mount)))
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32), port),
         128))
     let mut listeners: List[Listener] = list.new()
@@ -96,6 +89,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     mount_routes(mut routes)
     mount_media(mut routes)
     mount_boats(mut routes)
+    mount_auth(mut routes)
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
     let mut cfg = std.http.defaults()
@@ -106,11 +100,10 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(web_files: arc.share(web_files), release_files: arc.share(release_files),
-            browser: None, agent: None)
+        Harbour(web_files: arc.share(web_files), browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
-        take routing, make, private_dir, address.port)
+        take routing, make, private_dir, address.port, take boat)
     service ?=> |_| Exit(status: 1)
     Ok(())
 }

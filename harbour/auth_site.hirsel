@@ -1,0 +1,677 @@
+// Same-origin Boat sign-in, session bootstrap and the Fleet-only Place credential.
+// Mutations need the session cookie, the exact configured Origin, same-origin
+// fetch evidence and the synchronizer token.
+const COOKIE_SECURE: String = "__Host-fleet-session"
+
+const COOKIE_LOCAL: String = "fleet-session-local"
+
+const COOKIE_MAX_AGE_S: i64 = 86400
+
+const PLACE_TTL_MS: u64 = 60000
+
+const FORM_MAX: u64 = 4096
+
+type AccountSite: send {
+    clock: Clock,
+    random: Random,
+    origin: String,
+    ledger: Sender[LedgerCall],
+    worker: Sender[WorkerCall],
+    place_key: Option[Secret],
+}
+
+fn share_site(site: AccountSite) -> AccountSite {
+    AccountSite(clock: site.clock, random: site.random, origin: clone(site.origin),
+        ledger: channel.sender(site.ledger), worker: channel.sender(site.worker),
+        place_key: match view site.place_key {
+            Some(k) => Some(secret.share(k)),
+            None => None,
+        })
+}
+
+type SessionReply: codec + send {
+    signed_in: bool,
+    csrf: String,
+    name: Option[String],
+    ship: Option[u32],
+    generation: Option[u64],
+    scopes: List[String],
+    standing: Option[String],
+    phase: Option[String],
+    provenance: Option[String],
+    org: Option[String],
+    target: Option[String],
+    cleanup: Option[String],
+    attach: bool,
+    create: bool,
+    control: bool,
+}
+
+type PlaceReply: codec + send {
+    credential: String,
+    expires_at: u64,
+}
+
+type AttachRequest: codec + send {
+    org: String,
+    id: String,
+}
+
+type CreateRequest: codec + send {
+    org: String,
+    environment: Option[String],
+}
+
+type OptionsReply: codec + send {
+    org: String,
+    sandboxes: List[Choice],
+}
+
+fn mount_auth(mut routes: std.router.Builder[Harbour]) {
+    result.unwrap(std.router.add(mut routes, "GET", "/auth/session", std.router.raw(
+        session_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/auth/boat/callback", std.router.raw(
+        callback_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/boat/options", std.router.raw(
+        options_route)))
+    result.unwrap(std.router.add(mut routes, "POST", "/auth/boat/start", std.router.Route(
+        handler: start_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/auth/boat/disconnect", std.router.Route(
+        handler: disconnect_route, body_max: Some(FORM_MAX), upgrade_bytes: None,
+        stream_bytes: None, steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/auth/place-credential", std.router.Route(
+        handler: place_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/boat/attach", std.router.Route(
+        handler: attach_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/boat/create", std.router.Route(
+        handler: create_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
+}
+
+fn cookie_name(site: AccountSite) -> String {
+    if string.starts_with(site.origin, "https://") {
+        string.from(COOKIE_SECURE)
+    } else {
+        string.from(COOKIE_LOCAL)
+    }
+}
+
+fn random_bytes(random: Random, n: u64) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(n)
+    list.fill(mut raw, n, 0)
+    host.random(random, mut raw)
+    take raw
+}
+
+// A fresh browser session: the cookie holds id.secret; the Store holds only the
+// secret's digest and the synchronizer token.
+fn new_session(site: AccountSite) -> (String, ocean.accounts.Fresh) {
+    let id: String = std.base64.encode_url(random_bytes(site.random, 16), false)
+    let secret_text = std.base64.encode_url(random_bytes(site.random, 32), false)
+    let digest = digest_of(string.as_bytes(secret_text))
+    let mut cookie: String = clone(id)
+    string.push(mut cookie, ".")
+    string.push(mut cookie, secret_text)
+    (take cookie, ocean.accounts.Fresh(id: take id, digest: take digest, csrf: random_bytes(
+        site.random, 32)))
+}
+
+fn session_cookie(req: std.http.Request, site: AccountSite) -> Result[Option[
+    ocean.accounts.Credential], u16] {
+    let Some(raw) = std.http.field(req, b"cookie") else {
+        return Ok(None)
+    }
+    if let Some(_) = std.http.field_at(req, b"cookie", 1) {
+        return Error(400)
+    }
+    let mut pairs: List[std.http_cookie.Pair] = list.new()
+    if let Error(_) = std.http_cookie.parse_cookie(raw, 32, mut pairs) {
+        return Error(400)
+    }
+    let name = cookie_name(site)
+    let mut found: Option[ocean.accounts.Credential] = None
+    for pair in pairs {
+        if list.slice(raw, pair.name.start, pair.name.end) != string.as_bytes(name) {
+            continue
+        }
+        if let Some(_) = view found {
+            return Error(400)
+        }
+        let value = list.slice(raw, pair.value.start, pair.value.end)
+        if list.len(value) != 66 || value[22] != b'.' {
+            return Ok(None)
+        }
+        let Ok(id) = string.from_utf8(clone(list.slice(value, 0, 22))) else {
+            return Ok(None)
+        }
+        found = Some(ocean.accounts.Credential(id: take id, digest: digest_of(clone(list.slice(
+            value, 23, 66)))))
+    }
+    Ok(take found)
+}
+
+fn set_cookie(mut reply: std.http.Response, site: AccountSite, value: String) -> Result[(),
+    std.http.HandlerError] {
+    let mut cookie: Bytes = list.new()
+    let name = cookie_name(site)
+    std.http_cookie.write_set_cookie(mut cookie, string.as_bytes(name), string.as_bytes(value),
+        None, Some(b"/"), None, Some(COOKIE_MAX_AGE_S), string.starts_with(site.origin,
+        "https://"), true, Some(Lax)) ?=> |_| HeaderInvalid
+    std.http.header(mut reply, b"Set-Cookie", take cookie)
+}
+
+fn private_headers(mut reply: std.http.Response) -> Result[(), std.http.HandlerError] {
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    std.http.header(mut reply, b"Referrer-Policy", b"no-referrer")?
+    std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")
+}
+
+fn bare(code: u16) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(code, b"", false)?
+    private_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn see_other(take location: String, cookie: Option[(AccountSite, String)]) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let mut reply = std.http.response(303, b"", false)?
+    std.http.header(mut reply, b"Location", string.into_bytes(take location))?
+    if let Some((site, value)) = view cookie {
+        set_cookie(mut reply, site, value)?
+    }
+    private_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn standing_text(s: ocean.berths.Standing) -> String {
+    string.from(match s {
+        Active => "active",
+        NeedsConsent => "needs_consent",
+        Disconnected => "disconnected",
+    })
+}
+
+fn phase_text(p: ocean.berths.BindingPhase) -> String {
+    string.from(match view p {
+        Planned => "planned",
+        Issued => "creating",
+        Bound => "bound",
+        Retiring => "retiring",
+        Deleting => "deleting",
+        Unresolved(_) => "unresolved",
+    })
+}
+
+fn has_scope(scopes: List[String], wanted: String) -> bool {
+    for s in scopes {
+        if s == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn project(v: ocean.accounts.View) -> SessionReply {
+    let signed_in = v.user != None
+    let active = match view v.standing {
+        Some(Active) => true,
+        _ => false,
+    }
+    let control = active && has_scope(v.scopes, "desktop") && has_scope(v.scopes, "exec")
+    SessionReply(signed_in, csrf: std.base64.encode_url(v.csrf, false), name: clone(v.name),
+        ship: v.ship, generation: v.generation, scopes: clone(v.scopes), standing: match view
+        v.standing {
+        Some(s) => Some(standing_text(clone(s))),
+        None => None,
+    }, phase: match view v.phase {
+        Some(p) => Some(phase_text(p)),
+        None => None,
+    }, provenance: match view v.provenance {
+        Some(Owned) => Some(string.from("owned")),
+        Some(Borrowed) => Some(string.from("borrowed")),
+        None => None,
+    }, org: clone(v.org), target: clone(v.target), cleanup: clone(v.cleanup),
+        attach: control && has_scope(v.scopes, "sandbox.read"), create: control && has_scope(
+        v.scopes, "sandbox.create") && has_scope(v.scopes, "sandbox.delete-own"), control)
+}
+
+fn json_reply(code: u16, v: ocean.accounts.View, cookie: Option[(AccountSite, String)]) -> Result[
+    std.http.Outcome, std.http.HandlerError] {
+    let format: std.json.Format[SessionReply] = result.unwrap(std.json.typed())
+    let mut reply = std.http.response_typed(code, format, project(v)) ?=> |_| HeaderInvalid
+    if let Some((site, value)) = view cookie {
+        set_cookie(mut reply, site, value)?
+    }
+    private_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn account_site(state: Harbour) -> Option[View[AccountSite]] in state {
+    let Some(browser) = view state.browser else {
+        return None
+    }
+    match view browser.accounts {
+        Some(site) => Some(site),
+        None => None,
+    }
+}
+
+fn same_origin_fetch(req: std.http.Request) -> bool {
+    match std.http.field(req, b"sec-fetch-site") {
+        Some(value) => value == b"same-origin" && std.http.field_at(req, b"sec-fetch-site", 1) ==
+            None,
+        None => true,
+    }
+}
+
+// The session for a request, or a new visitor session the caller must set.
+fn current_session(req: std.http.Request, site: AccountSite) -> Result[(ocean.accounts.View, Option[
+    String]), u16] waits {
+    if let Some(c) = session_cookie(req, site)? {
+        match viewed(ledger(site.ledger, Look(clone(c)))) {
+            Ok(take v) => {
+                if v.user != None {
+                    let _ = ledger(site.ledger, Touch(take c))
+                }
+                return Ok((take v, None))
+            },
+            Error(401) => {},
+            Error(s) => return Error(s),
+        }
+    }
+    let (cookie, f) = new_session(site)
+    let v = viewed(ledger(site.ledger, Visit(take f, None)))?
+    Ok((take v, Some(take cookie)))
+}
+
+fn form_field(body: Bytes, name: Bytes) -> Result[Option[Bytes], u16] {
+    let mut at = 0u64
+    let mut found: Option[Bytes] = None
+    let mut key: Bytes = list.new()
+    let mut value: Bytes = list.new()
+    loop {
+        list.clear(mut key)
+        list.clear(mut value)
+        match std.uri.read_form_pair(body, at, mut key, mut value) {
+            Ok(Some(next)) => {
+                if key == name {
+                    if found != None {
+                        return Error(400)
+                    }
+                    found = Some(clone(value))
+                }
+                at = next
+            },
+            Ok(None) => break,
+            Error(_) => return Error(400),
+        }
+    }
+    Ok(take found)
+}
+
+// Checks Origin, fetch metadata, session and synchronizer token for a mutation.
+fn guard(req: std.http.Request, site: AccountSite, form: Option[Bytes]) -> Result[(
+    ocean.accounts.Credential, ocean.accounts.View), u16] waits {
+    if !std.http.origin_matches(req, site.origin) || !same_origin_fetch(req) {
+        return Error(403)
+    }
+    let Some(c) = session_cookie(req, site)? else {
+        return Error(401)
+    }
+    let v = viewed(ledger(site.ledger, Look(clone(c))))?
+    let presented: Bytes = match std.http.field(req, b"x-fleet-csrf") {
+        Some(h) => {
+            if std.http.field_at(req, b"x-fleet-csrf", 1) != None {
+                return Error(400)
+            }
+            clone(h)
+        },
+        None => match view form {
+            Some(body) => match form_field(body, b"csrf")? {
+                Some(take t) => take t,
+                None => return Error(403),
+            },
+            None => return Error(403),
+        },
+    }
+    let Some(token) = std.base64.decode_url(presented, false) else {
+        return Error(403)
+    }
+    if list.len(token) != 32 || !std.hmac.equal(token, v.csrf) {
+        return Error(403)
+    }
+    if v.user != None {
+        let _ = ledger(site.ledger, Touch(clone(c)))
+    }
+    Ok((take c, take v))
+}
+
+fn body_of(mut out: std.http.Responder) -> Result[Bytes, u16] waits {
+    Ok(std.http.read_body(mut out) ?=> |problem| problem.status)
+}
+
+fn session_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    if !same_origin_fetch(req) {
+        return bare(403)
+    }
+    match current_session(req, site) {
+        Ok((take v, take cookie)) => json_reply(200, v, match take cookie {
+            Some(take c) => Some((share_site(site), take c)),
+            None => None,
+        }),
+        Error(s) => bare(s),
+    }
+}
+
+fn callback_url(site: AccountSite) -> String {
+    let mut url: String = clone(site.origin)
+    string.push(mut url, boat_api.oauth.CALLBACK)
+    take url
+}
+
+fn start_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let body = match body_of(mut out) {
+        Ok(take b) => take b,
+        Error(s) => return bare(s),
+    }
+    let (c, _) = match guard(req, site, Some(clone(body))) {
+        Ok(take g) => take g,
+        Error(s) => return bare(s),
+    }
+    let (reply, from): (Sender[Result[String, u16]], Receiver[Result[String, u16]]) =
+        channel.new(1)
+    match ask(site.worker, Start(take c, callback_url(site), take reply), from) {
+        Ok(take url) => see_other(take url, None),
+        Error(s) => bare(s),
+    }
+}
+
+// OAuth redirects carry form-encoded queries (RFC 6749 4.1.2), where `+` is a
+// space; std.http.query_param decodes only percent escapes.
+fn query_text(req: std.http.Request, name: String, max: u64) -> Result[Option[String], u16] {
+    let raw: Bytes = clone(std.http.query(req))
+    match form_field(raw, string.as_bytes(name))? {
+        Some(take v) => {
+            if list.len(v) == 0 || list.len(v) > max {
+                return Error(400)
+            }
+            Ok(Some(string.from_utf8(take v) ?=> |_| 400u16))
+        },
+        None => Ok(None),
+    }
+}
+
+fn callback_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let Ok(Some(c)) = session_cookie(req, site) else {
+        return see_other(string.from("/?boat=session"), None)
+    }
+    let parsed = match (query_text(req, "state", 128), query_text(req, "code", 2048), query_text(
+        req, "iss", 256), query_text(req, "error", 128)) {
+        (Ok(Some(take s)), Ok(take code), Ok(take iss), Ok(take err)) => (take s, take code,
+            take iss, take err),
+        _ => return bare(400),
+    }
+    let (state_text, code, iss, err) = take parsed
+    let refused = err != None
+    let Some(take grant_code) = take code else {
+        // Denied or malformed: spend the ceremony so the state can never be reused.
+        let digest = digest_of(string.as_bytes(state_text))
+        if let Ok(Started(_)) = ledger(site.ledger, Consume(take c, clone(digest), take iss)) {
+            let _ = ledger(site.ledger, Fail(take digest))
+        }
+        return see_other(string.from(if refused {
+            "/?boat=denied"
+        } else {
+            "/?boat=failed"
+        }), None)
+    }
+    if refused {
+        return bare(400)
+    }
+    let (cookie, f) = new_session(site)
+    let (reply, from): (Sender[Result[ocean.accounts.View, u16]], Receiver[Result[
+        ocean.accounts.View, u16]]) = channel.new(1)
+    match ask(site.worker, Finish(take c, take state_text, take grant_code, take iss, take f,
+        take reply), from) {
+        Ok(_) => see_other(string.from("/"), Some((share_site(site), take cookie))),
+        Error(_) => see_other(string.from("/?boat=failed"), None),
+    }
+}
+
+fn disconnect_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let body = match body_of(mut out) {
+        Ok(take b) => take b,
+        Error(s) => return bare(s),
+    }
+    let (c, _) = match guard(req, site, Some(clone(body))) {
+        Ok(take g) => take g,
+        Error(s) => return bare(s),
+    }
+    let (cookie, f) = new_session(site)
+    let v = match viewed(ledger(site.ledger, Disconnect(take c, take f))) {
+        Ok(take v) => take v,
+        Error(s) => return bare(s),
+    }
+    let _ = channel.try_send(site.worker, Wake)
+    if let Some(_) = std.http.field(req, b"x-fleet-csrf") {
+        return json_reply(200, v, Some((share_site(site), take cookie)))
+    }
+    see_other(string.from("/"), Some((share_site(site), take cookie)))
+}
+
+fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let _ = body_of(mut out)
+    let (c, v) = match guard(req, site, None) {
+        Ok(take g) => take g,
+        Error(s) => return bare(s),
+    }
+    if v.user == None {
+        return bare(401)
+    }
+    let Some(key) = view site.place_key else {
+        return bare(503)
+    }
+    let now = host.wall_ms(site.clock)
+    let ttl = order.min(PLACE_TTL_MS, int.saturating_sub(v.expires_at, now))
+    let signer = std.jwt.signer(EdDsa, site.random, secret.share(key))
+    let session = auth.Session(origin: store.StoreId(hi: 0x666c656574u64, lo: 1),
+        id: clone(c.id), subject: clone(v.subject), expires_at_ms: v.expires_at)
+    let Ok(token) = auth.mint_scoped(signer, EdDsa, ocean.main.place_scope(site.origin), session,
+        now, ttl) else {
+        return bare(503)
+    }
+    let format: std.json.Format[PlaceReply] = result.unwrap(std.json.typed())
+    let mut reply = std.http.response_typed(200, format, PlaceReply(credential: take token,
+        expires_at: now + ttl)) ?=> |_| HeaderInvalid
+    private_headers(mut reply)?
+    Ok(Reply(take reply))
+}
+
+fn plain_id(text: String, max: u64) -> bool {
+    if string.byte_len(text) == 0 || string.byte_len(text) > max {
+        return false
+    }
+    for byte in string.as_bytes(text) {
+        if !(int.is_ascii_alpha(byte) || int.is_ascii_digit(byte) || byte == b'_' || byte == b'-' ||
+            byte == b'.') {
+            return false
+        }
+    }
+    true
+}
+
+fn signed_user(v: ocean.accounts.View) -> Result[String, u16] {
+    match view v.user {
+        Some(u) => Ok(clone(u)),
+        None => Error(401),
+    }
+}
+
+fn options_route(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    if !same_origin_fetch(req) {
+        return bare(403)
+    }
+    let Ok(Some(c)) = session_cookie(req, site) else {
+        return bare(401)
+    }
+    let v = match viewed(ledger(site.ledger, Look(take c))) {
+        Ok(take v) => take v,
+        Error(s) => return bare(s),
+    }
+    let user = match signed_user(v) {
+        Ok(take u) => take u,
+        Error(s) => return bare(s),
+    }
+    let org = match query_text(req, "org", 64) {
+        Ok(Some(take o)) => take o,
+        Ok(None) => string.from("personal"),
+        Error(s) => return bare(s),
+    }
+    if !plain_id(org, 64) {
+        return bare(400)
+    }
+    let (reply, from): (Sender[Result[List[Choice], u16]], Receiver[Result[List[Choice], u16]]) =
+        channel.new(1)
+    match ask(site.worker, Options(take user, clone(org), take reply), from) {
+        Ok(take rows) => {
+            let format: std.json.Format[OptionsReply] = result.unwrap(std.json.typed())
+            let mut out = std.http.response_typed(200, format, OptionsReply(org: take org,
+                sandboxes: take rows)) ?=> |_| HeaderInvalid
+            private_headers(mut out)?
+            Ok(Reply(take out))
+        },
+        Error(s) => bare(s),
+    }
+}
+
+fn attach_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let body = match body_of(mut out) {
+        Ok(take b) => take b,
+        Error(s) => return bare(s),
+    }
+    let (c, v) = match guard(req, site, None) {
+        Ok(take g) => take g,
+        Error(s) => return bare(s),
+    }
+    let user = match signed_user(v) {
+        Ok(take u) => take u,
+        Error(s) => return bare(s),
+    }
+    let format: std.json.Format[AttachRequest] = result.unwrap(std.json.typed())
+    let Ok(request) = std.json.decode_typed(format, take body, FORM_MAX) else {
+        return bare(400)
+    }
+    if !plain_id(request.org, 64) || !plain_id(request.id, 64) {
+        return bare(400)
+    }
+    let (reply, from): (Sender[Result[ocean.accounts.View, u16]], Receiver[Result[
+        ocean.accounts.View, u16]]) = channel.new(1)
+    match ask(site.worker, Choose(take c, take user, clone(request.org), clone(request.id),
+        take reply), from) {
+        Ok(take attached) => json_reply(200, attached, None),
+        Error(s) => bare(s),
+    }
+}
+
+fn create_body(name: String, intent: String, environment: Option[String]) -> Bytes {
+    let mut body = string.from("{\"name\":\"")
+    string.push(mut body, name)
+    string.push(mut body, "\",\"ttlSeconds\":3600,\"noEnv\":true,")
+    if let Some(e) = view environment {
+        string.push(mut body, "\"environment\":\"")
+        string.push(mut body, e)
+        string.push(mut body, "\",")
+    }
+    string.push(mut body, "\"labels\":{\"fleet.intent\":\"")
+    string.push(mut body, intent)
+    string.push(mut body, "\"}}")
+    string.into_bytes(take body)
+}
+
+fn create_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let body = match body_of(mut out) {
+        Ok(take b) => take b,
+        Error(s) => return bare(s),
+    }
+    let (c, v) = match guard(req, site, None) {
+        Ok(take g) => take g,
+        Error(s) => return bare(s),
+    }
+    if v.user == None {
+        return bare(401)
+    }
+    let format: std.json.Format[CreateRequest] = result.unwrap(std.json.typed())
+    let Ok(request) = std.json.decode_typed(format, take body, FORM_MAX) else {
+        return bare(400)
+    }
+    if !plain_id(request.org, 64) {
+        return bare(400)
+    }
+    if let Some(e) = view request.environment {
+        if !plain_id(e, 64) {
+            return bare(400)
+        }
+    }
+    // The intent, idempotency key and body are frozen before any provider send.
+    let intent = std.hex.encode(random_bytes(site.random, 16))
+    let key = std.base64.encode_url(random_bytes(site.random, 32), false)
+    let mut name = string.from("fleet-")
+    string.push(mut name, string.slice(intent, 0, 12))
+    let frozen = create_body(name, intent, clone(request.environment))
+    let next = match viewed(ledger(site.ledger, Create(take c, clone(request.org), clone(
+        request.environment), take intent, take key, take frozen, v.epoch))) {
+        Ok(take updated) => take updated,
+        Error(s) => return bare(s),
+    }
+    let _ = channel.try_send(site.worker, Wake)
+    json_reply(202, next, None)
+}
+
+/// The signed-in captain for a gateway request, from the session cookie.
+pub fn session_captain(req: std.http.Request, site: AccountSite) -> Option[Bytes] waits {
+    let Ok(Some(c)) = session_cookie(req, site) else {
+        return None
+    }
+    let Ok(v) = viewed(ledger(site.ledger, Look(take c))) else {
+        return None
+    }
+    if v.user == None {
+        return None
+    }
+    Some(clone(v.subject))
+}

@@ -2,11 +2,33 @@
 version = 2
 
 [[package]]
+id = "auth@1"
+source = "toolchain"
+edges = ["effect@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "effect@1"
+source = "toolchain"
+edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
 id = "hirsel.ai/dtls@1"
 version = "1.0.0"
 root = "sha256:20a07809c27d847a0018e74832f7d64ee864dcd3e250e34286e7bfacf3bec7d8"
 source = "via:hirsel.ai/webrtc_sfu@1"
 edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/boat_api@1"
+version = "1.0.0"
+source = "member:harbour/boat_api"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/boat_api_probe@1"
+version = "1.0.0"
+source = "member:harbour/boat_api/probe"
+edges = ["hirsel.ai/fleet/boat_api@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/captain@1"
@@ -18,7 +40,7 @@ edges = ["std@1"]
 id = "hirsel.ai/fleet/harbour@1"
 version = "1.0.0"
 source = "member:harbour"
-edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "mcp@1", "runner@1", "std@1"]
+edges = ["auth@1", "hirsel.ai/fleet/boat_api@1", "hirsel.ai/fleet/media@1", "hirsel.ai/fleet/ocean@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/media@1"
@@ -30,7 +52,7 @@ edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/webrtc_sfu@1", "runner@1", "std@1
 id = "hirsel.ai/fleet/ocean@1"
 version = "1.0.0"
 source = "member:harbour/ocean"
-edges = ["hirsel.ai/fleet/sailing@1", "mcp@1", "runner@1", "std@1", "store@1"]
+edges = ["auth@1", "hirsel.ai/fleet/sailing@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/fleet/room_trial@1"

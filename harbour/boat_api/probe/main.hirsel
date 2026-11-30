@@ -1,0 +1,64 @@
+pub fn main(argv: Args, vars: Env, net: Net, clock: Clock, tasks: Tasks, fixture: Dir,
+    client_secret: Secret, wrapping_key: Secret) -> Result[(), String] waits {
+    let Some(mock) = args.get(argv, 0) else {
+        return Error("mock address is required")
+    }
+    let Some(mode) = args.get(argv, 1) else {
+        return Error("probe argument is required")
+    }
+    let pem = std.file.read_bounded(fixture, "cert.pem", 8192) ?=> |_| "fixture certificate"
+    let p = boat.oauth.connect(net, clock, tasks, vars, secret.share(client_secret), secret.share(
+        wrapping_key), Some((string.from(mock), take pem))) ?=> |_| "provider configuration"
+    let attempt = boat.oauth.discover(p)
+    if mode == "bad-metadata" {
+        if let Error(_) = view attempt {
+            return Ok(())
+        }
+        return Error("accepted invalid metadata")
+    }
+    let endpoints = attempt ?=> |problem| match problem {
+        Transport(Resolve(NeedsHirselLauncher)) => "discovery needs the Hirsel launcher",
+        Transport(Resolve(_)) => "discovery could not resolve localhost",
+        Transport(Http(Connect(Denied))) => "discovery connection denied",
+        Transport(Http(Connect(Tls(Certificate(_))))) => "discovery TLS certificate failed",
+        Transport(Http(Connect(Tls(_)))) => "discovery TLS handshake failed",
+        Transport(Http(Connect(_))) => "discovery connection failed",
+        Transport(Http(Deadline)) => "discovery timed out",
+        Transport(Http(InvalidRequest)) => "discovery request was invalid",
+        Transport(_) => "discovery transport failed",
+        Response => "discovery response rejected",
+        Refused(_, _) => "discovery HTTP refused",
+        Config => "discovery configuration refused",
+    }
+    let redirect = "http://localhost:8080/auth/boat/callback"
+    let authorization = boat.oauth.authorize(p, endpoints, redirect, "public-state",
+        "public-challenge") ?=> |_| "authorize URL"
+    let uri = std.uri.parse(authorization) ?=> |_| "authorize URI"
+    if uri.query == None || std.string.find(authorization, 0, "code_challenge_method=S256") ==
+        None {
+        return Error("authorize URL did not request S256")
+    }
+    let verifier = boat.oauth.wrap(p, b"verifier") ?=> |_| "seal verifier"
+    let grant = boat.oauth.exchange(p, endpoints, redirect, "c o+d&e=%", verifier)
+    if mode == "redirect-token" {
+        if let Error(Refused(302, _)) = view grant {
+            return Ok(())
+        }
+        return Error("accepted token redirect")
+    }
+    let tokens = grant ?=> |_| "token exchange"
+    if list.len(tokens.scopes) != 2 || tokens.scopes[0] != "account.read" || tokens.scopes[1] !=
+        "exec" || tokens.lifetime_ms != 3600000 {
+        return Error("effective token authority differs from response")
+    }
+    let identity = boat.oauth.identity(p, tokens.access) ?=> |_| "identity lookup"
+    if identity.id != "opaque-test-account" || identity.preferred_name != Some("Émeline") {
+        return Error("identity or preferred name differs from the user response")
+    }
+    let rotated = boat.oauth.refresh(p, endpoints, tokens.refresh) ?=> |_| "refresh"
+    if list.len(rotated.scopes) != 1 || rotated.scopes[0] != "account.read" {
+        return Error("refresh did not return reduced authority")
+    }
+    boat.oauth.revoke(p, endpoints, rotated.refresh) ?=> |_| "revoke"
+    Ok(())
+}

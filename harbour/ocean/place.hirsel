@@ -3,13 +3,27 @@ const PLACE_BYTES: u64 = 16777216
 type Keys: shareable + send {
     world: Bytes,
     gateway: Bytes,
+    place: Bytes,
+    origin: String,
 }
 
-pub type Grant: send = Binding(Arc[Keys]) | Requests(Sender[peers.Request])
+pub type Grant: send = Binding(Arc[Keys], Clock) | Requests(Sender[peers.Request])
+
+// The gateway signs short-lived Place credentials; the Place holds only the public key.
+pub const PLACE_ISSUER: String = "fleet.gateway"
+
+pub const PLACE_ACTION: String = "place"
+
+pub fn place_scope(origin: String) -> auth.Scope {
+    auth.Scope(issuer: string.from(PLACE_ISSUER), audience: clone(origin),
+        action: string.from(PLACE_ACTION))
+}
 
 pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[(),
     runner.RegisterError] {
     runner.transact_recovered(mut entries, code.describe(berths.change), 65536,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut entries, code.describe(accounts.change), 65536,
         runner.DEFAULT_STEPS)?
     let state: std.codec.Codec[world.Snapshot] = std.codec.of()
     let message: std.codec.Codec[world.Intent] = std.codec.of()
@@ -61,7 +75,7 @@ pub fn access(grant: Grant, caller: runner.Caller, take request: peers.Access) -
 
 fn mint(grant: Grant, tables: berths.Tables, input: ()) -> Result[Grant, Capacity] {
     match view grant {
-        Binding(key) => Ok(Binding(arc.share(key))),
+        Binding(key, clock) => Ok(Binding(arc.share(key), clock)),
         Requests(to) => Ok(Requests(channel.sender(to))),
     }
 }
@@ -129,6 +143,11 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             status: 64))
         let origin = std.file.read_string_bounded(config, "origin", 512) ?=> |_| Usage(Exit(
             status: 64))
+        let place_key = std.file.read_bounded(config, "place.pub", 32) ?=> |_| Usage(Exit(status: 64))
+        if list.len(place_key) != 32 {
+            return Error(Usage(Exit(status: 64)))
+        }
+        let audience: String = clone(origin)
         let mut origins: List[String] = list.new()
         list.push(mut origins, take origin)
         let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Usage(Exit(
@@ -141,7 +160,7 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         }))
         let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
         let binding = runner.Mint(seed: Binding(arc.new(Keys(world: take token,
-            gateway: take gateway))), mint: mint, mint_bytes: 65536,
+            gateway: take gateway, place: take place_key, origin: take audience)), clock), mint: mint, mint_bytes: 65536,
             mint_steps: runner.DEFAULT_STEPS)
         let opens = runner.Mint(seed: Requests(take to), mint: mint, mint_bytes: 65536,
             mint_steps: runner.DEFAULT_STEPS)
@@ -195,7 +214,7 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
 }
 
 fn verify(grant: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
-    let Binding(key) = view grant else {
+    let Binding(key, clock) = view grant else {
         return Error(Rejected)
     }
     if let Some(caller) = berths.device(credential) {
@@ -206,8 +225,25 @@ fn verify(grant: Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.
     } else if std.hmac.equal(credential, key.gateway) {
         b"fleet.gateway"
     } else {
-        return Error(Rejected)
+        return captain_credential(key, clock, credential)
     }
     Ok(runner.BoundCaller(caller: store.Caller(issuer: 2, subject: take subject),
         expires_at_ms: None))
+}
+
+// A Place credential names the stable captain subject, so every browser
+// session of one Boat user binds as the same captain.
+fn captain_credential(key: Keys, clock: Clock, credential: Bytes) -> Result[runner.BoundCaller,
+    runner.BindRefusal] {
+    let token = string.from_utf8(clone(credential)) ?=> |_| Rejected
+    let public = std.jwt.ed25519_key(clone(key.place)) ?=> |_| Rejected
+    let verified = auth.verify_scoped(token, public, EdDsa, place_scope(key.origin), host.wall_ms(
+        clock)) ?=> |_| Rejected
+    let subject: Bytes = clone(auth.scoped_subject(verified))
+    if !list.starts_with(subject, b"boat/") {
+        return Error(Rejected)
+    }
+    runner.check_subject_length(list.len(subject))?
+    Ok(runner.BoundCaller(caller: store.Caller(issuer: 2, subject: take subject),
+        expires_at_ms: Some(auth.scoped_expiry(verified))))
 }

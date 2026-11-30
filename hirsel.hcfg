@@ -7,6 +7,6 @@ pkg_v1.Workspace(
                 Literal("http://127.0.0.1:8080"), Literal("127.0.0.1"), Literal("127.0.0.1"),
                 Literal("127.0.0.1")]))),
     ]),
-    members: ["harbour", "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/media",
+    members: ["harbour/boat_api", "harbour/boat_api/probe", "harbour", "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/media",
         "harbour/sfu", "launcher"],
 )
