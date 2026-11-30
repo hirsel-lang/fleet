@@ -229,6 +229,54 @@ def install(args):
                 shutil.copytree(root / "logs", evidence, dirs_exist_ok=True)
 
 
+HOLD_ACCOUNT = """
+const held = ['/auth/', '/boat/'];
+const fetch0 = window.fetch;
+window.fetch = (input, init) => held.some(p => new URL(input, location.href).pathname.startsWith(p)) ?
+  new Promise(() => {}) : fetch0(input, init);
+const node = document.getElementById('status');
+window.__statusLog = [];
+new MutationObserver(() => __statusLog.push([Math.round(performance.now()), node.textContent]))
+  .observe(node, { childList: true, characterData: true, subtree: true });
+"""
+
+MINT_CREDENTIAL = """
+const session = await (await fetch('/auth/session', { cache: 'no-store' })).json();
+const reply = await fetch('/auth/place-credential', { method: 'POST', cache: 'no-store',
+  headers: { 'Content-Type': 'application/json', 'X-Fleet-CSRF': String(session.csrf ?? session.session?.csrf) },
+  body: '{}' });
+window.__heldCredential = (await reply.json()).credential;
+return typeof __heldCredential === 'string' && __heldCredential.length > 0;
+"""
+
+# A second wire bound with alice's held credential: Ready or ConnectDenied within 15 s.
+FRESH_BIND = """
+const { openPlace } = await import('/net/sdk/ocean/place.js');
+const { BrowserStorage } = await import('/net/sdk/client/durable-browser.js');
+const states = [];
+let settle;
+const settled = new Promise(r => { settle = r; });
+const place = await openPlace('/ocean/wire', {
+  profile: location.protocol === 'http:' ? 'dev' : undefined,
+  storage: new BrowserStorage('fleet-revocation-probe-' + Math.random()),
+  credential: async () => new TextEncoder().encode(__heldCredential),
+  socket: (address, protocol) => new WebSocket(address, protocol),
+  onState: (state, code) => { states.push(code === undefined ? state : state + ' ' + code);
+    if (state === 'Ready' || state === 'ConnectDenied') settle(state); },
+});
+const outcome = await Promise.race([settled, place.whenReady().then(() => 'Ready', e => 'error ' + e),
+  new Promise(r => setTimeout(() => r('timeout'), 15000))]);
+await place.close?.();
+return { outcome, states };
+"""
+
+ROOM_CLOSED = """
+const until = performance.now() + 15000;
+const closed = () => __statusLog.some(([, text]) => text.startsWith('Reconnecting to the ocean'));
+while (!closed() && performance.now() < until) await new Promise(r => setTimeout(r, 100));
+return { closed: closed(), log: __statusLog, status: document.querySelector('#status').textContent };
+"""
+
 PIXEL_PROBE = """
 if (location.protocol === 'http:') localStorage.setItem('fleet.graphics', 'low');
 window.decoded = [];
@@ -509,14 +557,59 @@ def install_inner(root, site_port, harbour_port):
                     shutil.copy(capture.framebuffer / "Xvfb_screen0", Path(evidence) / "desk-screen.xwd")
                 print(f"FAIL integrated desktop pixels or control: {error}", flush=True)
 
+        revoked_at = None
+
+        def arm_revocation():
+            # The owner tab is alice's Room, reopened after the Ocean restart. Holding its
+            # account requests leaves the Ocean's bind reader as the only way the tab learns
+            # that alice's session ended.
+            nonlocal revoked_at
+            if owner is None:
+                return
+            name = owner.wait_js("document.querySelector('#reconnect').hidden &&"
+                                 " document.querySelector('#captain')?.textContent || null")
+            assert name != device["name"], "alice's tab did not reopen her signed-in Room"
+            assert owner.guest(MINT_CREDENTIAL), "alice's tab could not mint a place credential"
+            control = owner.guest(FRESH_BIND)
+            assert control["outcome"] == "Ready", ("alice's live credential did not bind", control)
+            owner.guest(HOLD_ACCOUNT)
+            revoked_at = time.monotonic()
+
+        revocation_error = None
+
+        def check_revocation():
+            # Oracle: std.stream_watch's bound. A fresh bind is refused at its first probe, and
+            # an open guarded wire is re-probed at most 100 ms apart, so it closes within seconds.
+            nonlocal revocation_error
+            if revoked_at is None:
+                return
+            fresh = owner.guest(FRESH_BIND)
+            if fresh["outcome"] == "Ready":
+                revocation_error = AssertionError(f"revoked credential bound again: {fresh}")
+                print(f"FAIL {revocation_error}", flush=True)
+                return
+            print("PASS revoked credential refused at its first probe " + json.dumps(fresh),
+                  flush=True)
+            closed = owner.guest(ROOM_CLOSED)
+            if not closed["closed"]:
+                revocation_error = AssertionError(f"revoked session kept its open Room {closed}")
+                print(f"FAIL {revocation_error}", flush=True)
+                return
+            print("PASS revoked session closed its open Room "
+                  + json.dumps({"seconds": round(time.monotonic() - revoked_at, 1), **closed}),
+                  flush=True)
+
         lifecycle(root, started=recovered, signed_in=signed_in,
-                  capture=capture.command, pixels=check_pixels, harbour_port=harbour_port)
+                  capture=capture.command, pixels=check_pixels,
+                  revoked=(arm_revocation, check_revocation), harbour_port=harbour_port)
         candidate = (evidence / "ocean.log").read_text()
         after = re.findall(r"Ocean serving activation (\d+)", candidate)
         assert len(after) >= 2 and len(set(after)) == 1, ("same-build reopen changed activation", after)
         print(f"PASS same-build reopen kept activation {after[0]}", flush=True)
         if pixel_error is not None:
             raise pixel_error
+        if revocation_error is not None:
+            raise revocation_error
 
 
 if __name__ == "__main__":

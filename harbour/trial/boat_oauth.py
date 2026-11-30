@@ -719,7 +719,8 @@ def prepare(hirsel):
     return root
 
 
-def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, harbour_port=0):
+def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, revoked=None,
+              harbour_port=0):
     boat = Boat()
     boat.capture = capture
     boat.users = {
@@ -971,6 +972,8 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, har
         boat.arm("delete-drop")
         retired = (("u-carol", carol, "detached"), ("u-erin", erin, "deleted"),
                    ("u-alice", alice, "deleted"))
+        if revoked is not None:
+            revoked[0]()
         for who, b, _ in retired:
             status, body = b.json("POST", "/auth/boat/disconnect", {})
             check(status == 200 and not body["signed_in"], f"{who} disconnect gave {status}")
@@ -991,6 +994,8 @@ def lifecycle(root, started=None, signed_in=None, capture=None, pixels=None, har
         status, _ = erin.json("POST", "/boat/create", {"org": "personal"})
         check(status == 401, f"create after disconnect gave {status}")
         law("disconnect deletes only the owned sandbox, then revokes")
+        if revoked is not None:
+            revoked[1]()
 
         # Near-expiry tokens rotate once; a reduced scope stops paid actions.
         dave = sign_in("u-dave")
