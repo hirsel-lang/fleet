@@ -1,4 +1,5 @@
 import { openPlace } from './sdk/ocean/place.js';
+import { BrowserStorage } from './sdk/client/durable-browser.js';
 import { loadPrediction } from './prediction.js';
 
 const encoder = new TextEncoder();
@@ -14,17 +15,21 @@ class Refused extends Error {
   }
 }
 
+// HTTP calls ride the first-party session cookie and its synchronizer token; no bearer.
 async function post(url, link, packet) {
   const reply = await fetch(url, {
-    method: 'POST', credentials: link.cookies, mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + link.token },
+    method: 'POST', credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': link.csrf() },
     body: JSON.stringify(packet), signal: link.controller.signal,
   });
   if (!reply.ok) throw new Refused(reply.status, reply.headers.get('Fleet-Refusal'));
   return reply.json();
 }
 
-async function deviceCredential() {
+const storageName = principal => 'hirsel:/ocean/wire:' + principal;
+
+// The device's guest proof. It identifies only this device's guest ship; sign-in never uses it.
+export async function deviceProof() {
   return navigator.locks.request('fleet-device', () => {
     let secret = localStorage.getItem('fleet-device');
     if (!secret) {
@@ -60,10 +65,20 @@ export class HarbourSession {
     return session;
   }
 
-  constructor({ name = null, credential = deviceCredential, cookies = 'same-origin',
+  // credential: async () => a fresh Fleet Place credential string, called on every Hello.
+  // principal: the session's public principal key; SDK durable state is kept per principal.
+  constructor({ name = null, credential, principal = 'guest', csrf = () => '',
     onQueue, onError, onFrame } = {}, prediction) {
-    Object.assign(this, { name, credential, cookies, onQueue, onError, onFrame, prediction });
+    Object.assign(this, { name, credential, principal, csrf, onQueue, onError, onFrame, prediction });
     this.link = null;
+  }
+
+  // Forget the SDK work a principal left pending (sign-out, identity change).
+  static async discard(principal) {
+    await new Promise(resolve => {
+      const request = indexedDB.deleteDatabase(storageName(principal));
+      request.onsuccess = request.onerror = request.onblocked = () => resolve();
+    });
   }
 
   detach() {
@@ -80,14 +95,19 @@ export class HarbourSession {
   async reconnect() {
     if (this.link?.opening) throw new Error('Already opening the harbour');
     await this.detach();
-    const link = { opening: true, cookies: this.cookies, controller: new AbortController(), sequence: 0n };
+    const link = { opening: true, csrf: this.csrf, controller: new AbortController(), sequence: 0n,
+      principal: this.principal };
     this.link = link;
     const signal = link.controller.signal;
     try {
-      link.token = await this.credential();
       const place = await openPlace('/ocean/wire', {
         profile: location.protocol === 'http:' ? 'dev' : undefined,
-        credential: async () => encoder.encode(link.token),
+        storage: new BrowserStorage(storageName(link.principal)),
+        // Each Hello and refresh mints a fresh short-lived credential; it is never stored.
+        credential: async () => {
+          if (this.link !== link) throw new Refused(409, 'Identity changed');
+          return encoder.encode(await this.credential());
+        },
         socket: (address, protocol) => new WebSocket(address, protocol),
         onState: (state, closeCode) => {
           if (state === 'Backoff') {
@@ -244,10 +264,6 @@ export class HarbourSession {
   async media(admission, action) {
     return this.request('/ocean/media', { generation: String(this.link?.ticket?.generation),
       admission, action });
-  }
-
-  async boat(action) {
-    return this.request('/ocean/boat-owner', action);
   }
 
   async request(path, packet) {

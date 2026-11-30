@@ -42,3 +42,9 @@
 .hv-note[hidden]{display:none}
 @media (prefers-reduced-motion:no-preference){.hv-focus{animation:hv-in .18s ease-out}}
 @keyframes hv-in{from{opacity:0}to{opacity:1}}
+.hv-extra{display:contents}
+.hv-extra:empty{display:none}
+.hv-screen.view-only{cursor:not-allowed}
+.hv-chip{display:inline-flex;align-items:center;gap:6px;color:var(--hv-dim);font-variant-numeric:tabular-nums}
+.hv-chip b{color:var(--hv-text);font-weight:650}
+.hv-chip.pending{color:var(--hv-stale)}

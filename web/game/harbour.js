@@ -250,7 +250,7 @@ export function createHarbourView(canvas, opts = {}) {
       if (e) {
         if (e.layer >= 0) { clearLayer(e.layer); freeLayers.push(e.layer); }
         sails.delete(shipId);
-        if (F.id === shipId && F.mode === 'focused') controls.drawFocus({ owner: ships.get(shipId)?.data.owner, isSelf: !!ships.get(shipId)?.data.isSelf, source: null });
+        if (F.id === shipId && F.mode === 'focused') controls.drawFocus({ owner: ships.get(shipId)?.data.owner, isSelf: !!ships.get(shipId)?.data.isSelf, source: null, access: access.get(shipId) });
       }
       return;
     }
@@ -311,6 +311,8 @@ export function createHarbourView(canvas, opts = {}) {
 
   // ---- focus ----
   const F = { mode: 'helm', id: null, t: 0, camFrom: null };
+  // Per ship: whether this viewer may type into its desktop, from the page's authority state.
+  const access = new Map();
   function enterFocus(id, reason = 'api') {
     if (!ships.has(id)) return;
     if (F.id === id && (F.mode === 'focused' || F.mode === 'entering')) return;
@@ -706,6 +708,7 @@ export function createHarbourView(canvas, opts = {}) {
         owner: st?.data.owner ?? String(F.id), isSelf: !!st?.data.isSelf,
         source: e?.source || null, ready: !!(e && srcReady(e.source)),
         stale: !!e?.stale, ageMs: e ? e.ageMs + (e.stale ? now - e.ageAt : 0) : 0,
+        access: access.get(F.id),
       });
     }
     minimap.tick(now);
@@ -768,6 +771,9 @@ export function createHarbourView(canvas, opts = {}) {
     applyFrame,
     applyAuthority: (frame) => audio.authority(frame),
     setSailSource,
+    setSailAccess(shipId, value) { if (value) access.set(shipId, value); else access.delete(shipId); },
+    get focused() { return F.mode === 'focused' || F.mode === 'entering' ? F.id : null; },
+    focusExtra: controls.focusExtra,
     reserveSailLayers,
     requestedSailLayer(id) {
       if (F.id === id || spyTarget === id) return 2;
