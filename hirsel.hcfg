@@ -10,5 +10,5 @@ pkg_v1.Workspace(
     ]),
     members: ["harbour/trial/boat_ui", "harbour/boat_api", "harbour/boat_api/probe", "harbour",
         "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/media", "harbour/sfu",
-        "launcher"],
+        "launcher", "guest/tiles", "guest/tiles/tool"],
 )

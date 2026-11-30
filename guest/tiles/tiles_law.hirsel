@@ -1,0 +1,447 @@
+// One property harness for the pixel path (GUEST-SPEC §9 "Format" and
+// "Guest loop"). A generated screen changes under generated damage while
+// generated viewers join, leave and ask for refreshes, at generated budgets.
+// The guest loop of §4.3 runs over `tiles.sender`, and every emitted message
+// is replayed through `tiles.receiver`. The oracle is the source framebuffer:
+// each capture's tier images are computed here, by a naive reading of §1.1.
+//
+// Bugs it catches: a message over 16 KiB; a frame mixing two captures, or
+// captures out of order; an old pixel over a newer one; a late joiner left
+// with holes; an encoder/decoder disagreement on any byte; more bytes per
+// tier than its bucket admits.
+type Capture {
+    serial: u64,
+    // Tier images of the screen as captured, as (W, H, RGBA) per tier.
+    tiers: List[Bytes]
+}
+
+type Viewer {
+    present: bool,
+    rx: tiles.Receiver
+}
+
+const TIERS: u64 = 3
+
+fn oracle_divisor(rw: u64, rh: u64) -> u64 {
+    let mut d: u64 = 1
+    while (rw + d - 1) / d > 960 || (rh + d - 1) / d > 540 {
+        d += 1
+    }
+    d
+}
+
+fn oracle_scale(rw: u64, rh: u64, t: u64) -> u64 {
+    oracle_divisor(rw, rh) * (1u64 << t)
+}
+
+// §1.1 read literally: each tier pixel is the rounded per-channel mean of
+// its clipped s × s block of root pixels, alpha 255.
+fn oracle_tier(root: Bytes, rw: u64, rh: u64, t: u64) -> Bytes {
+    let s = oracle_scale(rw, rh, t)
+    let w = (rw + s - 1) / s
+    let h = (rh + s - 1) / s
+    let mut out: Bytes = list.with_capacity(w * h * 4)
+    for py in 0u64 .. h {
+        for px in 0u64 .. w {
+            let mut sum: Inline[u64, 3] =[0, 0, 0]
+            let mut n: u64 = 0
+            let mut y = py * s
+            while y < rh && y < (py + 1) * s {
+                let mut x = px * s
+                while x < rw && x < (px + 1) * s {
+                    for c in 0u64 .. 3 {
+                        let v: u64 = int.widen(root[(y * rw + x) * 4 + c])
+                        sum[c] += v
+                    }
+                    n += 1
+                    x += 1
+                }
+                y += 1
+            }
+            for c in 0u64 .. 3 {
+                list.push(mut out, int.narrow((sum[c] + n / 2) / n))
+            }
+            list.push(mut out, 255)
+        }
+    }
+    take out
+}
+
+fn tile_dims(t: u64) -> (u64, u64) {
+    (64u64 >> t, 60u64 >> t)
+}
+
+// Whether every painted tile of `rx` equals that tile of `expected`.
+fn painted_match(rx: tiles.Receiver, expected: Bytes, w: u64, h: u64, t: u64) -> bool {
+    let (rw, rh) = tiles.image_size(rx)
+    if rw != w || rh != h {
+        return false
+    }
+    let image = tiles.image(rx)
+    let (tw, th) = tile_dims(t)
+    let cols = (w + tw - 1) / tw
+    let rows = (h + th - 1) / th
+    for i in 0u64 .. cols * rows {
+        if tiles.covered(rx, i) {
+            let x = i % cols * tw
+            let y = i / cols * th
+            let cw = order.min(tw, w - x)
+            let ch = order.min(th, h - y)
+            for row in y .. y + ch {
+                let at = (row * w + x) * 4
+                if list.slice(image, at, at + cw * 4) != list.slice(expected, at, at + cw * 4) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn random_rect(mut rng: std.rand.Pcg, rw: u64, rh: u64) -> tiles.Rect {
+    let big = std.rand.below(mut rng, 4) == 0
+    let (mw, mh) = if big {
+        (rw, rh)
+    } else {
+        (order.min(rw, 24), order.min(rh, 16))
+    }
+    let w = 1 + std.rand.below(mut rng, mw)
+    let h = 1 + std.rand.below(mut rng, mh)
+    tiles.Rect(x: std.rand.below(mut rng, rw - w + 1), y: std.rand.below(mut rng, rh - h + 1), w, h)
+}
+
+// Paints `r` of the truth: a flat colour, noise, a gradient, or a scroll.
+fn paint(mut truth: Bytes, rw: u64, r: tiles.Rect, mut rng: std.rand.Pcg) {
+    let style = std.rand.below(mut rng, 4)
+    if style == 3 && r.h > 1 {
+        let k = 1 + std.rand.below(mut rng, r.h - 1)
+        for row in r.y .. r.y + r.h - k {
+            list.copy_within(mut truth, ((row + k) * rw + r.x) * 4, (row * rw + r.x) * 4, r.w * 4)
+        }
+        return
+    }
+    let base = std.rand.next(mut rng)
+    for row in r.y .. r.y + r.h {
+        for col in r.x .. r.x + r.w {
+            let at = (row * rw + col) * 4
+            let v = if style == 0 {
+                base
+            } else if style == 1 {
+                std.rand.next(mut rng)
+            } else {
+                base + row * 3 + col * 5
+            }
+            truth[at] = int.truncate(v)
+            truth[at + 1] = int.truncate(v >> 8)
+            truth[at + 2] = int.truncate(v >> 16)
+            truth[at + 3] = int.truncate(v >> 24)
+        }
+    }
+}
+
+fn root_size(mut rng: std.rand.Pcg) -> (u64, u64) {
+    let pick = std.rand.below(mut rng, 6)
+    if pick == 0 {
+        // Wider than the layer: divisor 2 or 3, clipped edge blocks.
+        (961 + std.rand.below(mut rng, 1000), 1 + std.rand.below(mut rng, 70))
+    } else if pick == 1 {
+        (1 + std.rand.below(mut rng, 20), 1 + std.rand.below(mut rng, 20))
+    } else {
+        (1 + std.rand.below(mut rng, 330), 1 + std.rand.below(mut rng, 250))
+    }
+}
+
+fn cursor_shape(mut rng: std.rand.Pcg, serial: u32) -> Bytes {
+    let w: u16 = int.narrow(1 + std.rand.below(mut rng, 80))
+    let h: u16 = int.narrow(1 + std.rand.below(mut rng, 80))
+    let wide: u64 = int.widen(w)
+    let tall: u64 = int.widen(h)
+    let n = wide * tall * 4
+    let mut rgba: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut rgba, int.truncate(std.rand.next(mut rng)))
+    }
+    tiles.cursor_message(tiles.Cursor(xhot: int.narrow(std.rand.below(mut rng, wide)),
+        yhot: int.narrow(std.rand.below(mut rng, tall)), w, h, serial, rgba))
+}
+
+fn record(mut captures: List[Capture], screen: Bytes, rw: u64, rh: u64, serial: u64) {
+    let mut tiers: List[Bytes] = list.new()
+    for t in 0u64 .. TIERS {
+        list.push(mut tiers, oracle_tier(screen, rw, rh, t))
+    }
+    list.push(mut captures, Capture(serial, tiers))
+}
+
+// At a `LAST`, the present viewers of tier `t` must all show one capture no
+// older than the tier's previous frame. Returns that capture's position.
+fn match_frame(captures: List[Capture], from: u64, viewers: List[Viewer], rw: u64, rh: u64,
+    t: u64) -> Option[u64] {
+    let s = oracle_scale(rw, rh, t)
+    let w = (rw + s - 1) / s
+    let h = (rh + s - 1) / s
+    for k in from .. list.len(captures) {
+        let mut all = true
+        for v in viewers {
+            if v.present && !painted_match(v.rx, captures[k].tiers[t], w, h, t) {
+                all = false
+            }
+        }
+        if all {
+            return Some(k)
+        }
+    }
+    None
+}
+
+fn deliver(mut viewers: List[Viewer], msg: Bytes, case: u64, tick: u64) -> Result[bool, String] {
+    if list.len(msg) > tiles.MSG_MAX {
+        return Error("case \(case) tick \(tick): message of \(list.len(msg)) bytes")
+    }
+    let mut ended = false
+    for i in 0u64 .. list.len(viewers) {
+        if viewers[i].present {
+            if msg[0] == tiles.KIND_CURSOR {
+                match tiles.read_cursor(msg) {
+                    Ok(_) => (),
+                    Error(_) => return Error("case \(case) tick \(tick): broken cursor"),
+                }
+            } else {
+                let applied = match tiles.apply(mut viewers[i].rx, msg) {
+                    Ok(a) => a,
+                    Error(_) => return Error("case \(case) tick \(tick): broken message"),
+                }
+                if applied.gap {
+                    return Error("case \(case) tick \(tick): gap on a lossless stream")
+                }
+                ended = applied.last
+            }
+        }
+    }
+    Ok(ended)
+}
+
+fn run_case(case: u64) -> Result[(), String] {
+    let mut rng = std.rand.new(case, 8043)
+    let (rw, rh) = root_size(mut rng)
+    let mut truth: Bytes = list.with_capacity(rw * rh * 4)
+    list.fill(mut truth, rw * rh * 4, 0)
+    paint(mut truth, rw, tiles.Rect(x: 0, y: 0, w: rw, h: rh), mut rng)
+    let mut screen: Bytes = list.with_capacity(rw * rh * 4)
+    list.fill(mut screen, rw * rh * 4, 0)
+    // X holds the whole root as damage until the guest's first read.
+    let mut xdamage: List[tiles.Rect] = list.new()
+    list.push(mut xdamage, tiles.Rect(x: 0, y: 0, w: rw, h: rh))
+    let mut senders: List[tiles.Sender] = list.new()
+    let mut viewers: List[List[Viewer]] = list.new()
+    let mut rates: List[u64] = list.new()
+    let mut sent: List[u64] = list.new()
+    let mut matched: List[u64] = list.new()
+    // Per tier: the ticks at which viewer 0 joins and leaves and viewer 1 joins.
+    let mut plan: List[(u64, u64, u64)] = list.new()
+    let ticks = 20 + std.rand.below(mut rng, 40)
+    for t in 0u64 .. TIERS {
+        let tier: u8 = int.narrow(t)
+        let full = tiles.budget(tier)
+        let rate = full / 3 + std.rand.below(mut rng, full - full / 3 + 1)
+        list.push(mut rates, rate)
+        list.push(mut senders, tiles.sender(rw, rh, tier, rate))
+        let mut pair: List[Viewer] = list.new()
+        for _ in 0u64 .. 2 {
+            list.push(mut pair, Viewer(present: false, rx: tiles.receiver(tier)))
+        }
+        list.push(mut viewers, take pair)
+        list.push(mut sent, 0)
+        list.push(mut matched, 0)
+        let never = ticks + 1
+        let first = if std.rand.below(mut rng, 4) == 0 {
+            never
+        } else {
+            std.rand.below(mut rng, 3)
+        }
+        let gone = if std.rand.below(mut rng, 3) == 0 {
+            first + 1 + std.rand.below(mut rng, ticks)
+        } else {
+            never
+        }
+        let second = if std.rand.below(mut rng, 3) == 0 {
+            never
+        } else {
+            std.rand.below(mut rng, ticks)
+        }
+        list.push(mut plan, (first, gone, second))
+    }
+    let mut captures: List[Capture] = list.new()
+    let mut serial: u64 = 0
+    let mut shape: u32 = 1
+    let mut cursor = cursor_shape(mut rng, shape)
+    let mut now: u64 = 1000000000
+    let start = now
+    let mut tick: u64 = 0
+    let mut quiet_ticks: u64 = 0
+    while true {
+        let settling = tick >= ticks
+        if settling && quiet_ticks > 4000 {
+            return Error("case \(case): never settled")
+        }
+        // Membership changes.
+        for t in 0u64 .. TIERS {
+            let (first, gone, second) = plan[t]
+            let mut events: List[(u64, bool)] = list.new()
+            if tick == first {
+                list.push(mut events, (0, true))
+            }
+            if tick == gone {
+                list.push(mut events, (0, false))
+            }
+            if tick == second {
+                list.push(mut events, (1, true))
+            }
+            for (who, joins) in events {
+                if joins && !viewers[t][who].present {
+                    if tiles.demand(senders[t]) == 0 {
+                        // A tier back from no demand starts from the current screen.
+                        matched[t] = if list.len(captures) == 0 {
+                            0
+                        } else {
+                            list.len(captures) - 1
+                        }
+                    }
+                    tiles.join(mut senders[t])
+                    let _ = list.set(mut viewers[t], who, Viewer(present: true, rx: tiles.receiver(
+                        int.narrow(t))))
+                } else if !joins && viewers[t][who].present {
+                    tiles.leave(mut senders[t])
+                    viewers[t][who].present = false
+                }
+            }
+        }
+        // The screen changes, with true and false damage.
+        if !settling {
+            for _ in 0u64 .. std.rand.below(mut rng, 4) {
+                let r = random_rect(mut rng, rw, rh)
+                if std.rand.below(mut rng, 5) != 0 {
+                    paint(mut truth, rw, r, mut rng)
+                }
+                list.push(mut xdamage, r)
+            }
+            if std.rand.below(mut rng, 10) == 0 {
+                shape += 1
+                cursor = cursor_shape(mut rng, shape)
+                for t in 0u64 .. TIERS {
+                    tiles.cursor_changed(mut senders[t])
+                }
+            }
+            for t in 0u64 .. TIERS {
+                if std.rand.below(mut rng, 12) == 0 {
+                    let _ = tiles.refresh(mut senders[t], now)
+                }
+            }
+        }
+        // §4.3 step 2: read the damage when any tier is ready for a frame.
+        let mut ready = false
+        for t in 0u64 .. TIERS {
+            if tiles.ready(mut senders[t], now) {
+                ready = true
+            }
+        }
+        if ready && list.len(xdamage) != 0 {
+            for r in xdamage {
+                for row in r.y .. r.y + r.h {
+                    let at = (row * rw + r.x) * 4
+                    list.copy_from_slice(mut screen, at, list.slice(truth, at, at + r.w * 4))
+                }
+                for t in 0u64 .. TIERS {
+                    tiles.damage(mut senders[t], r)
+                }
+            }
+            list.clear(mut xdamage)
+            serial += 1
+            record(mut captures, screen, rw, rh, serial)
+        }
+        if list.len(captures) == 0 {
+            record(mut captures, screen, rw, rh, serial)
+        }
+        // Steps 3–4, and the replay.
+        for t in 0u64 .. TIERS {
+            let credits = 1 + std.rand.below(mut rng, 4)
+            let out = tiles.tick(mut senders[t], screen, now, credits, cursor)
+            for msg in out {
+                sent[t] += list.len(msg)
+                let ended = deliver(mut viewers[t], msg, case, tick)?
+                if ended {
+                    let Some(k) = match_frame(captures, matched[t], viewers[t], rw, rh, t) else {
+                        return Error(
+                            "case \(case) tick \(tick) tier \(t): a frame matches no single capture in order")
+                    }
+                    matched[t] = k
+                }
+            }
+            let elapsed = now - start + tiles.TICK_NS
+            if sent[t] > tiles.BURST + elapsed * rates[t] / 1000000000 {
+                return Error("case \(case) tier \(t): \(sent[t]) bytes over the budget")
+            }
+        }
+        // Forget captures no tier can still match.
+        let mut oldest = list.len(captures) - 1
+        for t in 0u64 .. TIERS {
+            if tiles.demand(senders[t]) != 0 {
+                oldest = order.min(oldest, matched[t])
+            }
+        }
+        if oldest > 0 {
+            for t in 0u64 .. TIERS {
+                matched[t] = if matched[t] > oldest {
+                    matched[t] - oldest
+                } else {
+                    0
+                }
+            }
+            for _ in 0u64 .. oldest {
+                let _ = list.remove(mut captures, 0)
+            }
+        }
+        if settling {
+            let mut idle = true
+            for t in 0u64 .. TIERS {
+                if !tiles.idle(senders[t]) || tiles.demand(senders[t]) != 0 && list.len(xdamage) !=
+                    0 {
+                    idle = false
+                }
+            }
+            if idle {
+                break
+            }
+            quiet_ticks += 1
+        }
+        tick += 1
+        now += tiles.TICK_NS + std.rand.below(mut rng, tiles.TICK_NS / 4)
+    }
+    // Quiescent: every present viewer shows the whole source, exactly.
+    for t in 0u64 .. TIERS {
+        let s = oracle_scale(rw, rh, t)
+        let w = (rw + s - 1) / s
+        let h = (rh + s - 1) / s
+        let expected = oracle_tier(truth, rw, rh, t)
+        for v in viewers[t] {
+            if v.present {
+                if !tiles.complete(v.rx) {
+                    return Error("case \(case) tier \(t): a viewer was left with holes")
+                }
+                if tiles.image(v.rx) != expected || tiles.image_size(v.rx) != (w, h) {
+                    return Error(
+                        "case \(case) tier \(t): the quiescent image differs from the source")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn replay_reproduces_the_source() -> Result[(), String] {
+    for case in 0u64 .. 48 {
+        run_case(case)?
+    }
+    Ok(())
+}

@@ -1,0 +1,327 @@
+// `tool fixtures`: writes the wire fixtures in guest/tiles/fixtures/.
+// `tool measure`: encode time and bytes for a 960 × 540 screen.
+fn put_u32(mut out: Bytes, n: u64) {
+    list.put_word_le(mut out, (int.narrow(n) : u32))
+}
+
+fn noise(mut px: Bytes, mut rng: std.rand.Pcg) {
+    for i in 0u64 .. list.len(px) {
+        px[i] = int.truncate(std.rand.next(mut rng))
+    }
+}
+
+fn gradient(mut px: Bytes, rw: u64, rh: u64) {
+    for y in 0u64 .. rh {
+        for x in 0u64 .. rw {
+            let at = (y * rw + x) * 4
+            px[at] = int.truncate(x * 255 / rw)
+            px[at + 1] = int.truncate(y * 255 / rh)
+            px[at + 2] = int.truncate((x + y) % 256)
+            px[at + 3] = 255
+        }
+    }
+}
+
+// A light desktop: white paper with rows of dark glyph-sized marks.
+fn desktop(mut px: Bytes, rw: u64, rh: u64, mut rng: std.rand.Pcg) {
+    list.clear(mut px)
+    list.fill(mut px, rw * rh * 4, 250)
+    let mut y: u64 = 8
+    while y + 12 < rh {
+        let mut x: u64 = 8 + std.rand.below(mut rng, 16)
+        let end = rw - 8 - std.rand.below(mut rng, rw / 3)
+        while x + 7 < end {
+            if std.rand.below(mut rng, 6) != 0 {
+                for gy in 0u64 .. 11 {
+                    for gx in 0u64 .. 6 {
+                        if std.rand.below(mut rng, 3) == 0 {
+                            let at = ((y + gy) * rw + x + gx) * 4
+                            px[at] = 30
+                            px[at + 1] = 30
+                            px[at + 2] = 40
+                        }
+                    }
+                }
+            }
+            x += 7
+        }
+        y += 16
+    }
+}
+
+fn paint_rect(mut px: Bytes, rw: u64, r: tiles.Rect, v: u64) {
+    for row in r.y .. r.y + r.h {
+        for col in r.x .. r.x + r.w {
+            let at = (row * rw + col) * 4
+            px[at] = int.truncate(v + col)
+            px[at + 1] = int.truncate(v >> 8)
+            px[at + 2] = int.truncate(v + row)
+        }
+    }
+}
+
+fn scroll(mut px: Bytes, rw: u64, rh: u64, k: u64) {
+    list.copy_within(mut px, k * rw * 4, 0, (rh - k) * rw * 4)
+    list.fill_slice(mut px, (rh - k) * rw * 4, k * rw * 4, 250)
+}
+
+type Fixture {
+    rw: u64,
+    rh: u64,
+    frames: List[Bytes],
+    streams: List[Bytes],
+    counts: List[u64],
+    finals: List[Bytes]
+}
+
+// Each frame's damage is sent until the tier is idle, then the next frame.
+fn run_fixture(take frames: List[Bytes], rw: u64, rh: u64, damage: List[List[tiles.Rect]],
+    cursor: Bytes) -> Fixture {
+    let mut streams: List[Bytes] = list.new()
+    let mut counts: List[u64] = list.new()
+    let mut finals: List[Bytes] = list.new()
+    for t in 0u64 .. 3 {
+        let tier: u8 = int.narrow(t)
+        let mut s = tiles.sender(rw, rh, tier, tiles.budget(tier))
+        let mut rx = tiles.receiver(tier)
+        let mut stream: Bytes = list.new()
+        let mut n: u64 = 0
+        let mut now: u64 = 1000000000
+        tiles.join(mut s)
+        for k in 0u64 .. list.len(frames) {
+            for r in damage[k] {
+                tiles.damage(mut s, r)
+            }
+            if k == 1 {
+                tiles.cursor_changed(mut s)
+            }
+            while true {
+                for msg in tiles.tick(mut s, frames[k], now, 4, cursor) {
+                    put_u32(mut stream, list.len(msg))
+                    list.append(mut stream, msg)
+                    n += 1
+                    if msg[0] == tiles.KIND_TILES {
+                        let _ = result.unwrap(tiles.apply(mut rx, msg))
+                    }
+                }
+                now += tiles.TICK_NS
+                if tiles.idle(s) {
+                    break
+                }
+            }
+        }
+        let mut image: Bytes = list.new()
+        list.append(mut image, tiles.image(rx))
+        list.push(mut streams, take stream)
+        list.push(mut counts, n)
+        list.push(mut finals, take image)
+    }
+    Fixture(rw, rh, frames: take frames, streams: take streams, counts: take counts,
+        finals: take finals)
+}
+
+fn write_fixture(files: Dir, name: String, f: Fixture) -> Result[(), String] waits {
+    let _ = std.dir.create_dir(files, name)
+    let mut json =
+        "{\"rw\": \(f.rw), \"rh\": \(f.rh), \"frames\": \(list.len(f.frames)), \"tiers\": ["
+    for t in 0u64 .. 3 {
+        let g = tiles.geometry(f.rw, f.rh, int.narrow(t))
+        if t > 0 {
+            string.push(mut json, ", ")
+        }
+        string.push(mut json,
+            "{\"t\": \(t), \"s\": \(g.s), \"w\": \(g.w), \"h\": \(g.h), \"messages\": \(f.counts[t])}")
+    }
+    string.push(mut json, "]}\n")
+    std.file.write(files, "\(name)/case.json", string.as_bytes(json)) ?=> |_| "write case.json"
+    for k in 0u64 .. list.len(f.frames) {
+        std.file.write(files, "\(name)/source-\(k).rgba", f.frames[k]) ?=> |_| "write source"
+    }
+    for t in 0u64 .. 3 {
+        std.file.write(files, "\(name)/tier\(t).stream", f.streams[t]) ?=> |_| "write stream"
+        std.file.write(files, "\(name)/tier\(t)-final.rgba", f.finals[t]) ?=> |_| "write final"
+    }
+    Ok(())
+}
+
+fn one_rect(r: tiles.Rect) -> List[tiles.Rect] {
+    let mut rs: List[tiles.Rect] = list.new()
+    list.push(mut rs, r)
+    take rs
+}
+
+fn small_cursor() -> Bytes {
+    let mut rgba: Bytes = list.new()
+    for i in 0u64 .. 12 * 20 {
+        list.push(mut rgba, if i % 3 == 0 {
+            255
+        } else {
+            0
+        })
+        list.push(mut rgba, 0)
+        list.push(mut rgba, 0)
+        list.push(mut rgba, if i % 12 < 6 {
+            255
+        } else {
+            0
+        })
+    }
+    tiles.cursor_message(tiles.Cursor(xhot: 1, yhot: 1, w: 12, h: 20, serial: 7, rgba))
+}
+
+fn fixtures(files: Dir) -> Result[(), String] waits {
+    let mut rng = std.rand.new(8043, 1)
+    // small: a 130 × 70 root, clipped edge tiles; typing, then a scroll.
+    let (rw, rh) = (130u64, 70u64)
+    let mut a: Bytes = list.new()
+    list.fill(mut a, rw * rh * 4, 0)
+    gradient(mut a, rw, rh)
+    let mut b: Bytes = list.new()
+    list.append(mut b, a)
+    paint_rect(mut b, rw, tiles.Rect(x: 60, y: 30, w: 14, h: 9), 0x204080)
+    let mut c: Bytes = list.new()
+    list.append(mut c, b)
+    scroll(mut c, rw, rh, 9)
+    let mut damage: List[List[tiles.Rect]] = list.new()
+    list.push(mut damage, one_rect(tiles.Rect(x: 0, y: 0, w: rw, h: rh)))
+    list.push(mut damage, one_rect(tiles.Rect(x: 60, y: 30, w: 14, h: 9)))
+    list.push(mut damage, one_rect(tiles.Rect(x: 0, y: 0, w: rw, h: rh)))
+    let mut frames: List[Bytes] = list.new()
+    list.push(mut frames, take a)
+    list.push(mut frames, take b)
+    list.push(mut frames, take c)
+    write_fixture(files, "small", run_fixture(take frames, rw, rh, damage, small_cursor()))?
+    // noise: incompressible tiles; stored blocks and split runs.
+    let (nw, nh) = (200u64, 130u64)
+    let mut n0: Bytes = list.new()
+    list.fill(mut n0, nw * nh * 4, 0)
+    noise(mut n0, mut rng)
+    let mut n1: Bytes = list.new()
+    list.append(mut n1, n0)
+    let mut patch: Bytes = list.new()
+    list.fill(mut patch, 70 * 4, 0)
+    for row in 40u64 .. 100 {
+        noise(mut patch, mut rng)
+        list.copy_from_slice(mut n1, (row * nw + 100) * 4, patch)
+    }
+    let mut ndamage: List[List[tiles.Rect]] = list.new()
+    list.push(mut ndamage, one_rect(tiles.Rect(x: 0, y: 0, w: nw, h: nh)))
+    list.push(mut ndamage, one_rect(tiles.Rect(x: 100, y: 40, w: 70, h: 60)))
+    let mut nframes: List[Bytes] = list.new()
+    list.push(mut nframes, take n0)
+    list.push(mut nframes, take n1)
+    write_fixture(files, "noise", run_fixture(take nframes, nw, nh, ndamage, list.new()))?
+    // wide: a 1930 × 12 root, divisor 3, clipped blocks on the right.
+    let (ww, wh) = (1930u64, 12u64)
+    let mut w0: Bytes = list.new()
+    list.fill(mut w0, ww * wh * 4, 0)
+    gradient(mut w0, ww, wh)
+    let mut w1: Bytes = list.new()
+    list.append(mut w1, w0)
+    paint_rect(mut w1, ww, tiles.Rect(x: 1900, y: 2, w: 30, h: 10), 0x10f0)
+    let mut wdamage: List[List[tiles.Rect]] = list.new()
+    list.push(mut wdamage, one_rect(tiles.Rect(x: 0, y: 0, w: ww, h: wh)))
+    list.push(mut wdamage, one_rect(tiles.Rect(x: 1900, y: 2, w: 30, h: 10)))
+    let mut wframes: List[Bytes] = list.new()
+    list.push(mut wframes, take w0)
+    list.push(mut wframes, take w1)
+    write_fixture(files, "wide", run_fixture(take wframes, ww, wh, wdamage, list.new()))?
+    Ok(())
+}
+
+type Sample {
+    ns: u64,
+    sent: u64,
+    messages: u64
+}
+
+// Encodes one frame of `damage` over `before` → `after` for tier `t`, with
+// the bucket refilled before every tick, and times only `tick`.
+fn encode_frame(c: Clock, before: Bytes, after: Bytes, damage: tiles.Rect, t: u8) -> Sample {
+    let (rw, rh) = (960u64, 540u64)
+    let mut s = tiles.sender(rw, rh, t, tiles.budget(t))
+    tiles.join(mut s)
+    let mut now: u64 = 1000000000
+    // Prime the shadow with `before`, untimed.
+    while !tiles.idle(s) {
+        let _ = tiles.tick(mut s, before, now, 1000, list.new())
+        now += 1000000000
+    }
+    tiles.damage(mut s, damage)
+    let mut total: u64 = 0
+    let mut sent: u64 = 0
+    let mut messages: u64 = 0
+    // Sweeps are off the clock: each tick is one second, so step past them.
+    while true {
+        let t0 = host.mono_ns(c)
+        let out = tiles.tick(mut s, after, now, 1000, list.new())
+        total += host.mono_ns(c) - t0
+        for msg in out {
+            sent += list.len(msg)
+            messages += 1
+        }
+        now += 1000000000
+        if tiles.in_flight(s) == None {
+            break
+        }
+    }
+    Sample(ns: total, sent, messages)
+}
+
+fn median(mut xs: List[u64]) -> u64 {
+    list.sort_ordered(mut xs)
+    xs[list.len(xs) / 2]
+}
+
+fn measure(c: Clock, out: Stdout) -> Result[(), String] waits {
+    let (rw, rh) = (960u64, 540u64)
+    let mut rng = std.rand.new(8043, 2)
+    let mut page: Bytes = list.new()
+    desktop(mut page, rw, rh, mut rng)
+    let mut typed: Bytes = list.new()
+    list.append(mut typed, page)
+    // Two words typed on one line: 84 × 16 pixels.
+    paint_rect(mut typed, rw, tiles.Rect(x: 200, y: 296, w: 84, h: 16), 0x303030)
+    let mut scrolled: Bytes = list.new()
+    list.append(mut scrolled, page)
+    scroll(mut scrolled, rw, rh, 48)
+    let mut other: Bytes = list.new()
+    desktop(mut other, rw, rh, mut rng)
+    let all = tiles.Rect(x: 0, y: 0, w: rw, h: rh)
+    let mut report = "case tier median_us bytes messages\n"
+    let names: Inline[String, 3] =["typing", "scroll", "redraw"]
+    for k in 0u64 .. 3 {
+        for t in 0u64 .. 3 {
+            let tier: u8 = int.narrow(t)
+            let mut times: List[u64] = list.new()
+            let mut last = Sample(ns: 0, sent: 0, messages: 0)
+            for _ in 0u64 .. 15 {
+                last = if k == 0 {
+                    encode_frame(c, page, typed, tiles.Rect(x: 200, y: 296, w: 84, h: 16), tier)
+                } else if k == 1 {
+                    encode_frame(c, page, scrolled, all, tier)
+                } else {
+                    encode_frame(c, page, other, all, tier)
+                }
+                list.push(mut times, last.ns)
+            }
+            string.push(mut report,
+                "\(names[k]) \(t) \(median(mut times) / 1000) \(last.sent) \(last.messages)\n")
+        }
+    }
+    stdout.write(out, report) ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, files: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(what) = args.get(argv, 0) else {
+        return Error("usage: tool fixtures | measure")
+    }
+    if what == "fixtures" {
+        fixtures(files)
+    } else if what == "measure" {
+        measure(c, out)
+    } else {
+        Error("usage: tool fixtures | measure")
+    }
+}

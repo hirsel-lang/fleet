@@ -1,0 +1,442 @@
+// One tier's sender (GUEST-SPEC §1.3, §1.5, §1.8, §3.2–3.3, §4.2–4.4):
+// damage and owed tiles in, `Tiles` messages out, inside a byte budget.
+// Time is passed in as monotonic nanoseconds; nothing here waits.
+/// Frame tick, 15 Hz.
+pub const TICK_NS: u64 = 66666667
+
+/// A tier's token bucket holds at most this many bytes.
+pub const BURST: u64 = 65536
+
+/// Each tier with demand owes one more tile this often (§3.3).
+pub const SWEEP_NS: u64 = 200000000
+
+/// `Refresh` is honoured at most this often per tier (§1.8).
+pub const REFRESH_NS: u64 = 1000000000
+
+/// A tier wants a capture only with at least this many tokens (§4.3).
+pub const CAPTURE_TOKENS: u64 = 4096
+
+/// A state `Set` spends this many tokens (§4.4).
+pub const STATE_COST: u64 = 200
+
+const NS: u64 = 1000000000
+
+const BUDGETS: Inline[u64, 3] =[250000, 100000, 40000]
+
+/// The default budget of tier `t` in bytes per second (§0.2).
+pub fn budget(t: u8) -> u64 {
+    BUDGETS[int.widen(t)]
+}
+
+type Encoded {
+    rect: Rect,
+    tiles: u64,
+    payload: Bytes
+}
+
+pub opaque type Sender {
+    g: Geometry,
+    budget: u64,
+    demand: u64,
+    // The tier image as last put into a frame.
+    shadow: Bytes,
+    pending: List[bool],
+    owed: List[bool],
+    // Tiles of the frame in flight not yet sent.
+    queued: List[bool],
+    queue: List[u64],
+    head: u64,
+    // Records encoded for queue[head ..], in raster order.
+    staged: List[Encoded],
+    staged_head: u64,
+    staged_tiles: u64,
+    // Bytes times 1e9, so refill is exact.
+    tokens: u64,
+    at_ns: Option[u64],
+    frame: u32,
+    next_frame: u32,
+    index: u16,
+    sweep_at: Option[u64],
+    sweep_next: u64,
+    refreshed_at: Option[u64],
+    cursor_owed: bool,
+    scratch: Bytes
+}
+
+/// A sender for tier `t` of a `rw` × `rh` root, with `budget` bytes per
+/// second (`send.budget(t)` by default) and no demand.
+pub fn sender(rw: u64, rh: u64, t: u8, rate: u64) -> Sender {
+    let g = geometry(rw, rh, t)
+    let mut s = Sender(g, budget: rate, demand: 0, shadow: list.new(), pending: list.new(),
+        owed: list.new(), queued: list.new(), queue: list.new(), head: 0, staged: list.new(),
+        staged_head: 0, staged_tiles: 0, tokens: BURST * NS, at_ns: None, frame: 0, next_frame: 0,
+        index: 0, sweep_at: None, sweep_next: 0, refreshed_at: None, cursor_owed: false,
+        scratch: list.new())
+    reset_image(mut s)
+    take s
+}
+
+pub fn tier_geometry(s: Sender) -> Geometry {
+    s.g
+}
+
+fn reset_image(mut s: Sender) {
+    let n = tile_count(s.g)
+    list.clear(mut s.shadow)
+    list.fill(mut s.shadow, s.g.w * s.g.h * 4, 0)
+    list.clear(mut s.pending)
+    list.fill(mut s.pending, n, false)
+    list.clear(mut s.owed)
+    list.fill(mut s.owed, n, false)
+    list.clear(mut s.queued)
+    list.fill(mut s.queued, n, false)
+    drop_frame(mut s)
+    s.sweep_next = 0
+}
+
+fn drop_frame(mut s: Sender) {
+    for i in s.queue {
+        s.queued[i] = false
+    }
+    list.clear(mut s.queue)
+    list.clear(mut s.staged)
+    s.head = 0
+    s.staged_head = 0
+    s.staged_tiles = 0
+    s.index = 0
+}
+
+fn owe_all(mut s: Sender) {
+    for i in 0u64 .. tile_count(s.g) {
+        if !s.queued[i] {
+            s.owed[i] = true
+        }
+    }
+    s.cursor_owed = true
+}
+
+/// A `Spoke` joined this tier's room: demand rises and all tiles are owed (§1.8, §3.2).
+pub fn join(mut s: Sender) {
+    s.demand += 1
+    owe_all(mut s)
+}
+
+/// A `Spoke` left. At zero demand the frame in flight is dropped and the
+/// tier stops diffing and encoding (§3.2).
+pub fn leave(mut s: Sender) {
+    if s.demand == 0 {
+        fail("tiles: leave with no demand")
+    }
+    s.demand -= 1
+    if s.demand == 0 {
+        drop_frame(mut s)
+        let n = tile_count(s.g)
+        list.clear(mut s.pending)
+        list.fill(mut s.pending, n, false)
+        list.clear(mut s.owed)
+        list.fill(mut s.owed, n, false)
+        s.sweep_at = None
+        s.cursor_owed = false
+    }
+}
+
+pub fn demand(s: Sender) -> u64 {
+    s.demand
+}
+
+/// A viewer sent `Refresh`. Owes all tiles unless one was honoured in the
+/// last second; returns whether this one was.
+pub fn refresh(mut s: Sender, now_ns: u64) -> bool {
+    if s.demand == 0 {
+        return false
+    }
+    match s.refreshed_at {
+        Some(at) => {
+            if now_ns < at + REFRESH_NS {
+                return false
+            }
+        },
+        None => (),
+    }
+    s.refreshed_at = Some(now_ns)
+    owe_all(mut s)
+    true
+}
+
+/// The root size changed: the frame in flight is dropped, the image starts
+/// again at the new size and every tile is owed.
+pub fn resize(mut s: Sender, rw: u64, rh: u64) {
+    s.g = geometry(rw, rh, s.g.t)
+    reset_image(mut s)
+    if s.demand != 0 {
+        owe_all(mut s)
+    }
+}
+
+/// The cursor shape changed: the next tick sends `Cursor` before any tile.
+pub fn cursor_changed(mut s: Sender) {
+    if s.demand != 0 {
+        s.cursor_owed = true
+    }
+}
+
+/// Root rectangle `r` of the screen changed: every tile it touches is pending.
+pub fn damage(mut s: Sender, r: Rect) {
+    if s.demand == 0 || r.w == 0 || r.h == 0 || r.x >= s.g.rw || r.y >= s.g.rh {
+        return
+    }
+    let x1 = order.min(r.x + r.w, s.g.rw) - 1
+    let y1 = order.min(r.y + r.h, s.g.rh) - 1
+    let span_x = s.g.tw * s.g.s
+    let span_y = s.g.th * s.g.s
+    for row in r.y / span_y .. y1 / span_y + 1 {
+        for col in r.x / span_x .. x1 / span_x + 1 {
+            s.pending[row * s.g.cols + col] = true
+        }
+    }
+}
+
+fn refill(mut s: Sender, now_ns: u64) {
+    let cap = BURST * NS
+    match s.at_ns {
+        Some(at) => {
+            if now_ns > at {
+                let room = cap - s.tokens
+                let dt = now_ns - at
+                // dt * budget fits u64 for any dt under ~2 hours at these budgets.
+                if dt >= room / order.max(s.budget, 1) + 1 {
+                    s.tokens = cap
+                } else {
+                    s.tokens = order.min(cap, s.tokens + dt * s.budget)
+                }
+                s.at_ns = Some(now_ns)
+            }
+        },
+        None => {
+            s.at_ns = Some(now_ns)
+        },
+    }
+}
+
+fn tokens(s: Sender) -> u64 {
+    s.tokens / NS
+}
+
+/// Spend `n` bytes of budget outside `tick`, such as 200 for a state `Set`.
+pub fn spend(mut s: Sender, now_ns: u64, n: u64) {
+    refill(mut s, now_ns)
+    s.tokens -= order.min(s.tokens, n * NS)
+}
+
+/// Whether this tier asks for the screen to be read before its next tick:
+/// it has demand, no frame in flight and at least 4,096 tokens (§4.3 step 2).
+pub fn ready(mut s: Sender, now_ns: u64) -> bool {
+    refill(mut s, now_ns)
+    s.demand != 0 && list.len(s.queue) == 0 && tokens(s) >= CAPTURE_TOKENS
+}
+
+/// Nothing pending, owed or in flight.
+pub fn idle(s: Sender) -> bool {
+    if list.len(s.queue) != 0 || s.cursor_owed {
+        return false
+    }
+    for i in 0u64 .. tile_count(s.g) {
+        if s.pending[i] || s.owed[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The serial of the frame in flight, if one is.
+pub fn in_flight(s: Sender) -> Option[u32] {
+    if list.len(s.queue) == 0 {
+        None
+    } else {
+        Some(s.frame)
+    }
+}
+
+fn sweep(mut s: Sender, now_ns: u64) {
+    match s.sweep_at {
+        None => {
+            s.sweep_at = Some(now_ns + SWEEP_NS)
+        },
+        Some(at) => {
+            if now_ns >= at {
+                let i = s.sweep_next
+                if !s.queued[i] {
+                    s.owed[i] = true
+                }
+                s.sweep_next = (i + 1) % tile_count(s.g)
+                s.sweep_at = Some(if now_ns >= at + SWEEP_NS {
+                    now_ns + SWEEP_NS
+                } else {
+                    at + SWEEP_NS
+                })
+            }
+        },
+    }
+}
+
+fn differs(shadow: Bytes, w: u64, r: Rect, tile: Bytes) -> bool {
+    let row_bytes = r.w * 4
+    for row in 0u64 .. r.h {
+        let at = ((r.y + row) * w + r.x) * 4
+        if list.slice(shadow, at, at + row_bytes) != list.slice(tile, row * row_bytes, (row + 1) *
+            row_bytes) {
+            return true
+        }
+    }
+    false
+}
+
+// §4.3 step 3: diff pending ∪ owed tiles against the shadow and queue the
+// changed and owed ones. The frame is one capture: the current screen.
+fn start_frame(mut s: Sender, screen: Bytes) {
+    let w = s.g.w
+    for i in 0u64 .. tile_count(s.g) {
+        if s.pending[i] || s.owed[i] {
+            let r = tile_rect(s.g, i)
+            list.clear(mut s.scratch)
+            downscale(s.g, screen, r, mut s.scratch)
+            if s.owed[i] || differs(s.shadow, w, r, s.scratch) {
+                for row in 0u64 .. r.h {
+                    list.copy_from_slice(mut s.shadow, ((r.y + row) * w + r.x) * 4, list.slice(
+                        s.scratch, row * r.w * 4, (row + 1) * r.w * 4))
+                }
+                list.push(mut s.queue, i)
+                s.queued[i] = true
+            }
+            s.pending[i] = false
+            s.owed[i] = false
+        }
+    }
+    if list.len(s.queue) != 0 {
+        s.frame = s.next_frame
+        s.next_frame = int.wrapping_add(s.next_frame, 1u32)
+        s.index = 0
+    }
+}
+
+// Encodes `n` tiles from queue position `p` as records, splitting a run
+// whose payload alone would overflow a message at ceil(n/2) (§1.3).
+fn encode_run(mut s: Sender, p: u64, n: u64) {
+    let first = tile_rect(s.g, s.queue[p])
+    let last = tile_rect(s.g, s.queue[p + n - 1])
+    let rect = Rect(x: first.x, y: first.y, w: last.x + last.w - first.x, h: first.h)
+    list.clear(mut s.scratch)
+    gather(s.shadow, s.g.w, rect, mut s.scratch)
+    match deflate_within(s.scratch, PAYLOAD_MAX) {
+        Some(payload) => list.push(mut s.staged, Encoded(rect, tiles: n, payload)),
+        None => {
+            if n == 1 {
+                fail("tiles: one tile over the message bound")
+            }
+            let left = (n + 1) / 2
+            encode_run(mut s, p, left)
+            encode_run(mut s, p + left, n - left)
+        },
+    }
+}
+
+// Stages the records of the next run after what is staged. False when the
+// whole queue is staged.
+fn stage_next(mut s: Sender) -> bool {
+    let p = s.head + s.staged_tiles
+    let end = list.len(s.queue)
+    if p >= end {
+        return false
+    }
+    let row = s.queue[p] / s.g.cols
+    let mut n: u64 = 1
+    while p + n < end && s.queue[p + n] == s.queue[p + n - 1] + 1 && s.queue[p + n] / s.g.cols ==
+        row {
+        n += 1
+    }
+    encode_run(mut s, p, n)
+    s.staged_tiles += n
+    true
+}
+
+// Packs staged records into the next message without consuming them.
+// Returns the message size, its record count and the tiles it covers.
+fn plan_message(mut s: Sender) -> (u64, u64, u64) {
+    let mut size = header_size()
+    let mut records: u64 = 0
+    let mut tiles: u64 = 0
+    while true {
+        let k = s.staged_head + records
+        if k == list.len(s.staged) && !stage_next(mut s) {
+            break
+        }
+        let more = record_size(list.len(s.staged[k].payload))
+        if size + more > MSG_MAX {
+            break
+        }
+        size += more
+        tiles += s.staged[k].tiles
+        records += 1
+    }
+    (size, records, tiles)
+}
+
+/// One tick for this tier (§4.3 steps 3–4). `screen` holds the root as RGBA
+/// rows at the current capture; `credits` bounds the messages sent; `cursor`
+/// is the current `Cursor` message, empty before the first shape. Returns
+/// the messages to send, in order.
+pub fn tick(mut s: Sender, screen: Bytes, now_ns: u64, credits: u64, cursor: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    refill(mut s, now_ns)
+    if s.demand == 0 {
+        return take out
+    }
+    if list.len(screen) != s.g.rw * s.g.rh * 4 {
+        fail("tiles: screen of \(list.len(screen)) bytes for root \(s.g.rw) x \(s.g.rh)")
+    }
+    sweep(mut s, now_ns)
+    if list.len(s.queue) == 0 {
+        start_frame(mut s, screen)
+    }
+    let mut left = credits
+    if s.cursor_owed {
+        if list.len(cursor) != 0 {
+            if left == 0 || tokens(s) < list.len(cursor) {
+                return take out
+            }
+            let mut shape: Bytes = list.with_capacity(list.len(cursor))
+            list.append(mut shape, cursor)
+            list.push(mut out, take shape)
+            s.tokens -= list.len(cursor) * NS
+            left -= 1
+        }
+        s.cursor_owed = false
+    }
+    while left != 0 && s.head < list.len(s.queue) {
+        let (size, records, tiles) = plan_message(mut s)
+        if tokens(s) < size {
+            break
+        }
+        let last = s.head + tiles == list.len(s.queue)
+        let mut msg: Bytes = list.with_capacity(size)
+        open_tiles(mut msg, last, s.index, s.frame, s.g)
+        for k in s.staged_head .. s.staged_head + records {
+            put_record(mut msg, s.staged[k].rect, CODEC_DEFLATE, s.staged[k].payload)
+        }
+        close_tiles(mut msg, int.narrow(records))
+        for p in s.head .. s.head + tiles {
+            s.queued[s.queue[p]] = false
+        }
+        s.head += tiles
+        s.staged_head += records
+        s.staged_tiles -= tiles
+        s.tokens -= size * NS
+        s.index = int.wrapping_add(s.index, 1u16)
+        left -= 1
+        list.push(mut out, take msg)
+        if last {
+            drop_frame(mut s)
+        }
+    }
+    take out
+}

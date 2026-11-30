@@ -1,0 +1,590 @@
+// The tile wire format of GUEST-SPEC §1: geometry and the three tiers,
+// the `Tiles`, `Cursor` and `Refresh` messages, the guest's seat state,
+// and a receiver that applies a message stream to a tier image.
+// No authority: every input is a value.
+/// The bound of every Room message in `sails`.
+pub const MSG_MAX: u64 = 16384
+
+/// The largest record payload a message can carry on its own.
+pub const PAYLOAD_MAX: u64 = 16356
+
+pub const KIND_TILES: u8 = 0x01
+
+pub const KIND_CURSOR: u8 = 0x02
+
+pub const KIND_REFRESH: u8 = 0x10
+
+pub const CODEC_DEFLATE: u8 = 0
+
+pub const CODEC_JPEG: u8 = 1
+
+pub const LAYER_W: u64 = 960
+
+pub const LAYER_H: u64 = 540
+
+const HEADER: u64 = 16
+
+const RECORD: u64 = 12
+
+const LAST: u8 = 1
+
+/// The tier image of a root, and its tile grid. Tier `t` is 0 (`Full`),
+/// 1 (`Half`) or 2 (`Quarter`).
+pub type Geometry {
+    t: u8,
+    rw: u64,
+    rh: u64,
+    s: u64,
+    w: u64,
+    h: u64,
+    tw: u64,
+    th: u64,
+    cols: u64,
+    rows: u64
+}
+
+/// A rectangle, in root or tier pixels as its use says.
+pub type Rect {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64
+}
+
+fn ceil_div(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+/// The tier geometry of a `rw` × `rh` root (§1.1). A root is at least
+/// 1 × 1 and at most 65,535 on a side.
+pub fn geometry(rw: u64, rh: u64, t: u8) -> Geometry {
+    if rw == 0 || rh == 0 || rw > 65535 || rh > 65535 || t > 2 {
+        fail("tiles: root \(rw) x \(rh), tier \(t)")
+    }
+    let mut d: u64 = 1
+    while ceil_div(rw, d) > LAYER_W || ceil_div(rh, d) > LAYER_H {
+        d += 1
+    }
+    let s = d << int.widen(t)
+    let w = ceil_div(rw, s)
+    let h = ceil_div(rh, s)
+    let tw = 64u64 >> int.widen(t)
+    let th = 60u64 >> int.widen(t)
+    Geometry(t, rw, rh, s, w, h, tw, th, cols: ceil_div(w, tw), rows: ceil_div(h, th))
+}
+
+pub fn tile_count(g: Geometry) -> u64 {
+    g.cols * g.rows
+}
+
+/// Tile `i`'s rectangle in tier pixels, clipped at the image edges.
+pub fn tile_rect(g: Geometry, i: u64) -> Rect {
+    let x = i % g.cols * g.tw
+    let y = i / g.cols * g.th
+    Rect(x, y, w: order.min(g.tw, g.w - x), h: order.min(g.th, g.h - y))
+}
+
+/// Appends the tier pixels of tier rectangle `r` to `out` as `R, G, B, 255`
+/// rows (§1.1). `screen` holds the root as RGBA rows; its alpha is ignored.
+pub fn downscale(g: Geometry, screen: Bytes, r: Rect, mut out: Bytes) {
+    list.reserve(mut out, r.w * r.h * 4)
+    if g.s == 1 {
+        for row in r.y .. r.y + r.h {
+            let mut at = (row * g.rw + r.x) * 4
+            for _ in 0u64 .. r.w {
+                list.push(mut out, screen[at])
+                list.push(mut out, screen[at + 1])
+                list.push(mut out, screen[at + 2])
+                list.push(mut out, 255)
+                at += 4
+            }
+        }
+        return
+    }
+    let mut sums: List[u64] = list.with_capacity(r.w * 3)
+    for py in r.y .. r.y + r.h {
+        list.clear(mut sums)
+        list.fill(mut sums, r.w * 3, 0)
+        let y0 = py * g.s
+        let y1 = order.min(y0 + g.s, g.rh)
+        for y in y0 .. y1 {
+            let base = y * g.rw * 4
+            for k in 0u64 .. r.w {
+                let x0 = (r.x + k) * g.s
+                let x1 = order.min(x0 + g.s, g.rw)
+                let mut red: u64 = 0
+                let mut green: u64 = 0
+                let mut blue: u64 = 0
+                let mut at = base + x0 * 4
+                for _ in x0 .. x1 {
+                    red += int.widen(screen[at])
+                    green += int.widen(screen[at + 1])
+                    blue += int.widen(screen[at + 2])
+                    at += 4
+                }
+                sums[3 * k] += red
+                sums[3 * k + 1] += green
+                sums[3 * k + 2] += blue
+            }
+        }
+        for k in 0u64 .. r.w {
+            let x0 = (r.x + k) * g.s
+            let n = (order.min(x0 + g.s, g.rw) - x0) * (y1 - y0)
+            list.push(mut out, int.narrow((sums[3 * k] + n / 2) / n))
+            list.push(mut out, int.narrow((sums[3 * k + 1] + n / 2) / n))
+            list.push(mut out, int.narrow((sums[3 * k + 2] + n / 2) / n))
+            list.push(mut out, 255)
+        }
+    }
+}
+
+/// Copies rectangle `r` of a `w`-wide RGBA image into `out`, rows top to bottom.
+pub fn gather(src: Bytes, w: u64, r: Rect, mut out: Bytes) {
+    list.reserve(mut out, r.w * r.h * 4)
+    for row in r.y .. r.y + r.h {
+        let at = (row * w + r.x) * 4
+        list.append(mut out, list.slice(src, at, at + r.w * 4))
+    }
+}
+
+/// One raw DEFLATE stream of `data` at level 1, or None once it would exceed
+/// `limit` bytes. Stops encoding as soon as the bound is passed.
+pub fn deflate_within(data: Bytes, limit: u64) -> Option[Bytes] {
+    let mut e = std.flate.encoder(Raw, 1)
+    let mut out: Bytes = list.with_capacity(limit + 1)
+    let n = list.len(data)
+    let mut at: u64 = 0
+    while at < n {
+        let step = std.flate.encode_step(mut e, data, at, n, mut out)
+        at += step.consumed
+        if list.len(out) > limit || (step.consumed == 0 && step.produced == 0) {
+            return None
+        }
+    }
+    while true {
+        let step = std.flate.finish_step(mut e, mut out)
+        if list.len(out) > limit {
+            return None
+        }
+        if step.ended {
+            return Some(take out)
+        }
+        if step.produced == 0 {
+            return None
+        }
+    }
+    None
+}
+
+/// Starts a `Tiles` message (§1.2); `count` is patched by `close_tiles`.
+pub fn open_tiles(mut out: Bytes, last: bool, index: u16, frame: u32, g: Geometry) {
+    list.push(mut out, KIND_TILES)
+    list.push(mut out, if last {
+        LAST
+    } else {
+        0
+    })
+    list.put_word_le(mut out, index)
+    list.put_word_le(mut out, frame)
+    list.put_word_le(mut out, (int.narrow(g.w) : u16))
+    list.put_word_le(mut out, (int.narrow(g.h) : u16))
+    list.put_word_le(mut out, (0 : u16))
+    list.put_word_le(mut out, (0 : u16))
+}
+
+/// Appends one record (§1.2) to an open `Tiles` message.
+pub fn put_record(mut out: Bytes, r: Rect, codec: u8, payload: Bytes) {
+    list.put_word_le(mut out, (int.narrow(r.x) : u16))
+    list.put_word_le(mut out, (int.narrow(r.y) : u16))
+    list.put_word_le(mut out, (int.narrow(r.w) : u16))
+    list.put_word_le(mut out, (int.narrow(r.h) : u16))
+    list.push(mut out, codec)
+    list.push(mut out, 0)
+    list.put_word_le(mut out, (int.narrow(list.len(payload)) : u16))
+    list.append(mut out, payload)
+}
+
+pub fn close_tiles(mut out: Bytes, count: u16) {
+    list.set_word_le(mut out, 12, count)
+}
+
+pub fn record_size(payload: u64) -> u64 {
+    RECORD + payload
+}
+
+pub fn header_size() -> u64 {
+    HEADER
+}
+
+/// Why a message is a broken stream (§1.4): the painter leaves and rejoins.
+pub type Broken = Empty | Kind(u8) | Short | Reserved | Count | Codec(u8) | Outside | Inflate | Size
+    | Trailing | TooLarge
+
+/// The kind byte of a message, if it has one.
+pub fn kind(msg: Bytes) -> Option[u8] {
+    if list.len(msg) == 0 {
+        None
+    } else {
+        Some(msg[0])
+    }
+}
+
+/// `Refresh` (§1.7): a viewer asks the guest for its tiles again.
+pub fn refresh_message() -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, KIND_REFRESH)
+    take out
+}
+
+/// The guest's seat state in a tile room (§1.6).
+pub type State {
+    rw: u16,
+    rh: u16,
+    hot_x: i16,
+    hot_y: i16,
+    shape: u32,
+    s: u8,
+    visible: bool
+}
+
+pub fn state_bytes(st: State) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16)
+    list.put_word_le(mut out, st.rw)
+    list.put_word_le(mut out, st.rh)
+    list.put_word_le(mut out, (int.truncate(st.hot_x) : u16))
+    list.put_word_le(mut out, (int.truncate(st.hot_y) : u16))
+    list.put_word_le(mut out, st.shape)
+    list.push(mut out, st.s)
+    list.push(mut out, if st.visible {
+        1
+    } else {
+        0
+    })
+    list.put_word_le(mut out, (0 : u16))
+    take out
+}
+
+pub fn read_state(b: Bytes) -> Result[State, Broken] {
+    if list.len(b) != 16 {
+        return Error(Size)
+    }
+    if b[13] > 1 || b[14] != 0 || b[15] != 0 {
+        return Error(Reserved)
+    }
+    Ok(State(rw: list.word_le(b, 0), rh: list.word_le(b, 2), hot_x: int.truncate((list.word_le(b,
+        4) : u16)), hot_y: int.truncate((list.word_le(b, 6) : u16)), shape: list.word_le(b, 8),
+        s: b[12], visible: b[13] == 1))
+}
+
+/// A cursor shape: straight-alpha RGBA rows in root pixels, `w * h * 4` bytes.
+pub type Cursor {
+    xhot: u16,
+    yhot: u16,
+    w: u16,
+    h: u16,
+    serial: u32,
+    rgba: Bytes
+}
+
+const CURSOR_MAX: u64 = 64
+
+const CURSOR_CROP: u64 = 32
+
+fn cursor_bytes(xhot: u64, yhot: u64, w: u64, h: u64, serial: u32, payload: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16 + list.len(payload))
+    list.push(mut out, KIND_CURSOR)
+    list.push(mut out, 0)
+    list.put_word_le(mut out, (int.narrow(xhot) : u16))
+    list.put_word_le(mut out, (int.narrow(yhot) : u16))
+    list.put_word_le(mut out, (int.narrow(w) : u16))
+    list.put_word_le(mut out, (int.narrow(h) : u16))
+    list.put_word_le(mut out, (0 : u16))
+    list.put_word_le(mut out, serial)
+    list.append(mut out, payload)
+    take out
+}
+
+fn crop_start(hot: u64, size: u64) -> u64 {
+    let n = order.min(size, CURSOR_CROP)
+    let want = if hot > CURSOR_CROP / 2 {
+        hot - CURSOR_CROP / 2
+    } else {
+        0
+    }
+    order.min(want, size - n)
+}
+
+/// A `Cursor` message (§1.7). A shape over 64 on a side, or one whose message
+/// would exceed `MSG_MAX`, is cropped to the 32 × 32 around its hotspot,
+/// clamped inside the shape; the hotspot moves with the crop.
+pub fn cursor_message(c: Cursor) -> Bytes {
+    let w: u64 = int.widen(c.w)
+    let h: u64 = int.widen(c.h)
+    if list.len(c.rgba) != w * h * 4 {
+        fail("tiles: cursor of \(w) x \(h) with \(list.len(c.rgba)) bytes")
+    }
+    let xhot: u64 = int.widen(c.xhot)
+    let yhot: u64 = int.widen(c.yhot)
+    if w <= CURSOR_MAX && h <= CURSOR_MAX {
+        let payload = std.flate.encode(Raw, c.rgba, 1)
+        if 16 + list.len(payload) <= MSG_MAX {
+            return cursor_bytes(xhot, yhot, w, h, c.serial, payload)
+        }
+    }
+    let x = crop_start(xhot, w)
+    let y = crop_start(yhot, h)
+    let r = Rect(x, y, w: order.min(w, CURSOR_CROP), h: order.min(h, CURSOR_CROP))
+    let mut rgba: Bytes = list.new()
+    gather(c.rgba, w, r, mut rgba)
+    let payload = std.flate.encode(Raw, rgba, 1)
+    cursor_bytes(order.min(xhot - x, r.w - 1), order.min(yhot - y, r.h - 1), r.w, r.h, c.serial,
+        payload)
+}
+
+pub fn read_cursor(msg: Bytes) -> Result[Cursor, Broken] {
+    if list.len(msg) < 16 {
+        return Error(Short)
+    }
+    if msg[0] != KIND_CURSOR {
+        return Error(Kind(msg[0]))
+    }
+    if list.len(msg) > MSG_MAX {
+        return Error(TooLarge)
+    }
+    let zero: u16 = list.word_le(msg, 10)
+    if msg[1] != 0 || zero != 0 {
+        return Error(Reserved)
+    }
+    let w: u16 = list.word_le(msg, 6)
+    let h: u16 = list.word_le(msg, 8)
+    let wide: u64 = int.widen(w)
+    let tall: u64 = int.widen(h)
+    let bytes_out = wide * tall * 4
+    if w > 64 || h > 64 {
+        return Error(Size)
+    }
+    let rgba = match std.flate.decode(Raw, list.slice(msg, 16, list.len(msg)), bytes_out) {
+        Ok(b) => b,
+        Error(_) => return Error(Inflate),
+    }
+    if list.len(rgba) != bytes_out {
+        return Error(Size)
+    }
+    Ok(Cursor(xhot: list.word_le(msg, 2), yhot: list.word_le(msg, 4), w, h, serial: list.word_le(
+        msg, 12), rgba))
+}
+
+type Seq {
+    frame: u32,
+    index: u16,
+    last: bool
+}
+
+/// A tile room's receiver: the tier image as messages paint it (§1.5, §6).
+pub opaque type Receiver {
+    t: u8,
+    w: u64,
+    h: u64,
+    pixels: Bytes,
+    covered: List[bool],
+    left: u64,
+    seq: Option[Seq],
+}
+
+/// What applying one `Tiles` message did.
+pub type Applied {
+    frame: u32,
+    index: u16,
+    last: bool,
+    /// The message was not the successor of the one before it (§1.5).
+    gap: bool,
+    /// `W, H` changed: the image was replaced before this message.
+    resized: bool,
+    /// `Jpeg` records: valid, but not painted, since no JPEG decoder exists in Hirsel yet.
+    jpeg: List[Rect]
+}
+
+/// An empty receiver for a room of tier `t`. Its size comes from the first message.
+pub fn receiver(t: u8) -> Receiver {
+    if t > 2 {
+        fail("tiles: tier \(t)")
+    }
+    Receiver(t, w: 0, h: 0, pixels: list.new(), covered: list.new(), left: 0, seq: None)
+}
+
+/// The sender peer changed, or the membership is new: forget `frame` and
+/// `index` and keep the pixels (§1.5).
+pub fn forget(mut r: Receiver) {
+    r.seq = None
+}
+
+/// The tier image, `W × H` RGBA rows; zero where nothing was painted.
+pub fn image(r: Receiver) -> View[Bytes] in r {
+    view r.pixels
+}
+
+pub fn image_size(r: Receiver) -> (u64, u64) {
+    (r.w, r.h)
+}
+
+/// Every tile has been painted at least once since the image began.
+pub fn complete(r: Receiver) -> bool {
+    r.w != 0 && r.left == 0
+}
+
+/// Whether tile `i` of the image has been painted at least once.
+pub fn covered(r: Receiver, i: u64) -> bool {
+    r.covered[i]
+}
+
+fn successor(prev: Seq, frame: u32, index: u16) -> bool {
+    if prev.last {
+        frame == int.wrapping_add(prev.frame, 1u32) && index == 0
+    } else {
+        let next: u64 = int.widen(prev.index)
+        let this: u64 = int.widen(index)
+        frame == prev.frame && this == next + 1
+    }
+}
+
+fn cover(mut r: Receiver, g: Geometry, rect: Rect) {
+    // A tile counts as painted once one record covers all of it.
+    let c0 = ceil_div(rect.x, g.tw)
+    let r0 = ceil_div(rect.y, g.th)
+    for row in r0 .. g.rows {
+        let t = tile_rect(g, row * g.cols)
+        if t.y + t.h > rect.y + rect.h {
+            return
+        }
+        for col in c0 .. g.cols {
+            let i = row * g.cols + col
+            let tr = tile_rect(g, i)
+            if tr.x + tr.w > rect.x + rect.w {
+                break
+            }
+            if !r.covered[i] {
+                r.covered[i] = true
+                r.left -= 1
+            }
+        }
+    }
+}
+
+/// Applies one `Tiles` message. Records are checked before any is painted;
+/// a broken message changes nothing but may follow painted records of the
+/// same message when its deflate data is corrupt.
+pub fn apply(mut r: Receiver, msg: Bytes) -> Result[Applied, Broken] {
+    let n = list.len(msg)
+    if n == 0 {
+        return Error(Empty)
+    }
+    if msg[0] != KIND_TILES {
+        return Error(Kind(msg[0]))
+    }
+    if n < HEADER {
+        return Error(Short)
+    }
+    if n > MSG_MAX {
+        return Error(TooLarge)
+    }
+    let flags = msg[1]
+    let pad: u16 = list.word_le(msg, 14)
+    if flags & ~LAST != 0 || pad != 0 {
+        return Error(Reserved)
+    }
+    let index: u16 = list.word_le(msg, 2)
+    let frame: u32 = list.word_le(msg, 4)
+    let w16: u16 = list.word_le(msg, 8)
+    let h16: u16 = list.word_le(msg, 10)
+    let count: u16 = list.word_le(msg, 12)
+    let w: u64 = int.widen(w16)
+    let h: u64 = int.widen(h16)
+    if count == 0 || w == 0 || h == 0 {
+        return Error(Count)
+    }
+    let mut at = HEADER
+    for _ in 0u16 .. count {
+        if at + RECORD > n {
+            return Error(Short)
+        }
+        let x: u16 = list.word_le(msg, at)
+        let y: u16 = list.word_le(msg, at + 2)
+        let rw: u16 = list.word_le(msg, at + 4)
+        let rh: u16 = list.word_le(msg, at + 6)
+        let codec = msg[at + 8]
+        let len: u16 = list.word_le(msg, at + 10)
+        if msg[at + 9] != 0 {
+            return Error(Reserved)
+        }
+        if codec != CODEC_DEFLATE && codec != CODEC_JPEG {
+            return Error(Codec(codec))
+        }
+        let x0: u64 = int.widen(x)
+        let y0: u64 = int.widen(y)
+        let x1: u64 = int.widen(rw)
+        let y1: u64 = int.widen(rh)
+        if rw == 0 || rh == 0 || x0 + x1 > w || y0 + y1 > h {
+            return Error(Outside)
+        }
+        at += RECORD + int.widen(len)
+        if at > n {
+            return Error(Short)
+        }
+    }
+    if at != n {
+        return Error(Trailing)
+    }
+    let gap = match r.seq {
+        Some(prev) => !successor(prev, frame, index),
+        None => false,
+    }
+    let resized = w != r.w || h != r.h
+    let g = geometry_of(r.t, w, h)
+    if resized {
+        r.w = w
+        r.h = h
+        list.clear(mut r.pixels)
+        list.fill(mut r.pixels, w * h * 4, 0)
+        list.clear(mut r.covered)
+        list.fill(mut r.covered, tile_count(g), false)
+        r.left = tile_count(g)
+    }
+    let mut jpeg: List[Rect] = list.new()
+    at = HEADER
+    for _ in 0u16 .. count {
+        let rect = Rect(x: int.widen((list.word_le(msg, at) : u16)), y: int.widen((list.word_le(msg,
+            at + 2) : u16)), w: int.widen((list.word_le(msg, at + 4) : u16)), h: int.widen(
+            (list.word_le(msg, at + 6) : u16)))
+        let codec = msg[at + 8]
+        let len: u64 = int.widen((list.word_le(msg, at + 10) : u16))
+        let body = list.slice(msg, at + RECORD, at + RECORD + len)
+        at += RECORD + len
+        if codec == CODEC_JPEG {
+            list.push(mut jpeg, rect)
+        } else {
+            let size = rect.w * rect.h * 4
+            let rgba = match std.flate.decode(Raw, body, size) {
+                Ok(b) => b,
+                Error(_) => return Error(Inflate),
+            }
+            if list.len(rgba) != size {
+                return Error(Size)
+            }
+            for row in 0u64 .. rect.h {
+                list.copy_from_slice(mut r.pixels, ((rect.y + row) * w + rect.x) * 4, list.slice(
+                    rgba, row * rect.w * 4, (row + 1) * rect.w * 4))
+            }
+            cover(mut r, g, rect)
+        }
+    }
+    let last = flags & LAST != 0
+    r.seq = Some(Seq(frame, index, last))
+    Ok(Applied(frame, index, last, gap, resized, jpeg))
+}
+
+// The receiver knows only `W, H` and its tier, which fix the tile grid.
+fn geometry_of(t: u8, w: u64, h: u64) -> Geometry {
+    let tw = 64u64 >> int.widen(t)
+    let th = 60u64 >> int.widen(t)
+    Geometry(t, rw: w, rh: h, s: 1, w, h, tw, th, cols: ceil_div(w, tw), rows: ceil_div(h, th))
+}

@@ -1,0 +1,9 @@
+pkg_v1.Package(
+    name: "hirsel.ai/fleet/tiles",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("wire.hirsel", "tiles"), ("send.hirsel", "tiles")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(sources: [("tiles_law.hirsel", "tiles_law")], root_limit: Some(1073741824),
+        grants: [], runs: [])),
+)

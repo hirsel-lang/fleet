@@ -85,6 +85,18 @@ source = "member:harbour/sfu"
 edges = ["hirsel.ai/fleet/media@1", "hirsel.ai/turn@1", "hirsel.ai/webrtc_sfu@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
+id = "hirsel.ai/fleet/tiles@1"
+version = "1.0.0"
+source = "member:guest/tiles"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/fleet/tiles_tool@1"
+version = "1.0.0"
+source = "member:guest/tiles/tool"
+edges = ["hirsel.ai/fleet/tiles@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/media_bits@1"
 version = "1.0.0"
 root = "sha256:1b01d3a9c4514233110c1638241b4fb04be6ff90c4bba1e50fb4af8dcdb6c6bb"
