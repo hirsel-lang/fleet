@@ -3,3 +3,4 @@
 __pycache__/
 .hirsel-core/
 /web/net/sdk/
+.hirsel-dev/

@@ -146,7 +146,7 @@ export class HarbourSession {
             link.pending?.reject(new Refused(409));
           }
         },
-        onFull: () => this.refuse(link, new Refused(undefined, 'Full')),
+        onFull: reason => this.refuse(link, new Refused(undefined, reason.tag)),
         onLost: () => link.pending?.reject(new Refused(undefined, 'Room messages lost')),
       });
       link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 250_000 });

@@ -9,7 +9,7 @@ Generate the Exec policy with four extra executable paths and set
 "$FLEET_HIRSEL_PREFIX/hirsel" run launcher --locked \
     --entry hirsel.ai/fleet/captain@1/policy/setup --dir / --grant Stdout --grant Stderr -- \
     "$(pwd -P)" "$FLEET_HIRSEL_PREFIX" "$(realpath "$(command -v git)")" \
-    "$(realpath "$(command -v python3)")" "$(realpath "$(command -v setsid)")" \
+    "$(realpath "$(command -v python3)")" \
     "$(realpath "$(command -v tar)")" \
     "$(realpath "$(command -v cp)")" "$(realpath "$(command -v docker)")" \
     "$(realpath "$(command -v fly)")" > "$FLEET_CAPTAIN_POLICY"
@@ -18,7 +18,12 @@ Generate the Exec policy with four extra executable paths and set
 
 Captain builds the image and deploys it with this directory's `fly.toml`
 from the same Fleet commit. Only Fly receives the token through its Env grant.
-Release builds require explicit root memory budgets.
+On the existing volume, Fly stops the old Machine process before starting
+the new image. Ocean first checks Runner's ordinary open. An identity
+refusal runs `bin/ocean --hirsel-install` once, waits for it to close the
+Store, then starts Ocean normally. A same-release restart uses ordinary
+open. An install refusal leaves the release unhealthy and records Runner's
+diagnostic in the Machine log.
 
 The Machine needs one encrypted `fleet_store_v21` volume in the configured region,
 a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted

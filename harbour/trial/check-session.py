@@ -84,7 +84,7 @@ def run_pair(a, b, origin, config):
 
     req = Request(origin + "/ocean/wire", headers={
         "Origin": "http://invalid.example", "Connection": "Upgrade", "Upgrade": "websocket",
-        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.7",
+        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.8",
         "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode(),
     })
     try:

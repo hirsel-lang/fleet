@@ -5,14 +5,11 @@ CDPATH= cd -P -- "$(dirname -- "$0")"
 case "${1:-}" in
     up)
         policy=${FLEET_CAPTAIN_POLICY:?set FLEET_CAPTAIN_POLICY to the approved Exec policy}
-        nginx_dir=launcher
         env_grant=Env=PATH,HOME,ZIG,FLEET_HIRSEL_SOURCE,FLEET_HIRSEL_PREFIX,FLEET_VM_DOWNLOADS
         case "${2:-}" in
             --local)
-                profiles=hirsel,git,python,setsid
-                nginx=${FLEET_NGINX:-/usr/sbin/nginx}
-                nginx_dir=${nginx%/*}
-                env_grant=$env_grant,FLEET_LOCAL_VOLUME,FLEET_NGINX
+                profiles=hirsel,dev,git,python,nginx
+                env_grant=$env_grant,TMPDIR
                 ;;
             --fly)
                 profiles=git,python,tar,cp,docker,fly
@@ -20,11 +17,9 @@ case "${1:-}" in
                 ;;
             *) echo 'usage: captain up --local | captain up --fly' >&2; exit 2 ;;
         esac
-        # The native entry handles the terminal's SIGINT and the compiler waits for it.
-        trap '' INT
         exec "${FLEET_HIRSEL_PREFIX:?set FLEET_HIRSEL_PREFIX to the pinned toolchain}/hirsel" \
             run launcher --locked --entry hirsel.ai/fleet/captain@1/up/main \
-            --dir . --dir "$nginx_dir" --grant "Exec=$policy $profiles" \
+            --dir . --grant "Exec=$policy $profiles" \
             --grant "$env_grant" \
             --grant Clock --grant Process --grant Tasks --grant Stdout --grant Stderr -- "$PWD" "$@"
         ;;

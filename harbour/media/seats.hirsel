@@ -1,9 +1,11 @@
-pub type Failure: send = Status(u16) | Full | ConnectUnavailable | Close1013
+pub type Failure: send = Status(u16) | SlotsFull | RoomFull(runner.RoomFullReason)
+    | ConnectUnavailable | Close1013
 
 pub fn status(failure: Failure) -> u16 {
     match failure {
         Status(code) => code,
-        Full => 429,
+        SlotsFull => 429,
+        RoomFull(_) => 429,
         ConnectUnavailable => 503,
         Close1013 => 503,
     }
@@ -49,6 +51,7 @@ type Seat {
     publish: bool,
     boat: bool,
     room: runner.room_client.Room[Bytes],
+    room_full: Option[runner.RoomFullReason],
     service: Option[u32],
     ice: Option[Ice],
     slots: u8,
@@ -152,11 +155,14 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
     true
 }
 
-fn drain(mut seat: Seat) -> bool waits {
+fn drain(mut seat: Seat, errors: Stderr) -> bool waits {
     for _ in 0u8 .. 16u8 {
         let mut events: List[runner.room_client.RoomIn[Bytes, Bytes]] = list.new()
         if let Ok(true) = runner.room_client.try_next(mut seat.room, mut events) {} else {
             return false
+        }
+        if !runner.room_client.member(seat.room).full {
+            seat.room_full = None
         }
         if list.len(events) == 0 {
             break
@@ -165,6 +171,10 @@ fn drain(mut seat: Seat) -> bool waits {
             match ev {
                 Lost => return false,
                 Gap(_) => return false,
+                Full(reason) => {
+                    ocean.bridge.report_full(errors, "media", reason)
+                    seat.room_full = Some(reason)
+                },
                 Left(id) => if seat.service == Some(id) {
                     return false
                 },
@@ -381,7 +391,7 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
             }
         }
         if list.len(seats) >= int.widen(room.PEERS - 1) {
-            return Error(Full)
+            return Error(SlotsFull)
         }
         let dial = room.dial(service.tasks, service.net, service.clock, service.random,
             runner.credential.shared(service.credential))
@@ -398,8 +408,8 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
         let i = list.len(seats)
         list.push(mut seats, Seat(ship: image.ship, generation: request.generation,
             admission: serial, deadline: now + 5000000000, publish, boat, room: take room,
-            service: None, ice: None, slots: 0, limit, client_version: 0, proposal: None,
-            offer: None, result: None, publication: None, watches: list.new(),
+            room_full: None, service: None, ice: None, slots: 0, limit, client_version: 0,
+            proposal: None, offer: None, result: None, publication: None, watches: list.new(),
             releases: list.new()))
         found = Some(i)
     }
@@ -409,9 +419,9 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
     if let Join(_, _) = request.action {} else if seats[i].admission != request.admission {
         return Error(Status(409))
     }
-    if runner.room_client.member(seats[i].room).full {
+    if let Some(reason) = seats[i].room_full {
         retire(mut seats, i)
-        return Error(Full)
+        return Error(RoomFull(reason))
     }
     let live = publications(seats)
     let state = act(mut seats[i], request.action, sea, live) ?=> Status
@@ -448,7 +458,8 @@ pub fn serve(take service: Service) waits {
                 Some(s) => attached(s, seats[i].ship, seats[i].generation),
                 None => false,
             }
-            if !valid || now >= seats[i].deadline || now >= fresh || !drain(mut seats[i]) {
+            if !valid || now >= seats[i].deadline || now >= fresh || !drain(mut seats[i],
+                service.errors) {
                 retire(mut seats, i)
             }
         }

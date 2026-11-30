@@ -5,7 +5,15 @@ fn secret_bytes(random: Random) -> Bytes {
     take key
 }
 
-pub fn main(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
+pub fn main(_directory: Dir, config: Dir, parent_net: Net, clock: Clock, tasks: Tasks,
+    random: Random, out: Stdout, errors: Stderr, argv: Args) -> Result[(), Exit] waits {
+    runner.launch_server(argv, clock, code.describe(media.room.register), code.describe(schema),
+        scoped fn() -> Result[(), Exit] waits {
+        serve_sfu(config, parent_net, clock, tasks, random, out, errors, argv)
+    })
+}
+
+fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
     errors: Stderr, argv: Args) -> Result[(), Exit] waits {
     let endpoint = media_endpoint.resolve(argv)?
     // The baked grant covers the host address selected at deployment.

@@ -90,6 +90,9 @@ fn pump(take peer: Peer) waits {
                         PartEnd => {
                             gap = false
                         },
+                        Full(reason) => {
+                            bridge.report_full(errors, "ocean", reason)
+                        },
                         Gap(_) => {
                             gap = true
                         },

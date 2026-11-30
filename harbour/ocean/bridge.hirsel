@@ -16,6 +16,7 @@ pub type Membership {
     ticket: peers.Opened,
     next: u64,
     source: Task[()],
+    errors: Stderr,
 }
 
 pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membership,
@@ -28,7 +29,8 @@ pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membe
     let captain_name: Option[String] = clone(name)
     match join(ports, captain_name, credential) {
         Ok((take room, take principal, take ticket)) => Ok(Membership(room: take room,
-            principal: take principal, ticket: take ticket, next: 1, source: take source)),
+            principal: take principal, ticket: take ticket, next: 1, source: take source,
+            errors: ports.errors)),
         Error(problem) => {
             let _ = std.task.cancel_join(take source)
             Error(problem)
@@ -78,6 +80,23 @@ fn join(ports: Ports, name: Option[String], credential: runner.credential.Handle
     Ok((take room, take who, take ticket))
 }
 
+pub fn full_reason(reason: runner.RoomFullReason) -> String {
+    match reason {
+        RoomSeats => "RoomSeats",
+        RosterBytes => "RosterBytes",
+        PeerIds => "PeerIds",
+        AdmissionIds => "AdmissionIds",
+    }
+}
+
+pub fn report_full(errors: Stderr, room: String, reason: runner.RoomFullReason) waits {
+    let mut line = string.from(room)
+    string.push(mut line, " Room: ")
+    string.push(mut line, full_reason(reason))
+    string.push(mut line, "\n")
+    let _ = stderr.write(errors, line)
+}
+
 fn service_peer(joined: Membership) -> Option[u32] {
     for peer in runner.room_client.peers(joined.room) {
         if berths.service(peer.caller) {
@@ -92,6 +111,12 @@ pub fn poll(mut joined: Membership) -> Result[bool, berths.Refusal] waits {
     let mut events: List[runner.room_client.RoomIn[world.Snapshot, world.Intent]] = list.new()
     let Ok(true) = runner.room_client.try_next(mut joined.room, mut events) else {
         return Error(Stale)
+    }
+    for event in events {
+        if let Full(reason) = event {
+            report_full(joined.errors, "ocean", reason)
+            return Error(Occupied)
+        }
     }
     if peer != None && peer != service_peer(joined) {
         return Error(Stale)

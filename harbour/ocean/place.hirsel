@@ -74,12 +74,49 @@ type Host: send {
     place: runner.PlaceConfig[Grant, berths.Tables, Grant],
     stop: Receiver[()],
     errors: Stderr,
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
 }
 
 // The Store planner uses the executing task's root allowance to size the Disk Place.
 fn run_host(take job: Host) -> Result[runner.Ended, runner.StartError] waits {
-    let Host(place: take place, stop: take stop, errors) = take job
-    runner.operate_report(take place, take stop, result.unwrap(runner.status_root()), None, errors)
+    let Host(place: take place, stop: take stop, errors, status, watch: take watch) = take job
+    runner.operate_report(take place, take stop, status, Some(take watch), errors)
+}
+
+type ActivationReport: send {
+    phases: Receiver[Receiver[runner.Phase]],
+    status: Latest[runner.Status],
+    errors: Stderr,
+}
+
+fn report_activation(take report: ActivationReport) waits {
+    if let Ok(take phases) = channel.receive(report.phases) {
+        while let Ok(phase) = channel.receive(phases) {
+            if let Ready = phase {
+                let mut line = string.from("Ocean serving activation ")
+                string.push_u64(mut line, latest.read(report.status).activation)
+                string.push(mut line, "\n")
+                let _ = stderr.write(report.errors, line)
+                return
+            }
+        }
+    }
+}
+
+fn start_error(errors: Stderr, take problem: runner.StartError) -> runner.MainError waits {
+    let status = match view problem {
+        Open(NotCurrent(Active(_, _, _))) => Some(78u8),
+        Open(Unsettled(_)) => Some(79u8),
+        _ => None,
+    }
+    let Some(exit_code) = status else {
+        return Start(take problem)
+    }
+    let mut line = runner.start_text(problem)
+    string.push(mut line, "\n")
+    let _ = stderr.write(errors, line)
+    Usage(Exit(status: exit_code))
 }
 
 pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
@@ -142,12 +179,18 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             Error(_) => ocean_route.CAPACITY,
         }), peers.run)
         let grant = runner.operate_task_bytes(place) ?=> Start
+        let status = result.unwrap(runner.status_root())
+        let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
+            channel.new(1)
+        let reporter = task.spawn(tasks, bytes 8192, ActivationReport(phases: take phases,
+            status: latest.handle(status), errors), report_activation)
         let host = task.spawn(tasks, bytes grant, Host(place: take place, stop: take drained,
-            errors), run_host)
+            errors, status, watch: take watch), run_host)
         let ended = result.unwrap(task.join(take host))
         let _ = task.cancel_join(take world)
         let _ = std.task.cancel_join(take source)
-        Ok(ended ?=> Start)
+        let _ = task.join(take reporter)
+        Ok(ended ?=> |problem| start_error(errors, take problem))
     })
 }
 

@@ -63,13 +63,12 @@ fn forward(take work: Pipe) waits {
 type Child {
     name: String,
     proc: Proc,
-    input: Option[WriteHalf],
     output: Task[()],
     errors: Task[()],
 }
 
 fn start(ctx: Context, launch: Launch) -> Result[Child, Error] waits {
-    let Spawned(take proc, take input, take out, take err) = std.process.spawn(ctx.exec_grant,
+    let Spawned(take proc, _, take out, take err) = std.process.spawn(ctx.exec_grant,
         launch) ?=> |e| {
         Start(string.from(launch.program), take e)
     }
@@ -77,26 +76,16 @@ fn start(ctx: Context, launch: Launch) -> Result[Child, Error] waits {
         ctx.out)), forward)
     let errors = task.spawn(ctx.tasks, bytes PIPE_BUDGET, Pipe(option.unwrap(take err), Err(
         ctx.err)), forward)
-    Ok(Child(name: string.from(launch.program), proc: take proc, input: take input,
-        output: take output, errors: take errors))
+    Ok(Child(name: string.from(launch.program), proc: take proc, output: take output,
+        errors: take errors))
 }
 
 type Stop: send = Stop(Process, Sender[()])
-
-type Parent: send = Parent(Stdin, Sender[()])
 
 fn watch_stop(take watch: Stop) waits {
     let Stop(process, take sender) = take watch
     host.stopped(process)
     let _ = channel.try_send(sender, ())
-}
-
-fn watch_parent(take parent: Parent) waits {
-    let Parent(input, take sender) = take parent
-    let mut buffer: Bytes = list.with_capacity(1)
-    if let Ok(_) = stdin.read(input, mut buffer, Never) {
-        let _ = channel.try_send(sender, ())
-    }
 }
 
 fn first(ctx: Context, mut children: List[Child], stop: Receiver[()]) -> Result[(), Error] waits {
@@ -120,18 +109,11 @@ fn first(ctx: Context, mut children: List[Child], stop: Receiver[()]) -> Result[
 fn stop_children(ctx: Context, take children: List[Child]) -> Result[(), Error] waits {
     let mut active = take children
     let mut i = 0u64
-    let mut grace = GRACE_MS
     while i < list.len(active) {
-        if let Some(take input) = replace(mut active[i].input, None) {
-            // EOF lets the nested CLI wait for its own supervision entry to reap its children.
-            let _ = take input
-            grace = GRACE_MS * 2
-        } else {
-            let _ = exec.signal(mut active[i].proc, SigTerm)
-        }
+        let _ = exec.signal(mut active[i].proc, SigTerm)
         i = i + 1
     }
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), grace)
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), GRACE_MS)
     let mut outcome: Result[(), Error] = Ok(())
     while let Some(take child) = list.pop(mut active) {
         let Child(name: take name, proc: take handle, output: take output, errors: take errors,
@@ -156,15 +138,8 @@ fn stop_children(ctx: Context, take children: List[Child]) -> Result[(), Error] 
     take outcome
 }
 
-fn supervise(ctx: Context, launches: List[Launch], parent: Option[Stdin]) -> Result[(),
-    Error] waits {
+pub fn run_group(ctx: Context, launches: List[Launch]) -> Result[(), Error] waits {
     let (take signal, take stopped): (Sender[()], Receiver[()]) = channel.new(1)
-    let parent_watcher = if let Some(input) = parent {
-        Some(task.spawn(ctx.tasks, bytes 65536, Parent(input, channel.sender(signal)),
-            watch_parent))
-    } else {
-        None
-    }
     let watcher = task.spawn(ctx.tasks, bytes 4096, Stop(ctx.stop, take signal), watch_stop)
     let mut children: List[Child] = list.with_capacity(list.len(launches))
     let mut outcome: Result[(), Error] = Ok(())
@@ -185,28 +160,17 @@ fn supervise(ctx: Context, launches: List[Launch], parent: Option[Stdin]) -> Res
         outcome = first(ctx, mut children, stopped)
     }
     let _ = std.task.cancel_join(take watcher)
-    if let Some(take task_handle) = take parent_watcher {
-        let _ = std.task.cancel_join(take task_handle)
-    }
     stop_children(ctx, take children)?
-    take outcome
+    match take outcome {
+        Error(Status(_, Exited(0))) => Ok(()),
+        other => take other,
+    }
 }
 
 pub fn run(ctx: Context, take launch: Launch) -> Result[(), Error] waits {
     let mut launches: List[Launch] = list.with_capacity(1)
     list.push(mut launches, take launch)
-    match supervise(ctx, launches, None) {
-        Error(Status(_, Exited(0))) => Ok(()),
-        other => take other,
-    }
-}
-
-pub fn services(ctx: Context, launches: List[Launch], parent: Stdin) -> Result[(), Error] waits {
-    match supervise(ctx, launches, Some(parent)) {
-        Error(Interrupted) => Ok(()),
-        Error(Status(_, Exited(0))) => Ok(()),
-        other => take other,
-    }
+    run_group(ctx, launches)
 }
 
 pub fn query(ctx: Context, launch: Launch) -> Result[String, Error] waits {

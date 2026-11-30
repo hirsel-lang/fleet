@@ -10,6 +10,8 @@ pkg_v1.Package(
         ("mcp", Toolchain(package: "mcp", major: 1, authority: [])),
         ("sailing", Path(package: "hirsel.ai/fleet/sailing", major: 1, path: "../../sim", authority: [])),
     ],
+    build: Some(Build(root_limit: Some(1610612736))),
+    place: Some(Place(n_place: Some(16777216))),
     program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
         grants: Some([Dir("ocean-volume"), Dir("ocean-config"), Clock, Random, Tasks, Process, Stderr,
             Net(Connect(cidr: "127.0.0.1/32", first_port: 18004, last_port: 18004)),

@@ -27,7 +27,7 @@ fn digest(images: Dir, relative: String) -> Result[String, Error] waits {
     Ok(result.unwrap(string.from_utf8(take hex)))
 }
 
-pub fn profile(mut text: String, images: Dir, name: String, image: String, relative: String,
+fn profile(mut text: String, images: Dir, name: String, image: String, relative: String,
     cwd: String, forms: String, env: String) -> Result[(), Error] waits {
     string.push(mut text, "(")
     std.json.push_quoted(mut text, name)
@@ -58,7 +58,7 @@ fn tool(mut text: String, images: Dir, name: String, image: String, cwd: String,
 const TOOL_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller)]"
 
 const HIRSEL_ENV: String =
-    "[(\"PATH\", Caller), (\"HOME\", Caller), (\"HIRSEL_JOBS\", Fixed(\"2\"))]"
+    "[(\"PATH\", Caller), (\"HOME\", Caller), (\"TMPDIR\", Caller), (\"HIRSEL_JOBS\", Fixed(\"2\"))]"
 
 const PYTHON_ENV: String = "[(\"PATH\", Caller), (\"HOME\", Caller), (\"ZIG\", Caller)]"
 
@@ -77,41 +77,37 @@ fn tools(argv: Args, images: Dir, out: Stdout) -> Result[(), Error] waits {
     let Some(python) = args.get(argv, 3) else {
         return Error(Usage)
     }
-    let Some(setsid) = args.get(argv, 4) else {
-        return Error(Usage)
-    }
     if !std.string.starts_with(cwd, "/") {
         return Error(Usage)
     }
     let mut text = string.from("exec_v1.Policy(profiles: [\n")
     let hirsel = path(prefix, "hirsel")
-    tool(mut text, images, "hirsel", hirsel, cwd,
-        "[[Lit(\"build\"), Rest], [Lit(\"sdk\"), Lit(\"ts\"), Rest]]", HIRSEL_ENV)?
+    tool(mut text, images, "hirsel", hirsel, cwd, "[[Lit(\"run\"), Lit(\"harbour\"), Rest]]",
+        HIRSEL_ENV)?
     tool(mut text, images, "git", git, cwd,
         "[[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"-C\"), Any, Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"archive\"), Rest]]",
         TOOL_ENV)?
     tool(mut text, images, "python", python, cwd, "[[Lit(\"-B\"), Rest]]", PYTHON_ENV)?
-    let mut session_form = string.from("[[Lit(")
-    std.json.push_quoted(mut session_form, hirsel)
-    string.push(mut session_form, "), Lit(\"run\"), Lit(\"launcher\"), Rest]]")
-    tool(mut text, images, "setsid", setsid, cwd, session_form, HIRSEL_ENV)?
     if args.len(argv) == 5 {
+        tool(mut text, images, "dev", hirsel, cwd, "[[Lit(\"dev\"), Lit(\".\")]]", HIRSEL_ENV)?
+        let nginx = option.unwrap(args.get(argv, 4))
+        tool(mut text, images, "nginx", nginx, cwd, "[[Lit(\"-p\"), Any, Lit(\"-c\"), Any]]", "[]")?
         string.push(mut text, "])\n")
         stdout.write(out, text) ?=> |_| Output
         return Ok(())
     }
-    let (Some(tar), Some(cp), Some(docker), Some(fly)) = (args.get(argv, 5), args.get(argv, 6),
-        args.get(argv, 7), args.get(argv, 8)) else {
+    let (Some(tar), Some(cp), Some(docker), Some(fly)) = (args.get(argv, 4), args.get(argv, 5),
+        args.get(argv, 6), args.get(argv, 7)) else {
         return Error(Usage)
     }
-    if args.len(argv) != 9 {
+    if args.len(argv) != 8 {
         return Error(Usage)
     }
     tool(mut text, images, "tar", tar, cwd, "[[Lit(\"-xf\"), Any, Lit(\"-C\"), Any]]", "[]")?
     tool(mut text, images, "cp", cp, cwd, "[[Lit(\"-a\"), Any, Any]]", "[]")?
     tool(mut text, images, "docker", docker, cwd, "[[Lit(\"build\"), Rest]]", TOOL_ENV)?
     tool(mut text, images, "fly", fly, cwd,
-        "[[Lit(\"deploy\"), Lit(\"--config\"), Any, Lit(\"--image\"), Any, Lit(\"--local-only\"), Lit(\"--ha=false\"), Lit(\"--no-public-ips\"), Lit(\"--yes\")]]",
+        "[[Lit(\"deploy\"), Lit(\"--config\"), Any, Lit(\"--image\"), Any, Lit(\"--local-only\"), Lit(\"--ha=false\"), Lit(\"--no-public-ips\"), Lit(\"--strategy\"), Lit(\"immediate\"), Lit(\"--yes\")]]",
         FLY_ENV)?
     string.push(mut text, "])\n")
     stdout.write(out, text) ?=> |_| Output
@@ -123,7 +119,8 @@ pub fn setup(argv: Args, images: Dir, out: Stdout, err: Stderr) -> Result[(), Ex
         Ok(()) => Ok(()),
         Error(e) => {
             let mut line = string.from(match e {
-                Usage => "usage: policy/setup REPO TOOLCHAIN GIT PYTHON SETSID [TAR CP DOCKER FLY]",
+                Usage =>
+                    "usage: policy/setup REPO TOOLCHAIN GIT PYTHON (NGINX | TAR CP DOCKER FLY)",
                 Image(_) => "Cannot pin executable ",
                 Output => "Cannot write Exec policy",
             })
