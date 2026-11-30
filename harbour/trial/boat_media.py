@@ -89,10 +89,15 @@ def capture_units():
 
 @contextmanager
 def capture_slice():
-    # These unit names belong to this lane's local checks.
-    stale = [unit for unit in capture_units() if unit.startswith((
-        "hirsel-8031-browsers-", "hirsel-8031-desktop-", "hirsel-8031-guest-",
-        "hirsel-8031-integrated-capture-")) and unit.endswith(".scope")]
+    stale = []
+    for unit in capture_units():
+        owned = re.fullmatch(r"hirsel-8031-(?:browsers|desktop|guest-[a-z]+)-(\d+)\.scope", unit)
+        if owned is None:
+            owned = re.fullmatch(r"hirsel-8031-integrated-capture-(\d+)(?:-\d+)?\.scope", unit)
+        if owned is not None:
+            if Path(f"/proc/{owned[1]}").exists():
+                raise Failed(f"Another Fleet capture check owns {unit}")
+            stale.append(unit)
     if stale:
         subprocess.run(["systemctl", "--user", "stop", *stale], check=True)
     subprocess.run(["systemctl", "--user", "start", CAPTURE_SLICE], check=True)
@@ -926,9 +931,13 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         return rows
 
     def own_colors(rows):
-        return all(r["color"] is None or sum((a - b) ** 2 for a, b in
-                                             zip(r["color"], DESK_RGB[colors[i]])) < 45 ** 2
-                   for i, r in enumerate(rows))
+        def distance(rgb, color):
+            return sum((a - b) ** 2 for a, b in zip(rgb, DESK_RGB[color]))
+        return all(r["color"] is None or (distance(r["color"], colors[i]) < 45 ** 2 and
+                   min(DESK_RGB, key=lambda color: distance(r["color"], color)) == colors[i])
+                   for i, r in enumerate(rows[:len(colors)]))
+
+    sourced = SAIL_CAP + 1  # The last device owns a sail with no desktop (the offer probe).
 
     for i in range(SAIL_CAP):
         source(i)
@@ -949,8 +958,8 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     time.sleep(5)
     rows = samples("fifth")
     law(results, "fifth source stays a pennant under the measured cap",
-        sum(r["lod"] == "pennant" and r["color"] is None for r in rows) == 1 and
-        sum(r["lod"] == "near" for r in rows) == SAIL_CAP and own_colors(rows), rows)
+        sum(r["lod"] == "pennant" and r["color"] is None for r in rows[:sourced]) == 1 and
+        sum(r["lod"] == "near" for r in rows[:sourced]) == SAIL_CAP and own_colors(rows), rows)
 
     def steer(turn, anchored=False):
         viewer.js("await session.intent({Steer: {turn: args[0], sheet: -1, anchored: args[1]}})",
@@ -972,10 +981,13 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
         except Failed:
             pass
         rows = samples(tier)
+        # Equidistant sails may trade places in the nearest four, so the law counts them.
         law(results, f"{tier} tier caps the layer at {width} px",
-            all(r["lod"] == tier and 0 < r["width"] <= width
-                for r, s in zip(rows, ships) if s in shown) and own_colors(rows),
+            sum(r["lod"] == tier and 0 < (r["width"] or 0) <= width
+                for r in rows[:sourced]) == SAIL_CAP and
+            all(r["lod"] in (tier, "pennant") for r in rows[:sourced]) and own_colors(rows),
             rows)
+        shown = [s for s, r in zip(ships[:sourced], rows) if r["lod"] != "pennant"]
         if tier == "mid":
             steer(0)
     retired = shown[1]
@@ -997,7 +1009,8 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
     misbound = viewer.js("return misbound")
     law(results, "replacement reuses the section without a stale frame",
         status == 200 and own_colors(rows) and not misbound and
-        rows[ships.index(waiting)]["lod"] == "far" and rows[i]["lod"] == "pennant",
+        all(r["lod"] == "far" for s, r in zip(ships[:sourced], rows) if s != retired) and
+        rows[i]["lod"] == "pennant",
         {"rows": rows, "misbound": misbound[:5]})
     offers = viewer.js("return negotiations")
     (evidence / "negotiations.json").write_text(json.dumps(offers, indent=2))

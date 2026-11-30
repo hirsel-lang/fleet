@@ -146,6 +146,7 @@ def run(args, evidence):
     helper_sha = hashlib.sha256((m.ROOT / "web/guest/desktop.py").read_bytes()).hexdigest()
     sandbox = None
     with ExitStack() as stack:
+        stack.enter_context(m.capture_slice())
         # The SFU must advertise the public address for an off-host publisher.
         manifest.write_text(original.replace(SFU_LOCAL, (
             'Literal("http://localhost:8080"), Literal("0.0.0.0"), '
@@ -164,17 +165,10 @@ def run(args, evidence):
         ingress("add")
         stack.callback(ingress, "remove")
 
-        scope_unit = f"hirsel-8029-browsers-{os.getpid()}"
-        driver = stack.enter_context(m.service(
-            ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope_unit}",
-             "-p", "CPUQuota=1600%", "-p", "MemoryMax=12G", str(args.chromedriver), "--port=0"],
-            evidence / "driver.log", r"started successfully on port (\d+)",
-            names=("chromedriver",)))
-        stack.callback(subprocess.run, ["systemctl", "--user", "stop", scope_unit + ".scope"],
-                       check=False, capture_output=True)
+        driver = m.capture_driver(stack, args.chromedriver, evidence / "driver.log")
         browsers = {}
         for name in ("owner", "stranger"):
-            c = m.Chrome(driver[0], args.chrome, work / ("profile-" + name), [], spki)
+            c = m.Chrome(driver, args.chrome, work / ("profile-" + name), [], spki)
             stack.callback(c.quit)
             browsers[name] = c
         captains = {n: m.join(c, f"real-{n}{os.getpid() % 1000}", False) for n, c in browsers.items()}
