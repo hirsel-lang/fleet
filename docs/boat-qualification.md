@@ -10,9 +10,10 @@ Use the pinned Fleet toolchain and the sandboxed Chrome and ChromeDriver pair.
   provisions one short-lived sandbox and verifies its deletion. Its scoped
   credential is available solely to the host Hirsel fixture through a file
   Secret grant.
-- `python3 harbour/trial/boat_cutover.py --suite install` exercises the existing
-  Store with the 8026 toolchain, then opens it with the candidate. Set
-  `FLEET_8026_HIRSEL` to the 8026 CLI and `HIRSEL` to the current CLI.
+- `python3 harbour/trial/boat_cutover.py --suite install` writes a Store with the
+  8026 toolchain, checks that the candidate refuses that Store's older format by
+  name, then runs the lifecycle on a fresh Store. Set `FLEET_8026_HIRSEL` to the
+  8026 CLI and `HIRSEL` to the current CLI.
 - `python3 harbour/trial/boat_cutover.py --suite deployed --origin https://fleet.hirsel.ai`
   checks the public entry and the live Boat authorization redirect. Signing in
   and viewing a desktop require a consenting Boat user.
