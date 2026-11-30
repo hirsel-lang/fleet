@@ -12,8 +12,8 @@ type BrowserSite: send {
 fn mount_media(mut routes: std.router.Builder[Harbour]) {
     mount_measure(mut routes)
     result.unwrap(std.router.add(mut routes, "POST", "/ocean/media", std.router.Route(
-        handler: media_request, body_max: Some(40960), upgrade_bytes: None, stream_bytes: None,
-        steps: None)))
+        handler: media_request, body_max: Some(OFFER_BODY_MAX), upgrade_bytes: None,
+        stream_bytes: None, steps: None)))
 }
 
 fn request_captain(req: std.http.Request, state: Harbour) -> Result[ocean.agents.Principal,
@@ -61,7 +61,7 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
         Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
     }
     let format: std.json.Format[media.seats.Request] = result.unwrap(std.json.typed())
-    let Ok(take request) = std.json.decode_typed(format, take data, 40960) else {
+    let Ok(take request) = std.json.decode_typed(format, take data, OFFER_DECODE_BYTES) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
     let joining = match view request.action {

@@ -346,9 +346,7 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     mount_media(mut routes)
     mount_boats(mut routes)
     let routing = result.unwrap(std.router.build(take routes))
-    let mut cfg = std.http.defaults()
-    cfg.streams_max = STREAMS_MAX
-    cfg.heartbeat_ms = 1000
+    let cfg = server_config()
     let mut line = string.from("LISTEN 127.0.0.1:")
     string.push_u64(mut line, int.widen(harbour_port))
     string.push(mut line, " TRIAL 127.0.0.1:")

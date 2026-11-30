@@ -614,8 +614,8 @@ fn mount_boats(mut routes: std.router.Builder[Harbour]) {
             body_max: Some(4096), upgrade_bytes: None, stream_bytes: None, steps: None)))
     }
     result.unwrap(std.router.add(mut routes, "POST", "/ocean/boat-guest", std.router.Route(
-        handler: guest_request, body_max: Some(40960), upgrade_bytes: None, stream_bytes: None,
-        steps: None)))
+        handler: guest_request, body_max: Some(OFFER_BODY_MAX), upgrade_bytes: None,
+        stream_bytes: None, steps: None)))
 }
 
 fn boat_control_body[T: codec](mut out: std.http.Responder) -> Result[T, u16] waits {
@@ -730,7 +730,7 @@ fn guest_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
         Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
     }
     let wire: std.json.Format[BoatGuest] = result.unwrap(std.json.typed())
-    let Ok(take packet) = std.json.decode_typed(wire, take data, 40960) else {
+    let Ok(take packet) = std.json.decode_typed(wire, take data, OFFER_DECODE_BYTES) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
     let (to, from): (Sender[Result[BoatGuestState, u16]], Receiver[Result[BoatGuestState, u16]]) =
