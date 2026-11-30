@@ -8,8 +8,10 @@ pkg type Error = Busy | Io | Damaged | AlreadyStarted | BorrowedIsOwned | Unreso
 
 pkg type Plan: codec {
     slot: u64,
+    guest_slot: u64,
     body: String,
     key: String,
+    created_ms: u64,
 }
 
 pkg type Phase: codec = Planned | Refused | Owned(String) | Deleting(String, String) | Deleted(
@@ -28,9 +30,15 @@ pkg type Run: codec {
     entries: List[Entry],
 }
 
+pkg type Borrowed: codec {
+    id: String,
+    slot: u64,
+    detached: bool,
+}
+
 pkg type Journal: codec {
     run: Run,
-    borrowed: List[String],
+    borrowed: List[Borrowed],
 }
 
 pkg fn lock(dir: Dir) -> Result[HostFile, Error] waits {

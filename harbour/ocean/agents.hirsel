@@ -123,11 +123,11 @@ fn moor(input: MoorArgs, mut _call: mcp.server.Call, _clock: Clock, caller: mcp.
 }
 
 pub fn tools() -> List[mcp.server.Tool[Principal]] {
-    let observe_format: std.json.Format[ObserveArgs] = result.unwrap(std.json.interop())
-    let helm_format: std.json.Format[Course] = result.unwrap(std.json.interop())
-    let trim_format: std.json.Format[Trim] = result.unwrap(std.json.interop())
-    let follow_format: std.json.Format[FollowArgs] = result.unwrap(std.json.interop())
-    let moor_format: std.json.Format[MoorArgs] = result.unwrap(std.json.interop())
+    let observe_format: std.json.Format[ObserveArgs] = result.unwrap(std.json.typed())
+    let helm_format: std.json.Format[Course] = result.unwrap(std.json.typed())
+    let trim_format: std.json.Format[Trim] = result.unwrap(std.json.typed())
+    let follow_format: std.json.Format[FollowArgs] = result.unwrap(std.json.typed())
+    let moor_format: std.json.Format[MoorArgs] = result.unwrap(std.json.typed())
     let mut catalog: List[mcp.server.Tool[Principal]] = list.new()
     list.push(mut catalog, result.unwrap(mcp.server.tool("observe",
         "Read the latest harbour snapshot", take observe_format, list.new(), Streamed(observe))))

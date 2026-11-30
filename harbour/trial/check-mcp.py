@@ -23,7 +23,7 @@ class Captain:
         self.headers["mcp-protocol-version"] = reply["protocolVersion"]
         self.request("notifications/initialized", {}, notification=True)
 
-    def request(self, method, params, notification=False, invalid_at=None):
+    def request(self, method, params, notification=False, invalid_at=None, issue="ExpectedValue"):
         body = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
             body["id"] = 1
@@ -39,7 +39,7 @@ class Captain:
             assert payload["id"] == body["id"]
             assert payload["error"] == {
                 "code": -32602,
-                "message": f"Invalid tool arguments at {invalid_at}: ExpectedValue",
+                "message": f"Invalid tool arguments at {invalid_at}: {issue}",
             }, payload
             return
         with reply as response:
@@ -86,9 +86,18 @@ def check(url, first, second):
     assert any(ship["hull"]["id"] == trimmed["ship"] and ship["helm"]["sheet"] == 61
                for ship in after_refusal["fleet"])
     print("Wrong-type trim refused with -32602 at /sheet and no accepted command")
-    south = Captain(url, second).tool("observe", {})
-    assert south["ship"] != initial["ship"]
-    following = north.tool("follow", {"leader": south["ship"], "formation": "Line"})
+    south = Captain(url, second)
+    south_image = south.tool("observe", {})
+    assert south_image["ship"] != initial["ship"]
+    for caller, other in ((north, south_image), (south, initial)):
+        previous = caller.tool("observe", {})
+        caller.request("tools/call", {"name": "helm", "arguments": {
+            "ship": other["ship"], "turn": 1, "anchored": False, "sheet": -1,
+        }}, invalid_at="/ship", issue="UnknownMember")
+        observed = caller.tool("observe", {})
+        assert observed["accepted"] == previous["accepted"]
+    print("Each MCP principal's explicit command for the other ship was refused")
+    following = north.tool("follow", {"leader": south_image["ship"], "formation": "Line"})
     assert int(following["accepted"]) > int(trimmed["accepted"])
     north.tool("moor", {"ring": 0}, refused=True)
     print("Five MCP tools exercised by two verified captains; distant berth refused")

@@ -4,22 +4,19 @@ Fleet serves a browser Linux sail from a Hirsel harbour.
 
 ## Run locally
 
-Use the Hirsel toolchain built from the commit in `HIRSEL-PIN`, Python 3.11
-or later and Zig 0.15.2. Set `ZIG` if that Zig executable is outside PATH.
-From the Fleet checkout:
+On Linux x86-64, install Docker, Python 3.11 or later and Zig 0.15.2.
+Use a Fleet commit and the Hirsel toolchain built from its `HIRSEL-PIN`.
 
 ```sh
-python3 vm/pack.py
-hirsel run harbour --locked --set build.root_limit=536870912 \
-  --dir web --dir vm/dist --dir vm \
-  --grant 'Net=Listen 127.0.0.1/32 8080-8080' --grant Clock \
-  --grant Tasks --grant Random --grant Stdout
+export FLEET_HIRSEL_SOURCE=/path/to/hirsel
+export FLEET_HIRSEL_PREFIX=/path/to/hirsel-toolchain
+./captain up --local
 ```
 
-Open the address printed on the `LISTEN` line in a browser with JSPI. The
-default port is 8080. Keep the same address to reopen the same disk. Click
-the sail to focus it. Use **Close sail** to flush its disk before leaving.
-A second tab for the same sail gets a snapshot whose changes are discarded.
+Set `ZIG` if that Zig executable is outside PATH. Open
+`http://127.0.0.1:8080/` and choose a captain name. Captain uses the
+`hirsel-fleet-local` Docker volume for the ocean. Set `FLEET_LOCAL_VOLUME`
+to use a different volume. Press Ctrl-C to stop the local harbour.
 
 `web/vm/sail.js` exports `SailVm`. Call `SailVm.boot({ canvas, diskKey,
 report, onDisplay })` with a stable owner/ship key. The returned instance
@@ -80,31 +77,9 @@ The JSON report should show `desk_recovery.double_redemptions` equal to `0`.
 
 ## Shared ocean
 
-The ocean, SFU and harbour run on the same host. Create the private
-`ocean-config` and `ocean-volume` directories described in
-[the ocean instructions](harbour/ocean/README.md). Keep `world.jwt` in
-the private directory. Use the same issuer to sign two service credentials
-with audience `fleet.media`. Put subject `fleet.gateway` in `gateway.jwt`
-and subject `fleet.sfu` in `sfu.jwt`.
-Build and run the three programs from the Fleet checkout:
-
-```sh
-mkdir -p .local
-hirsel build harbour/ocean --locked -o .local/ocean
-hirsel build harbour/sfu --locked -o .local/sfu --dir ocean-config \
-  --grant Clock --grant Tasks --grant Random --grant Stdout \
-  --grant 'Net=Connect 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 18005-18005;Listen 127.0.0.1/32 13478-13478;UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 1-65535' \
-  --set build.root_limit=1610612736
-hirsel build harbour --locked -o .local/harbour --dir web --dir vm/dist --dir ocean-config \
-  --grant Clock --grant Tasks --grant Random --grant Stdout \
-  --grant 'Net=Listen 127.0.0.1/32 8080-8080;Connect 127.0.0.1/32 18004-18005' \
-  --set build.root_limit=536870912
-```
-
-Start `.local/ocean`, then `.local/sfu`, then `.local/harbour`. Open
-`http://127.0.0.1:8080/` and choose a captain name. This browser keeps the
-device credential for that ship. The Store compares names after NFKC and
-Unicode full case folding. Lost browser storage means losing the credential.
+The browser keeps the device credential for its ship. The Store compares
+names after NFKC and Unicode full case folding. Lost browser storage means
+losing the credential.
 
 Weigh anchor to leave the lighthouse. Every nearby guest display streams
 automatically, with up to eight incoming VP8 sails per connection. Enter

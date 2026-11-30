@@ -8,25 +8,20 @@ checkout. The key must stay valid through teardown.
 ```sh
 umask 077
 state=$(mktemp -d)
-printf '%s\n' 'https://fleet.example' > "$state/harbour-origin"
 install -m 600 /private/my-captain.device "$state/owner-0.device"
-boat_grant='Secret:boat=file:/home/sam/.config/hirsel/boat-fleet.key to boat.dev'
-boat_net='Net=Resolve boat.dev;Resolve fleet.example;Connect 0.0.0.0/0 443-443 public;Connect ::/0 443-443 public;Tls boat.dev 443-443 System;Tls fleet.example 443-443 System'
 
-captain() {
-  hirsel run launcher --locked --dir "$state" \
-    --dir guest --grant "$boat_grant" --grant "$boat_net" \
-    --grant Clock --grant Tasks --grant Random --grant Stdout -- "$@"
-}
-
-captain armada --ships 1
-captain down
+export FLEET_CAPTAIN_STATE="$state"
+export FLEET_BOAT_KEY_FILE=/home/sam/.config/hirsel/boat-fleet.key
+printf '%s\n' 'https://fleet.hirsel.ai' > "$state/harbour-origin"
+./captain armada --ships 1
+./captain down
 ```
 
 Claim a captain name, select **Boat desktop** and save the launcher credential before
 running Captain. Keep that generation connected during the run. For N ships,
 supply a distinct claimed device credential in each file from `owner-0.device` through
-`owner-(N-1).device`. For a private HTTPS origin, configure the client CA trust
+`owner-(N-1).device`. For another HTTPS origin, set `FLEET_CAPTAIN_NET` to
+authorize that HTTPS destination alongside Boat. For a private CA, configure the client CA trust
 and put the public CA certificate in `harbour-ca.pem` in the journal directory.
 
 `armada --ships N` checks the personal wallet's current capacity and start
@@ -40,18 +35,26 @@ sender. It generates its short-lived ticket in memory and gives Captain only
 a digest. Use **Control my Boat desktop** from the owning device to send keys
 and pointer events. The Boat credential and device credential stay on the host.
 
-`attach ID` inspects a running sandbox and records it as borrowed. Use a key
-restricted to that sandbox for an attachment-only run. `down` detaches borrowed
-sandboxes and deletes journaled owned sandboxes. It reports a deletion only
-after Boat returns a matching completed operation. Run `down` again to resume
-a journaled deletion. If the process dies before it records the create
-response, the journal retains the unresolved slot for reconciliation. The
-`fleet.run` and `fleet.slot` request labels identify it. Keep that journal and
-resolve the slot before starting a replacement run.
+`./captain attach ID --display :0` borrows an existing running sandbox and
+publishes the selected X display. Choose a display you intend to share with
+the ocean. For a mixed armada, run `attach` and `armada` in the same
+journal directory. Supply claimed credentials in slot order. An attachment
+uses the next free slot, and `armada` reserves one slot per intended ship.
+For attachment-only use, start at `owner-0.device` and use a key restricted
+to that sandbox.
 
-The `up` branch is reserved for local and Fly launch in lane 8009. The HTTPS
-fixture checks upload, pairing, retirement and deletion with synthetic
-credentials.
+`down` retires all recorded guest tickets and deletes journaled owned
+sandboxes. Borrowed sandboxes stay running. Their helpers exit when the
+retired tickets stop authorizing requests. A deletion counts only after
+Boat returns a matching completed operation. Run `down` again with the same
+journal and key to recover an interrupted create or finish a deletion.
+Captain replays the journaled request within Boat's idempotency window.
+Afterward it looks for a unique account-owned sandbox matching both labels.
+Inspect the journal and Boat inventory if a slot still reports unresolved.
+
+Use `./captain up --local` or `./captain up --fly` from the checkout root
+to build and start the ocean. The HTTPS fixture checks pairing, retirement,
+interrupted creates and deletion with synthetic credentials.
 
 ```sh
 python3 launcher/check-lifecycle.py --hirsel "$(command -v hirsel)"

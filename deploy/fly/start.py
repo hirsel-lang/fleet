@@ -1,4 +1,4 @@
-"""Start one durable ocean and one SFU on a Fly Machine."""
+"""Start one durable ocean and one SFU."""
 import ipaddress
 import os
 from pathlib import Path
@@ -49,20 +49,27 @@ def terminate(processes):
 
 def main():
     os.umask(0o077)
-    host = os.environ.get("PUBLIC_HOST", "")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
-        sys.exit("PUBLIC_HOST must be a DNS name")
-    try:
-        advertise = ipaddress.IPv4Address(os.environ.get("PUBLIC_IPV4", ""))
-    except ipaddress.AddressValueError:
-        sys.exit("PUBLIC_IPV4 must be the dedicated Fly IPv4")
-    if not advertise.is_global:
-        sys.exit("PUBLIC_IPV4 must be a public address")
-    bind = socket.gethostbyname("fly-global-services")
+    if sys.argv[1:] == ["--local"]:
+        origin = "http://127.0.0.1:8080"
+        media = ["0.0.0.0", "127.0.0.1", "0.0.0.0"]
+    elif not sys.argv[1:]:
+        host = os.environ.get("PUBLIC_HOST", "")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
+            sys.exit("PUBLIC_HOST must be a DNS name")
+        try:
+            advertise = ipaddress.IPv4Address(os.environ.get("PUBLIC_IPV4", ""))
+        except ipaddress.AddressValueError:
+            sys.exit("PUBLIC_IPV4 must be the dedicated Fly IPv4")
+        if not advertise.is_global:
+            sys.exit("PUBLIC_IPV4 must be a public address")
+        origin = "https://" + host
+        media = [socket.gethostbyname("fly-global-services"), str(advertise), "0.0.0.0"]
+    else:
+        sys.exit("usage: start.py [--local]")
 
     store = Path("ocean-volume")
     if not store.is_mount():
-        sys.exit("the ocean-volume Fly mount is required")
+        sys.exit("the ocean-volume mount is required")
     fleet = pwd.getpwnam("fleet")
     os.chown(store, fleet.pw_uid, fleet.pw_gid)
     store.chmod(0o700)
@@ -70,7 +77,7 @@ def main():
     config = Path("ocean-config")
     os.chown(config, fleet.pw_uid, fleet.pw_gid)
     config.chmod(0o700)
-    write_private(config, "origin", ("https://" + host).encode(), fleet)
+    write_private(config, "origin", origin.encode(), fleet)
 
     stopping = False
     native = []
@@ -111,7 +118,7 @@ def main():
                     native_fds.append(start(["bin/ocean"], native, watch, native_user=True))
                     # TURN can log packet contents. Report only its process exit status.
                     native_fds.append(start(
-                        ["bin/sfu", bind, str(advertise), "0.0.0.0"],
+                        ["bin/sfu", *media],
                         native, watch, native_user=True, quiet=True,
                     ))
                     native_fds.append(start(["bin/harbour"], native, watch, native_user=True))

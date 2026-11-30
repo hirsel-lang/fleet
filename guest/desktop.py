@@ -102,6 +102,9 @@ class Desktop:
         self.lock = threading.Lock()
         self.frame = None
         self.sequence = 0
+        self.last_exchange = time.monotonic()
+        self.active = False
+        self.retired = threading.Event()
         self.input_until = 0
 
     def capture(self, frames):
@@ -117,9 +120,16 @@ class Desktop:
         req = urllib.request.Request(self.origin + "/ocean/boat-guest", json.dumps(packet).encode(),
                                      {"Authorization": "Bearer " + self.ticket, "Origin": self.origin,
                                       "Content-Type": "application/json"})
-        with self.http.open(req, timeout=5) as response:
-            reply = json.loads(response.read(65536))
+        try:
+            with self.http.open(req, timeout=5) as response:
+                reply = json.loads(response.read(65536))
+        except urllib.error.HTTPError as error:
+            if self.active and error.code in (404, 409):
+                self.retired.set()
+            raise
         with self.lock:
+            self.last_exchange = time.monotonic()
+            self.active = True
             if reply["reset"] or time.monotonic() >= self.input_until:
                 self.x.release()
             if reply["reset"]:
@@ -213,6 +223,14 @@ def stop(process):
             process.wait()
 
 
+def capture_environment(display):
+    environment = {"PATH": os.defpath + ":/usr/local/bin", "HOME": str(Path.home()),
+                   "DISPLAY": display}
+    if "XAUTHORITY" in os.environ:
+        environment["XAUTHORITY"] = os.environ["XAUTHORITY"]
+    return environment
+
+
 def run(origin, display, chrome, ready, ca):
     with ExitStack() as stack:
         desktop = Desktop(origin, display, ca)
@@ -222,10 +240,7 @@ def run(origin, display, chrome, ready, ca):
         server.authority = f"127.0.0.1:{server.server_port}"
         server.timeout = 0.2
         profile = stack.enter_context(tempfile.TemporaryDirectory(prefix="fleet-chrome-"))
-        environment = {"PATH": os.defpath + ":/usr/local/bin", "HOME": str(Path.home()),
-                       "DISPLAY": display}
-        if "XAUTHORITY" in os.environ:
-            environment["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        environment = capture_environment(display)
         ffmpeg = subprocess.Popen(
             ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "x11grab", "-framerate", "15",
              "-video_size", f"{desktop.x.width}x{desktop.x.height}", "-i", display,
@@ -251,9 +266,11 @@ def run(origin, display, chrome, ready, ca):
             server.handle_request()
         with os.fdopen(ready, "w") as pipe:
             pipe.write(desktop.digest + "\n")
-        while ffmpeg.poll() is None and browser.poll() is None:
+        while ffmpeg.poll() is None and browser.poll() is None and not desktop.retired.is_set():
             server.handle_request()
             desktop.idle()
+            if time.monotonic() - desktop.last_exchange > 45:
+                break
 
 
 def start(origin, display, chrome, ca):
@@ -265,7 +282,7 @@ def start(origin, display, chrome, ca):
     child = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True, pass_fds=(write_fd,),
+        env=capture_environment(display), start_new_session=True, pass_fds=(write_fd,),
     )
     os.close(write_fd)
     with os.fdopen(read_fd) as pipe:

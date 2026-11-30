@@ -4,6 +4,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -16,6 +17,7 @@ TOKEN = "fixture-only-credential"
 REDACTED = "fixture-only-viewer-url"
 OWNER = "fixture-only-owner-credential"
 DIGEST = "d" * 64
+BORROWED_DIGEST = "b" * 64
 OWNED = "bx_23456789"
 BORROWED = "bx_98765432"
 OPERATION = "bdop_" + "a" * 32
@@ -63,12 +65,13 @@ class Boat(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self.authorized()
-        assert self.path == f"/api/v1/sandboxes/{OWNED}/files"
+        sandbox = self.path.split("/")[4]
+        assert sandbox in (OWNED, BORROWED) and self.path.endswith("/files")
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.server.readiness_seen
-        assert payload == {"path": "/tmp/fleet-desktop.py",
-                           "content": (SOURCE.parent / "guest/desktop.py").read_text()}
-        self.server.uploaded = True
+        assert re.fullmatch(r"/tmp/fleet-[a-f0-9-]{36}\.py", payload["path"])
+        assert payload["content"] == (SOURCE.parent / "guest/desktop.py").read_text()
+        self.server.uploaded[sandbox] = payload["path"]
         self.send_json(200, {"ok": True})
 
     def do_POST(self):
@@ -76,23 +79,27 @@ class Boat(BaseHTTPRequestHandler):
             assert self.headers.get("Authorization") == f"Bearer {OWNER}"
             assert self.headers.get("Origin") == f"https://localhost:{self.server.server_port}"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if payload == {"Pair": DIGEST}:
-                assert self.server.started
-                assert (self.server.state / "guest-0.digest").read_text() == DIGEST
-                self.server.paired = True
+            action, digest = next(iter(payload.items()))
+            assert digest in (DIGEST, BORROWED_DIGEST)
+            slot = self.server.slots[digest]
+            if action == "Pair":
+                assert (self.server.state / f"guest-{slot}.digest").read_text() == digest
+                self.server.paired.add(digest)
             else:
-                assert payload == {"Retire": DIGEST}
-                self.server.paired = False
-            self.send_json(200, {"paired": self.server.paired})
+                assert action == "Retire"
+                self.server.paired.discard(digest)
+            self.send_json(200, {"paired": digest in self.server.paired})
             return
         self.authorized()
-        if self.path == f"/api/v1/sandboxes/{OWNED}/commands":
+        if self.path.endswith("/commands"):
+            sandbox = self.path.split("/")[4]
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            assert self.server.uploaded
             assert TOKEN.encode() not in body and OWNER.encode() not in body
-            assert b"exec python3 /tmp/fleet-desktop.py " in body
-            self.server.started = True
-            self.send_json(200, {"exitCode": 0, "stdout": DIGEST + "\n"})
+            command = json.loads(body)["command"]
+            assert f"exec python3 {self.server.uploaded[sandbox]} " in command
+            assert command.endswith("--display " + (":0" if sandbox == OWNED else ":7"))
+            digest = DIGEST if sandbox == OWNED else BORROWED_DIGEST
+            self.send_json(200, {"exitCode": 0, "stdout": digest + "\n"})
             return
         assert self.path == "/api/v1/sandboxes?org=personal"
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -110,6 +117,7 @@ class Boat(BaseHTTPRequestHandler):
             self.server.create = (body, key)
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
+            self.server.create_seen.set()
         else:
             assert (body, key) == self.server.create
             self.send_json(202, {"sandbox": {"id": OWNED}})
@@ -165,12 +173,14 @@ def run(hirsel, root):
         server.readiness_seen = False
         server.refuse_create = False
         server.deletion_status = "blocked"
-        server.paired = False
-        server.uploaded = False
-        server.started = False
+        server.paired = set()
+        server.uploaded = {}
+        server.create_seen = threading.Event()
+        server.slots = {DIGEST: 0, BORROWED_DIGEST: 1}
         port = server.server_port
         (state / "harbour-origin").write_text(f"https://localhost:{port}")
         (state / "owner-0.device").write_text(OWNER)
+        (state / "owner-1.device").write_text(OWNER)
         for name in ("main.hirsel", "boat.hirsel", "journal.hirsel", "guest.hirsel"):
             shutil.copyfile(SOURCE / name, package / name)
         manifest = (SOURCE / "hirsel.hcfg").read_text()
@@ -203,13 +213,14 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Cloc
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            launch("attach", "bx_é234567", ok=False)
-            assert not server.requests, "invalid ID reached the network"
-            launch("attach", BORROWED)
-            refused = launch("attach", "bx_aaaaaaaa", ok=False)
+            launch("attach", "bx_é234567", "--display", ":0", ok=False)
+            launch("attach", BORROWED, "--display", ":0;reboot", ok=False)
+            assert not server.requests, "malformed attachment reached the network"
+            refused = launch("attach", "bx_aaaaaaaa", "--display", ":0", ok=False)
             assert "Http(403)" in refused
             assert f"owned {OWNED}" in launch("armada", "--ships", "1")
-            assert server.paired, "launcher returned before guest pairing"
+            assert f"borrowed {BORROWED}" in launch("attach", BORROWED, "--display", ":7")
+            assert server.paired == {DIGEST, BORROWED_DIGEST}
             first = launch("down", ok=False)
             assert "DeleteBlocked" in first and "deleted 0" in first
             server.deletion_status = "completed"
@@ -219,6 +230,30 @@ pub fn loopback(argv: Args, boat: Secret, dir: Dir, assets: Dir, n: Net, c: Cloc
             posts = [path for method, path in server.requests if method == "POST"
                      and path == "/api/v1/sandboxes?org=personal"]
             assert len(posts) == 2, posts
+
+            (state / "captain-v1.journal").unlink()
+            for digest in state.glob("guest-*.digest"):
+                digest.unlink()
+            server.slots = {DIGEST: 1, BORROWED_DIGEST: 0}
+            server.create = None
+            server.create_seen.clear()
+            assert f"borrowed {BORROWED}" in launch("attach", BORROWED, "--display", ":7")
+            assert server.paired == {BORROWED_DIGEST}
+            (state / "owner-2.device").write_text(OWNER)
+            with subprocess.Popen([executable, "armada", "--ships", "2"], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as interrupted:
+                assert server.create_seen.wait(20), "fixture did not accept the first create"
+                command = subprocess.check_output(["ps", "-o", "comm=", "-p", str(interrupted.pid)],
+                                                  text=True).strip()
+                assert command == executable.name, command
+                interrupted.kill()
+            restarted = launch("down")
+            assert f"deleted {OWNED}" in restarted and "intended 2 created 1 deleted 1" in restarted
+            assert "borrowed 1 unresolved creates 0 owned remaining 0" in restarted
+            assert f"detached {BORROWED}" in restarted and not server.paired
+            assert [path for method, path in server.requests if method == "DELETE"] == [
+                f"/api/v1/sandboxes/{OWNED}", f"/api/v1/sandboxes/{OWNED}",
+            ]
 
             (state / "captain-v1.journal").unlink()
             server.refuse_create = True

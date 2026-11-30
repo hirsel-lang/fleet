@@ -6,6 +6,7 @@ const REPLY_LIMIT: u64 = 65536
 
 pkg type Error = Pool | Network(std.http_client.FetchError) | Http(u16) | Response | Quota
     | ReadyDeadline | SandboxStopped | DeleteDeadline | DeleteBlocked | WrongAccount
+    | UnresolvedCreate
 
 pkg type Api {
     pool: std.http_client.Pool,
@@ -217,6 +218,47 @@ pkg fn create(api: Api, body: String, key: String) -> Result[String, Error] wait
                 pause(api.clock, 1000)
             },
         }
+    }
+}
+
+pkg fn recover_create(api: Api, run: String, owner_id: String, slot: u64, body: String, key: String,
+    created_ms: u64) -> Result[String, Error] waits {
+    let now = host.wall_ms(api.clock)
+    // Leave time for all three attempts and the two retry waits.
+    if now >= created_ms && now - created_ms < 86400000 - 32000 {
+        return create(api, body, key)
+    }
+    let mut target = join("/api/v1/sandboxes?limit=2&org=", WALLET)
+    string.push(mut target, "&label=fleet.run%3D")
+    string.push(mut target, run)
+    string.push(mut target, "&label=fleet.slot%3D")
+    string.push_u64(mut target, slot)
+    let reply = request(api, "GET", target, "", None, 200)?
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Response
+        let page = field(doc, "pageInfo")?
+        if let False = field(page, "hasMore")? {} else {
+            return Error(UnresolvedCreate)
+        }
+        let Arr(rows) = field(doc, "sandboxes")? else {
+            return Error(Response)
+        }
+        if seq.len(rows) != 1 {
+            return Error(UnresolvedCreate)
+        }
+        let Some(row) = indexed.get(rows, 0) else {
+            return Error(UnresolvedCreate)
+        }
+        let labels = field(row, "labels")?
+        let mut expected_slot = string.new()
+        string.push_u64(mut expected_slot, slot)
+        let id = read_text(row, "id")?
+        if !sandbox_id(id) || read_text(row, "access")? != "owner" || read_text(row,
+            "createdById")? != owner_id || read_text(labels, "fleet.run")? != run || read_text(
+            labels, "fleet.slot")? != expected_slot {
+            return Error(UnresolvedCreate)
+        }
+        Ok(take id)
     }
 }
 

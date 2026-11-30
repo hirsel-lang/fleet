@@ -19,9 +19,19 @@ type Command: codec {
 
 type Pairing: codec = Pair(String) | Retire(String)
 
-const HELPER: String = "/tmp/fleet-desktop.py"
-
-const CA: String = "/tmp/fleet-harbour-ca.pem"
+pkg fn display_name(value: String) -> bool {
+    let digits = string.as_bytes(value)
+    let count = list.len(digits)
+    if count < 2 || count > 6 || digits[0] != b':' {
+        return false
+    }
+    for digit in list.slice(digits, 1, count) {
+        if !int.is_ascii_digit(digit) {
+            return false
+        }
+    }
+    true
+}
 
 fn file(slot: u64, prefix: String, suffix: String) -> String {
     let mut name = string.from(prefix)
@@ -53,7 +63,8 @@ fn origin(dir: Dir) -> Result[(String, String), Error] waits {
 }
 
 fn owner(dir: Dir, hostname: String, slot: u64) -> Result[Secret, Error] waits {
-    let body = std.file.read_string_bounded(dir, file(slot, "owner-", ".device"), 8192) ?=> |_| Config
+    let body = std.file.read_string_bounded(dir, file(slot, "owner-", ".device"),
+        8192) ?=> |_| Config
     let token = string.from(string.trim_ascii(body))
     let mut uses = string.from("tls_send(")
     string.push(mut uses, hostname)
@@ -126,8 +137,8 @@ fn pairing(api: boat_api.Api, dir: Dir, url: String, hostname: String, slot: u64
     let secret = owner(dir, hostname, slot)?
     let format: std.json.Format[Pairing] = result.unwrap(std.json.typed())
     let body = result.unwrap(std.json.to_string(format, action))
-    let _ = boat_api.request_to(api.pool, api.clock, url, secret, "POST", "/ocean/boat-owner",
-        body, Some(boat_api.public_header("Origin", url)), 200, 10000) ?=> Pair
+    let _ = boat_api.request_to(api.pool, api.clock, url, secret, "POST", "/ocean/boat-owner", body,
+        Some(boat_api.public_header("Origin", url)), 200, 10000) ?=> Pair
     Ok(())
 }
 
@@ -139,22 +150,26 @@ fn upload(api: boat_api.Api, sandbox: String, path: String, source: String) -> R
     Ok(())
 }
 
-pkg fn install(api: boat_api.Api, dir: Dir, cfg: Config, id: String, slot: u64) -> Result[(),
-    Error] waits {
+pkg fn install(api: boat_api.Api, dir: Dir, cfg: Config, id: String, slot: u64, display: String,
+    instance: String) -> Result[(), Error] waits {
+    let prefix = boat_api.join("/tmp/fleet-", instance)
+    let helper = boat_api.join(prefix, ".py")
+    let ca = boat_api.join(prefix, ".pem")
     let sandbox = boat_api.join("/api/v1/sandboxes/", id)
-    upload(api, sandbox, HELPER, cfg.source)?
+    upload(api, sandbox, helper, cfg.source)?
     if let Some(pem) = view cfg.ca {
-        upload(api, sandbox, CA, pem)?
+        upload(api, sandbox, ca, pem)?
     }
     let mut shell = string.from(
         "command -v ffmpeg >/dev/null || { sudo -n apt-get update -qq >/dev/null 2>&1 && sudo -n apt-get install -y -qq ffmpeg >/dev/null 2>&1; }\nexec python3 ")
-    string.push(mut shell, HELPER)
+    string.push(mut shell, helper)
     string.push(mut shell, " '")
     string.push(mut shell, cfg.origin)
-    string.push(mut shell, "'")
+    string.push(mut shell, "' --display ")
+    string.push(mut shell, display)
     if cfg.ca != None {
         string.push(mut shell, " --ca ")
-        string.push(mut shell, CA)
+        string.push(mut shell, ca)
     }
     let body = encode(Command(command: take shell, timeoutSeconds: 180))
     let reply = boat_api.request_until(api, "POST", boat_api.join(sandbox, "/commands"), body, None,

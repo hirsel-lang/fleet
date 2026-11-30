@@ -1,14 +1,14 @@
 # One ocean on Fly
 
-Build from a committed Fleet revision with the Linux x86-64 Hirsel release
-prefix matching `HIRSEL-PIN`. The build verifies and packs the unkernel release
-through `vm/pack.py`. Install Python 3.12 and
-Zig 0.15.2 on the build host. Set `ZIG` to the Zig executable if it is outside
-`PATH`. The Docker context comes from Git and the selected Hirsel prefix.
+From a committed Fleet revision, use the same Linux x86-64 build setup
+as [the local launcher](../../README.md). Install Fly's CLI and sign in.
 
 ```sh
-deploy/fly/build /path/to/hirsel /path/to/hirsel-toolchain hirsel-fleet:local
+./captain up --fly
 ```
+
+Captain builds the image and deploys it with this directory's `fly.toml`
+from the same Fleet commit.
 
 The Machine needs one encrypted `fleet_store` volume in the configured region,
 a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted
@@ -19,11 +19,6 @@ ports. TURN/TCP uses the same public and internal port as TURN/UDP.
 The Machine signs its loopback service credentials with an ephemeral
 Ed25519 key. It renews them every 55 minutes by restarting the three native
 processes. Returning captains rejoin with their browser device credentials.
-
-```sh
-fly deploy --config deploy/fly/fly.toml --image hirsel-fleet:local \
-  --local-only --ha=false --no-public-ips --yes
-```
 
 The public page asks first-time captains for a name. Nearby screens stream
 automatically. The `/licenses` page links to the matching VM sources.
