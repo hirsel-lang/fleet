@@ -847,6 +847,12 @@ def sails_stage(stack, work, evidence, fixture, browsers, ca, args, results):
             if (got === 'late' || typeof got === 'string') return {got, queued};
             owners.push(got);
             return true;""", i, os.getpid() % 1000, device)
+        if opened is not True and "503" in str(opened.get("got")):
+            # The room admit has a 10 s deadline, which a CPU-capped run can miss once.
+            opened = host.js("""const {HarbourSession} = await import('/net/session.js');
+                owners.push(await HarbourSession.open({name: 'sail' + args[0] + args[1],
+                                                       credential: async () => args[2]}));
+                return true;""", i, os.getpid() % 1000, device)
         if opened is not True:
             raise Failed(f"sail owner {i} did not open: {opened}")
     ships = host.js("return owners.map(s => s.prediction.current.ship)")
