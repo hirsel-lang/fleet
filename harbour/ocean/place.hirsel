@@ -45,7 +45,23 @@ pub fn register(mut entries: runner.Registry[Grant, berths.Tables]) -> Result[()
     runner.query_as(mut entries, code.describe(accounts.look), runner.slots(), 65536,
         runner.DEFAULT_STEPS)?
     runner.query_as(mut entries, code.describe(accounts.own), runner.slots(), 65536,
-        runner.DEFAULT_STEPS)
+        runner.DEFAULT_STEPS)?
+    // The trigger a session-ending commit writes. No call can mint a grant for it.
+    runner.granted(mut entries, code.describe(leave), 65536, runner.DEFAULT_STEPS)
+}
+
+// Tells the world that the Store ended a captain's seat. It waits for room in the world's
+// queue, so the trigger is finished only once the world has the message.
+pub fn leave(grant: Grant, caller: store.Caller, take seat: berths.Attachment) -> Result[(),
+    Capacity] waits {
+    let Requests(to) = view grant else {
+        return Ok(())
+    }
+    if !accounts.steps_author(caller) {
+        return Ok(())
+    }
+    let _ = channel.send(to, Leave(clone(seat.captain), seat.generation))
+    Ok(())
 }
 
 pub fn open(grant: Grant, caller: runner.Caller, take name: Option[String]) -> Result[Result[

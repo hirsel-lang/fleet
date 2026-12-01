@@ -374,7 +374,7 @@ fn view_of(tx: store.Tx, tables: berths.Tables, row: berths.Session) -> Result[V
     Ok(out)
 }
 
-fn steps_author(caller: store.Caller) -> bool {
+pub fn steps_author(caller: store.Caller) -> bool {
     caller.issuer == 0 && caller.subject == b"fleet.steps"
 }
 
@@ -387,7 +387,41 @@ pub fn step_entries() -> runner.triggers.Entries {
     let mut entries = runner.triggers.empty_entries()
     result.unwrap(runner.triggers.allow(mut entries, result.unwrap(runner.triggers.transact(
         code.describe(wake)))))
+    result.unwrap(runner.triggers.allow(mut entries, result.unwrap(runner.triggers.granted(
+        code.describe(main.leave)))))
     entries
+}
+
+// Ends the captain's seat in the transaction that ends its session. The row's generation
+// passes every seat and Room the world holds for it, so their writes are Stale and their Room
+// admits nobody, and one trigger tells the world to take the ship out of the water. Nothing
+// here waits for a connection to close.
+fn end_seat(mut tx: store.Tx, tables: berths.Tables, captain: Bytes) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, tables.captains, captain) ?=> |_| Storage else {
+        return Ok(())
+    }
+    let mut row = take found
+    row.generation += 1
+    store.put(mut tx, tables.captains, captain, row) ?=> |_| Storage
+    let target = runner.triggers.granted(code.describe(main.leave)) ?=> |_| Storage
+    let mut entries = runner.triggers.empty_entries()
+    runner.triggers.allow(mut entries, target) ?=> |_| Storage
+    let _ = runner.triggers.write(mut tx, tables.triggers, entries, target, berths.Attachment(
+        captain: clone(captain), generation: row.generation), AfterCommit) ?=> |_| Storage
+    Ok(())
+}
+
+// Whether the world may open a seat for this Boat captain: its account is connected. An
+// established connection can outlive its session, so the Attach asks the committed grant.
+pub fn seat_allowed(tx: store.Tx, tables: berths.Tables, owner: Bytes) -> Result[bool, Fault] {
+    let t = view tables.account
+    let Some(user) = store.fetch(tx, t.owners, owner) ?=> |_| Storage else {
+        return Ok(false)
+    }
+    let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+        return Ok(false)
+    }
+    Ok(standing(grant.standing) != 2)
 }
 
 // Starts the chain's next link: a new serial, no ready row, and one trigger.
@@ -584,6 +618,10 @@ fn fence_all(mut tx: store.Tx, tables: berths.Tables, user: String) -> Result[()
     grant.standing = Disconnected
     grant.revoke_pending = true
     store.put(mut tx, t.grants, user, grant) ?=> |_| Storage
+    // Every session of the account ends here, so its ship leaves here.
+    if let Some(account) = store.fetch(tx, t.accounts, user) ?=> |_| Storage {
+        end_seat(mut tx, tables, account.captain)?
+    }
     quiet(mut tx, tables, user, REFRESH)?
     quiet(mut tx, tables, user, EXPIRY)?
     if let Some(take found_binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
@@ -898,6 +936,12 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                 }
             }
             retire(mut tx, t, row.session)?
+            // The guest session this browser sailed under ends here, and its ship with it.
+            if let Some(s) = view old {
+                if s.user == None {
+                    end_seat(mut tx, tables, s.subject)?
+                }
+            }
             let session_row = fresh_session(mut tx, t, f, subject, device, Some(clone(user)), fence,
                 at, None)?
             row.phase = Finished

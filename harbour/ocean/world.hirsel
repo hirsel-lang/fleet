@@ -105,10 +105,12 @@ pub type Wrote: send {
     outcome: Result[(berths.Ownership, u64), Unsaved],
 }
 
-// An Attach the writer holds for a captain who asked to open a seat.
+// An Attach the writer holds for a captain who asked to open a seat. `ended` is the highest
+// generation the Store has ended for that captain since; an answer at or below it seats nobody.
 type Opening: send {
     ticket: u64,
     caller: runner.Caller,
+    ended: u64,
 }
 
 // What a settled write asks of the task that owns the Room peers. `Seated` answers the open
@@ -245,8 +247,30 @@ pub fn crew(sea: Ocean) -> u64 {
 pub fn board(mut sea: Ocean, caller: runner.Caller, name: Option[String]) -> u64 {
     let recovering = seat_of(sea, caller.subject) == None
     let ticket = issue(mut sea, Attach(clone(caller.subject), clone(name), recovering))
-    list.push(mut sea.opens, Opening(ticket, caller: clone(caller)))
+    list.push(mut sea.opens, Opening(ticket, caller: clone(caller), ended: 0))
     ticket
+}
+
+// The Store ended every seat of `owner` below `generation`, in the commit that ended the
+// captain's session. The ship leaves the water now, whatever its Room peer or the captain's
+// connection is doing, and an Attach still with the writer cannot bring that seat back.
+// Returns the ship whose Room peer must end.
+pub fn leave(mut sea: Ocean, owner: Bytes, generation: u64) -> Option[u32] {
+    for o in 0u64 .. list.len(sea.opens) {
+        if sea.opens[o].caller.subject == owner && sea.opens[o].ended < generation {
+            sea.opens[o].ended = generation
+        }
+    }
+    let i = seat_of(sea, owner)?
+    if sea.seats[i].generation >= generation {
+        return None
+    }
+    let Seat(ship, pending: take pending, ..) = list.remove(mut sea.seats, i)
+    if let Some(Pending(asker: Reply(take to), ..)) = take pending {
+        let _ = channel.try_send(to, Error(Stale))
+    }
+    sea.changed = true
+    Some(ship.hull.id)
 }
 
 // Applies one answer from the writer. A committed Attach seats the captain from exactly the
@@ -260,13 +284,16 @@ pub fn settle(mut sea: Ocean, take wrote: Wrote, release: u64) -> Outcome {
     for o in 0u64 .. list.len(sea.opens) {
         if sea.opens[o].ticket == ticket {
             let opening = list.remove(mut sea.opens, o)
-            let Opening(caller: take caller, ..) = take opening
+            let Opening(caller: take caller, ended, ..) = take opening
             let old = seat_of(sea, caller.subject)
             let prior = match old {
                 Some(i) => Some(sea.seats[i].ship.hull.id),
                 None => None,
             }
             return match take outcome {
+                // This Attach committed before the captain's session ended.
+                Ok((vessel, _)) if vessel.generation <= ended => Seated(ticket, take caller, Error(
+                    Stale), None),
                 Ok((vessel, revision)) => {
                     let session = attach(mut sea, caller, vessel, revision)
                     Seated(ticket, take caller, Ok(take session), prior)

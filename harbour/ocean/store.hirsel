@@ -319,6 +319,11 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
             if list.len(owner) == 0 || owner == b"fleet.world" {
                 return Error(Invalid)
             }
+            // A Boat captain sails only while its account is connected.
+            if account_captain(owner) && !(accounts.seat_allowed(tx, tables,
+                owner) ?=> |_| Storage) {
+                return Error(Forbidden)
+            }
             let mut current = match store.fetch(tx, tables.captains, owner) ?=> |_| Storage {
                 Some(previous) => previous,
                 None => {

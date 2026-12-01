@@ -20,8 +20,9 @@ pub type Access: codec + send {
     action: Option[world.Action],
 }
 
+// Leave(captain, generation) comes from the commit that ended the captain's session.
 pub type Request: send = Open(runner.Caller, Option[String], Sender[Result[Opened, berths.Refusal]])
-    | Control(Access, Sender[Result[world.Snapshot, berths.Refusal]])
+    | Control(Access, Sender[Result[world.Snapshot, berths.Refusal]]) | Leave(Bytes, u64)
 
 pub type Environment: send {
     address: Addr,
@@ -360,6 +361,11 @@ pub fn run(take job: Job) waits {
                 Control(take access, take reply) => {
                     world.access(mut ocean, access.captain, access.generation, access.action,
                         take reply)
+                },
+                Leave(take captain, generation) => {
+                    if let Some(ship) = world.leave(mut ocean, captain, generation) {
+                        retire(mut peers, mut leaving, ship)
+                    }
                 },
             }
         }

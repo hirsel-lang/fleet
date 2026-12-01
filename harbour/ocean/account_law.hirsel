@@ -181,10 +181,16 @@ fn open_disk(tasks: Tasks, volume: Dir, time: Clock, random: Random, mode: store
 // Signs one browser in as `user` through a full ceremony and returns its session.
 fn sign_in(mut db: store.Db, tables: berths.Tables, take user: String, seed: Bytes,
     take scopes: List[String]) -> Result[accounts.Fresh, u64] waits {
+    sign_in_on(mut db, tables, take user, seed, take scopes, None)
+}
+
+// The same ceremony from a browser whose guest session belongs to `device`.
+fn sign_in_on(mut db: store.Db, tables: berths.Tables, take user: String, seed: Bytes,
+    take scopes: List[String], take device: Option[Bytes]) -> Result[accounts.Fresh, u64] waits {
     let mut visit_seed = std.http.copy_bytes(b"visit/")
     list.append(mut visit_seed, seed)
     let visitor = session_fresh(visit_seed)
-    let _ = viewed(act(mut db, tables, Visit(clone(visitor), None)), 100u64)?
+    let _ = viewed(act(mut db, tables, Visit(clone(visitor), take device)), 100u64)?
     let mut state_seed = std.http.copy_bytes(b"state/")
     list.append(mut state_seed, seed)
     let state = bytes32(state_seed)
@@ -620,11 +626,26 @@ fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, ran
     Ok(())
 }
 
-fn wake_due(mut tx: store.Tx, input: (berths.Tables, runner.triggers.Id)) -> Result[(),
-    accounts.Fault] {
+// Runs one trigger. A step trigger is the `wake` transaction; a `main.leave` trigger is
+// finished and returns the seat it tells the world to drop.
+fn wake_due(mut tx: store.Tx, input: (berths.Tables, runner.triggers.Id)) -> Result[Option[
+    berths.Attachment], accounts.Fault] {
     let Some(pending) = runner.triggers.fetch_pending(tx, input.0 .triggers,
         input.1) ?=> |_| Storage else {
         return Error(Missing)
+    }
+    if runner.triggers.is_granted(pending) {
+        let seats: std.codec.Codec[berths.Attachment] = std.codec.of()
+        let Ok(take seat) = std.codec.decode(seats, runner.triggers.argument(pending)) else {
+            return Error(Invalid)
+        }
+        let Ok(Body(attempt)) = runner.triggers.start(mut tx, input.0 .triggers, pending,
+            list.new()) else {
+            return Error(Invalid)
+        }
+        runner.triggers.finish(mut tx, input.0 .triggers, attempt, Returned(
+            list.new())) ?=> |_| Storage
+        return Ok(Some(take seat))
     }
     let codec: std.codec.Codec[accounts.Wake] = std.codec.of()
     let Ok(take w) = std.codec.decode(codec, runner.triggers.argument(pending)) else {
@@ -633,12 +654,13 @@ fn wake_due(mut tx: store.Tx, input: (berths.Tables, runner.triggers.Id)) -> Res
     accounts.wake(mut tx, input.0, accounts.steps_caller(), take w)?
     runner.triggers.finish_transact(mut tx, input.0 .triggers, pending, Returned(
         list.new())) ?=> |_| Storage
-    Ok(())
+    Ok(None)
 }
 
-// Runs every pending trigger that is due by `at`, as the Place does. Unlike `fire`, it runs
-// nothing when no trigger was written.
-fn run_due(mut db: store.Db, tables: berths.Tables, at: u64) -> Result[(), u64] waits {
+// Runs every pending trigger that is due by `at`, as the Place does, and hands the world each
+// seat a commit ended. Unlike `fire`, it runs nothing when no trigger was written.
+fn run_due(mut db: store.Db, tables: berths.Tables, mut sea: Ocean, at: u64) -> Result[(),
+    u64] waits {
     loop {
         let mut ripe: List[runner.triggers.Id] = list.new()
         {
@@ -658,7 +680,12 @@ fn run_due(mut db: store.Db, tables: berths.Tables, at: u64) -> Result[(), u64] 
         for id in ripe {
             let context: (berths.Tables, runner.triggers.Id) = (store.copy_env(tables), id)
             match store.run(mut db, None, context, wake_due) {
-                Ok(Committed(done)) => store.durable(mut db, done.ticket) ?=> |_| 203u64,
+                Ok(Committed(done)) => {
+                    store.durable(mut db, done.ticket) ?=> |_| 203u64
+                    if let Some(seat) = view done.value {
+                        let _ = leave(mut sea, seat.captain, seat.generation)
+                    }
+                },
                 _ => return Error(204u64),
             }
         }
@@ -673,7 +700,7 @@ fn capture_steps(mut d: Disk, mut sea: Ocean, user: String, captain: Bytes, at: 
     let mut found = 0u64
     let mut taken = 0u64
     loop {
-        run_due(mut d.db, d.tables, at)?
+        run_due(mut d.db, d.tables, mut sea, at)?
         let Ok(Taken(task)) = act(mut d.db, d.tables, Take) else {
             return Ok((found, taken))
         }
@@ -751,6 +778,98 @@ fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Cl
     // No step while the world did not hold the seat.
     if early != 0 {
         return Error(8u64)
+    }
+    let Disk(db: take db, ..) = take d
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+// Which of `ships` the watcher's image shows, in image order.
+fn afloat(mut sea: Ocean, watcher: Bytes, ships: List[u32]) -> Result[List[u32], u64] {
+    let Ok(seen_image) = ask(mut sea, watcher, None) else {
+        return Error(220u64)
+    }
+    let mut seen: List[u32] = list.new()
+    for row in seen_image.captains {
+        for ship in ships {
+            if row.ship == ship {
+                list.push(mut seen, ship)
+            }
+        }
+    }
+    Ok(take seen)
+}
+
+fn only(seen: List[u32], ship: u32) -> bool {
+    list.len(seen) == 1 && seen[0] == ship
+}
+
+// One person has one ship in the water. A session ends by a commit, and the ship of the
+// captain that commit ended leaves with it, while the ended seat's connection stays open:
+// no step of this law detaches a seat or ends a Room peer. Disconnecting Boat used to leave
+// the account's ship beside the guest ship the page opens next.
+@test
+fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock, random: Random,
+    tasks: Tasks) -> Result[(), u64] waits {
+    let (time, _) = provide.clock(1000, T0)
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
+    let mut d = disk(take db0, tables)
+    let mut sea = ocean(7)
+    let watcher = store.Caller(issuer: 2, subject: b"watcher")
+    let _ = provision(mut d, watcher, mut sea)
+    let device = store.Caller(issuer: 2, subject: b"pat")
+    let user = string.from("pat")
+    let browser = sign_in_on(mut d.db, tables, clone(user), b"pat", all_scopes(), Some(b"pat"))?
+    run_due(mut d.db, tables, mut sea, T0)?
+    let signed = viewed(look(mut d.db, tables, cred(browser)), 1u64)?
+    let Some(own) = signed.ship else {
+        return Error(2u64)
+    }
+    let captain = store.Caller(issuer: 2, subject: clone(signed.subject))
+    let _ = provision(mut d, captain, mut sea)
+    commit(mut d)
+    let _ = beat(mut d, mut sea)
+    // Disconnect commits; the page then opens the person's guest seat at once.
+    act(mut d.db, tables, Disconnect(cred(browser), session_fresh(b"pat/after"))) ?=> |_| 3u64
+    run_due(mut d.db, tables, mut sea, T0)?
+    let guest = provision(mut d, device, mut sea)
+    let mut ships: List[u32] = list.new()
+    list.push(mut ships, own)
+    list.push(mut ships, guest.ship)
+    if !only(afloat(mut sea, watcher.subject, ships)?, guest.ship) {
+        return Error(4u64)
+    }
+    // Thirty seconds on, with nothing having closed the ended seat's connection.
+    for _ in 0u64 .. 900u64 {
+        let _ = beat(mut d, mut sea)
+        commit(mut d)
+    }
+    if !only(afloat(mut sea, watcher.subject, ships)?, guest.ship) {
+        return Error(5u64)
+    }
+    // That connection is still bound as the account's captain and asks for its seat again.
+    let _ = board(mut sea, captain, None)
+    let _ = beat(mut d, mut sea)
+    commit(mut d)
+    let mut outcomes = beat(mut d, mut sea)
+    match seated(mut outcomes) {
+        Some(Error(_)) => {},
+        _ => return Error(6u64),
+    }
+    if !only(afloat(mut sea, watcher.subject, ships)?, guest.ship) {
+        return Error(7u64)
+    }
+    // Signing in again ends the guest session: the guest ship leaves and the account's returns.
+    let again = sign_in_on(mut d.db, tables, clone(user), b"pat/again", all_scopes(), Some(b"pat"))?
+    run_due(mut d.db, tables, mut sea, T0)?
+    if (viewed(look(mut d.db, tables, cred(again)), 8u64)?).ship != Some(own) {
+        return Error(9u64)
+    }
+    let _ = provision(mut d, captain, mut sea)
+    if !only(afloat(mut sea, watcher.subject, ships)?, own) {
+        return Error(10u64)
     }
     let Disk(db: take db, ..) = take d
     result.unwrap(store.close(take db))
