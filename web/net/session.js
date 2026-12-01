@@ -28,6 +28,9 @@ async function post(url, link, packet) {
 }
 
 const storageName = principal => 'hirsel:/ocean/wire:' + principal;
+// Hirsel gap: the generated client refuses another version's database with an untyped Error,
+// so only its message tells this refusal apart.
+const storageRefused = error => error?.message === 'Unsupported browser client storage version';
 
 // The device's guest proof. It identifies only this device's guest ship; sign-in never uses it.
 export async function deviceProof() {
@@ -141,7 +144,7 @@ export class HarbourSession {
     this.link = link;
     const signal = link.controller.signal;
     try {
-      const place = await openPlace('/ocean/wire', {
+      const open = () => openPlace('/ocean/wire', {
         profile: location.protocol === 'http:' ? 'dev' : undefined,
         storage: new BrowserStorage(storageName(link.principal)),
         // Each Hello and refresh mints a fresh short-lived credential; it is never stored.
@@ -170,6 +173,21 @@ export class HarbourSession {
             reason?.tag === 'Refused' ? reason.value.tag : reason?.tag ?? reason ?? 'Room ended'));
         },
       });
+      let place;
+      try {
+        place = await open();
+      } catch (error) {
+        if (!storageRefused(error)) throw error;
+        // Client state another client version wrote is refused, never moved: drop this
+        // principal's stored state and open once more. Its pending intents are void either way.
+        await HarbourSession.discard(link.principal);
+        signal.throwIfAborted();
+        try {
+          place = await open();
+        } catch (again) {
+          throw storageRefused(again) ? new Refused(undefined, 'StorageVersion') : again;
+        }
+      }
       if (signal.aborted) {
         await place.close();
         signal.throwIfAborted();

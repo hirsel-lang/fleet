@@ -135,7 +135,7 @@ button.nearby{display:flex;justify-content:space-between;align-items:center;gap:
 button.nearby span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 button.nearby .sub{flex:none;color:var(--dim);font-size:12px;font-weight:500}
 
-#reconnect{align-self:flex-start}
+#reconnect,#reload{align-self:flex-start}
 
 @media (max-width:560px){
   #harbour:has(.fs-root.open) .deck{visibility:hidden}

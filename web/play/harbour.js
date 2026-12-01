@@ -71,6 +71,7 @@ async function enter() {
   opening = attempt;
   await stopSailing();
   el('reconnect').hidden = true;
+  el('reload').hidden = true;
   status(pendingName ? 'Renaming…' : 'Joining the ocean…', 'wait');
   let next;
   try {
@@ -111,9 +112,24 @@ async function enter() {
   await openMedia().catch(error => { el('media-state').textContent = error.message; });
 }
 
+// Refusals no retry of this page can pass: say so and offer a reload instead of retrying.
+const FINAL = {
+  // The browser kept client state of another Fleet version even after the page dropped it once.
+  StorageVersion: 'This browser still holds data from an older Fleet. Close other Fleet tabs, then reload.',
+  // The ocean speaks a protocol this page's code does not: the page is older than the ocean.
+  Incompatible: 'Fleet has been updated. Reload to sail again.',
+};
+
 function lost(error) {
   void stopSailing();
   const reason = error?.reason;
+  if (FINAL[reason]) {
+    clearTimeout(retryTimer);
+    status(FINAL[reason], 'bad');
+    el('reconnect').hidden = true;
+    el('reload').hidden = false;
+    return;
+  }
   status(reason === 'Occupied' ? 'Ocean full. Waiting for a berth…' :
     `Reconnecting to the ocean${reason ? ` (${reason})` : ''}…`, 'wait');
   el('reconnect').hidden = false;
@@ -122,6 +138,7 @@ function lost(error) {
   backoff = Math.min(backoff * 2, 15000);
 }
 el('reconnect').onclick = () => { backoff = 1000; void enter(); };
+el('reload').onclick = () => location.reload();
 
 // ---------------------------------------------------------------- media (receive-only)
 
