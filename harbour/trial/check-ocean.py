@@ -1,7 +1,7 @@
-"""Check the public name flow, incoming decoders, restart and queue on the game URL.
+"""Check the public name flow, incoming decoders, the full-ocean queue and restart on the game URL.
 
-After RESTART, the controller restarts the ocean with the same Store and a
-two-ship cap, and replies READY on stdin. The initial cap must admit three.
+One captain more than the ocean seats waits in line and enters when a seat opens. After
+RESTART, the controller restarts the ocean with the same Store and replies READY on stdin.
 """
 import argparse
 from contextlib import ExitStack
@@ -9,11 +9,15 @@ import json
 from pathlib import Path
 import secrets
 import sys
+import re
 import tempfile
 
 from browser import Chrome, start
 from room_browser import OBSERVE_ROOM
 
+
+ROUTE = Path(__file__).resolve().parents[1] / 'ocean/route.hirsel'
+CAPACITY = int(re.search(r'pub const CAPACITY: u64 = (\d+)', ROUTE.read_text())[1])
 
 OBSERVE = """
 window.peers = [];
@@ -44,7 +48,8 @@ def main():
     p.add_argument('--tcp', action='store_true')
     args = p.parse_args()
     suffix = secrets.token_hex(3)
-    names = ['Fjord ' + suffix, 'Delta ' + suffix, 'Sound ' + suffix]
+    places = ['Fjord', 'Delta', 'Sound', 'Bight', 'Skerry', 'Inlet', 'Firth', 'Strait', 'Haven']
+    names = [place + ' ' + suffix for place in places[:CAPACITY + 1]]
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         root = Path(tmp)
         port = stack.enter_context(start([args.chromedriver, '--port=0'], root / 'driver.log',
@@ -81,6 +86,9 @@ def main():
             if args.tcp:
                 b.evaluate("document.querySelector('#tcp').checked = true")
             submit(b, name)
+            browsers.append(b)
+            if i == CAPACITY:
+                break
             try:
                 b.wait_js("window.image && document.querySelector('#captain').textContent !== 'Joining the ocean…'")
             except Exception:
@@ -89,40 +97,40 @@ def main():
             b.evaluate("document.querySelector('.fs-gear').click()")
             assert b.evaluate("return document.querySelector('.fs-captain dd').textContent") == name
             b.evaluate("document.querySelector('.fs-close').click()")
-            browsers.append(b)
             print('joined', name, b.evaluate('return image.ship'), flush=True)
+        # One more than the ocean seats: the last captain is told it is first in line.
+        last = browsers[CAPACITY]
+        last.wait_js('document.querySelector("#status").textContent.includes("Ocean full · 0 ahead")')
+        assert last.evaluate("return window.image") is None
+        # Release the first seat through the production close operation.
+        browsers[0].guest("await session.close()")
+        browsers[0].go(args.origin + '/blank.html')
+        last.wait_js("window.image && document.querySelector('#captain').textContent !== 'Joining the ocean…'")
+        print('The waiting captain entered after a seat opened.', flush=True)
+        sailing = browsers[1:]
         ships = []
-        for b in browsers:
-            b.wait_js("window.image?.captains.filter(c => c.attached).length === 3")
+        for b in sailing:
+            b.wait_js(f"window.image?.captains.filter(c => c.attached).length === {CAPACITY}")
             seen = b.evaluate('return image.captains.filter(c => c.attached).map(c => c.name)')
-            assert sorted(seen) == sorted(names), seen
+            assert sorted(seen) == sorted(names[1:]), seen
             streams = b.guest("return decoded()")
             assert streams == [], "unsigned guest profiles received an unpaired desktop"
             identity = b.evaluate('return [image.ship,image.generation]')
             ships.append(identity)
             print(json.dumps({'ship':identity[0], 'roster':seen, 'decoders':streams}), flush=True)
-        for b in browsers:
+        for b in sailing:
             b.go(args.origin + '/blank.html')
         print('RESTART', flush=True)
         if input().strip() != 'READY':
             raise RuntimeError('Restart confirmation missing')
-        for i,b in enumerate(browsers):
-            b.go(args.origin + '/blank.html')
+        for i, b in enumerate(sailing):
             b.go(args.origin)
             b.guest(OBSERVE_ROOM)
             b.evaluate("document.querySelector('#reconnect').click()")
-            if i < 2:
-                b.wait_js('window.image && document.querySelector("#captain").textContent !== "Joining the ocean…"')
-                ship, gen = b.evaluate('return [image.ship,image.generation]')
-                assert ship == ships[i][0] and int(gen) > int(ships[i][1])
-        browsers[2].wait_js('document.querySelector("#status").textContent.includes("Ocean full · 0 ahead")')
-        # Release the first seat through the production close operation.
-        browsers[0].guest("await session.close()")
-        browsers[0].go(args.origin + '/blank.html')
-        browsers[2].wait_js('window.image && document.querySelector("#captain").textContent !== "Joining the ocean…"')
-        ship, gen = browsers[2].evaluate('return [image.ship,image.generation]')
-        assert ship == ships[2][0] and int(gen) > int(ships[2][1])
-        print('Three durable ships recovered. The queued captain entered after a seat opened.',flush=True)
+            b.wait_js('window.image && document.querySelector("#captain").textContent !== "Joining the ocean…"')
+            ship, gen = b.evaluate('return [image.ship,image.generation]')
+            assert ship == ships[i][0] and int(gen) > int(ships[i][1])
+        print(f'{CAPACITY} durable ships recovered.', flush=True)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,228 @@
+// Scripted guest captains for load: each opens its own device credential through the Place's
+// open call, waits in the ocean's queue when it is full, joins its private Room and steers
+// once a second. Each prints one line: `ship <i> <join_ms> <queued> <refusal> <images>
+// <bytes> <max_bytes> <ticks> <elapsed_us> <fleet_max>` and `gaps <i> <us>...` (arrival
+// gaps between distinct world ticks).
+type Job: send {
+    ports: ocean.bridge.Ports,
+    index: u64,
+    seed: String,
+    start_ns: u64,
+    stop_ns: u64,
+    poll_ns: u64,
+}
+
+type Stats: send {
+    index: u64,
+    join_us: u64,
+    queued: u64,
+    refusal: u8,
+    images: u64,
+    sent: u64,
+    max_bytes: u64,
+    ticks: u64,
+    elapsed_us: u64,
+    fleet_max: u64,
+    gaps: List[u64],
+}
+
+fn reason(problem: ocean.berths.Refusal) -> u8 {
+    match problem {
+        Forbidden => 1,
+        Occupied => 2,
+        Stale => 3,
+        Invalid => 4,
+        Storage => 5,
+        NameTaken => 6,
+        Queued(_) => 7,
+        ConnectUnavailable => 8,
+    }
+}
+
+fn token(seed: String, index: u64) -> Bytes {
+    let mut text = string.from(seed)
+    string.push(mut text, "/")
+    string.push_u64(mut text, index)
+    let digest = std.sha256.hash(string.as_bytes(text))
+    let mut raw_digest: Bytes = list.with_capacity(32)
+    for byte in digest {
+        list.push(mut raw_digest, byte)
+    }
+    let hex = std.hex.encode(raw_digest)
+    let raw = string.as_bytes(hex)
+    let mut b: Bytes = list.with_capacity(list.len(raw))
+    list.append(mut b, raw)
+    take b
+}
+
+// Opens the captain's seat, retrying while the ocean answers Queued.
+fn open(job: Job, credential: Bytes, name: String, mut stats: Stats) -> Option[
+    ocean.bridge.Membership] waits {
+    let clock = job.ports.clock
+    loop {
+        match ocean.bridge.connect(job.ports, credential, Some(clone(name))) {
+            Ok(take ready) => return Some(take ready),
+            Error(Queued(_)) => {
+                stats.queued += 1
+                if host.mono_ns(clock) >= job.stop_ns {
+                    stats.refusal = 7
+                    return None
+                }
+                std.clock.sleep_ns(clock, 2000000000)
+            },
+            Error(problem) => {
+                stats.refusal = reason(problem)
+                return None
+            },
+        }
+    }
+}
+
+fn sail(take job: Job) -> Stats waits {
+    let clock = job.ports.clock
+    let mut stats = Stats(index: job.index, join_us: 0, queued: 0, refusal: 0, images: 0, sent: 0,
+        max_bytes: 0, ticks: 0, elapsed_us: 0, fleet_max: 0, gaps: list.new())
+    host.sleep_until(clock, job.start_ns)
+    let credential = token(job.seed, job.index)
+    let mut name = string.from("Load ")
+    string.push_u64(mut name, job.index)
+    let opened = host.mono_ns(clock)
+    let Some(take ready) = open(job, credential, name, mut stats) else {
+        return take stats
+    }
+    let mut member = take ready
+    let codec: std.codec.Codec[ocean.world.Snapshot] = std.codec.of()
+    let mut first_tick: Option[u64] = None
+    let mut last_tick = 0u64
+    let mut last_at = 0u64
+    let mut first_at = 0u64
+    let mut steer_at = 0u64
+    let mut turn = 1i32
+    while host.mono_ns(clock) < job.stop_ns {
+        let mut lost = false
+        for _ in 0u64 .. 8u64 {
+            match ocean.bridge.poll(mut member) {
+                Ok(true) => {},
+                Ok(false) => break,
+                Error(problem) => {
+                    stats.refusal = 10 + reason(problem)
+                    lost = true
+                    break
+                },
+            }
+        }
+        if lost {
+            break
+        }
+        let now = host.mono_ns(clock)
+        if let Some(image) = ocean.bridge.image(member) {
+            if first_tick == None || image.tick != last_tick {
+                if first_tick == None {
+                    first_tick = Some(image.tick)
+                    first_at = now
+                    stats.join_us = (now - opened) / 1000
+                } else {
+                    list.push(mut stats.gaps, (now - last_at) / 1000)
+                }
+                last_tick = image.tick
+                last_at = now
+                stats.images += 1
+                if let Ok(n) = std.codec.encoded_len(codec, image) {
+                    stats.sent += n
+                    if n > stats.max_bytes {
+                        stats.max_bytes = n
+                    }
+                }
+                if list.len(image.fleet) > stats.fleet_max {
+                    stats.fleet_max = list.len(image.fleet)
+                }
+            }
+        }
+        if first_tick != None && now >= steer_at {
+            let _ = ocean.bridge.intent(mut member, Steer(sailing.Helm(turn, sheet: -1,
+                anchored: false)))
+            turn = 0 - turn
+            steer_at = now + 1000000000
+        }
+        std.clock.sleep_ns(clock, job.poll_ns)
+    }
+    if let Some(t) = first_tick {
+        stats.ticks = last_tick - t
+        stats.elapsed_us = (last_at - first_at) / 1000
+    }
+    ocean.bridge.close(take member)
+    take stats
+}
+
+fn line(stats: Stats) -> String {
+    let mut text = string.from("ship ")
+    let mut values: List[u64] = list.new()
+    list.push(mut values, stats.index)
+    list.push(mut values, stats.join_us)
+    list.push(mut values, stats.queued)
+    list.push(mut values, int.widen(stats.refusal))
+    list.push(mut values, stats.images)
+    list.push(mut values, stats.sent)
+    list.push(mut values, stats.max_bytes)
+    list.push(mut values, stats.ticks)
+    list.push(mut values, stats.elapsed_us)
+    list.push(mut values, stats.fleet_max)
+    for n in values {
+        string.push_u64(mut text, n)
+        string.push(mut text, " ")
+    }
+    string.push(mut text, "\ngaps ")
+    string.push_u64(mut text, stats.index)
+    for g in stats.gaps {
+        string.push(mut text, " ")
+        string.push_u64(mut text, g)
+    }
+    string.push(mut text, "\n")
+    take text
+}
+
+// argv: ADDRESS SHIPS SECONDS SEED [STAGGER_MS [POLL_MS]]
+pub fn main(clock: Clock, random: Random, tasks: Tasks, errors: Stderr, out: Stdout, net: Net,
+    argv: Args) -> Result[(), Exit] waits {
+    let bad = Exit(status: 64)
+    let keys = runner.client.entry_keys(code.describe(ocean.main.register)) ?=> |_| bad
+    let Some(text) = args.get(argv, 0) else {
+        return Error(bad)
+    }
+    let address = std.net.parse_addr(string.from(text)) ?=> |_| bad
+    let Some(count_text) = args.get(argv, 1) else {
+        return Error(bad)
+    }
+    let ships: u64 = int.parse(string.from(count_text)) ?=> |_| bad
+    let Some(seconds_text) = args.get(argv, 2) else {
+        return Error(bad)
+    }
+    let seconds: u64 = int.parse(string.from(seconds_text)) ?=> |_| bad
+    let Some(seed_text) = args.get(argv, 3) else {
+        return Error(bad)
+    }
+    let stagger: u64 = match args.get(argv, 4) {
+        Some(s) => int.parse(string.from(s)) ?=> |_| bad,
+        None => 50,
+    }
+    let poll_ms: u64 = match args.get(argv, 5) {
+        Some(s) => int.parse(string.from(s)) ?=> |_| bad,
+        None => 2,
+    }
+    let begin = host.mono_ns(clock) + 100000000
+    let stop = begin + ships * stagger * 1000000 + seconds * 1000000000
+    let mut running: List[Task[Stats]] = list.new()
+    for i in 0u64 .. ships {
+        let ports = ocean.bridge.Ports(address, keys: clone(keys), net, clock, tasks, random,
+            errors)
+        list.push(mut running, task.spawn(tasks, bytes 8388608, Job(ports: take ports, index: i,
+            seed: string.from(seed_text), start_ns: begin + i * stagger * 1000000, stop_ns: stop,
+            poll_ns: poll_ms * 1000000), sail))
+    }
+    while let Some(take running_task) = list.pop(mut running) {
+        if let Ok(stats) = task.join(take running_task) {
+            let _ = stdout.write(out, line(stats))
+        }
+    }
+    Ok(())
+}

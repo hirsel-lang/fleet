@@ -50,7 +50,6 @@ pub type Job: send {
     stop: Receiver[()],
     drained: Sender[()],
     seed: u64,
-    cap: u64,
 }
 
 fn pump(take peer: Peer) waits {
@@ -216,48 +215,9 @@ type Connection {
     task: Task[()],
 }
 
-type Waiting {
-    owner: Bytes,
-    expires: u64
-}
-
 type Asked {
     ticket: u64,
     reply: Sender[Result[Opened, berths.Refusal]],
-}
-
-// Admits the caller or queues it, then asks the writer for the Attach. The open is answered
-// when that commit returns.
-fn open_seat(mut sea: world.Ocean, caller: runner.Caller, name: Option[String], cap: u64,
-    mut queue: List[Waiting], now: u64) -> Result[u64, berths.Refusal] {
-    if !berths.captain(caller) {
-        return Error(Forbidden)
-    }
-    if !world.known(sea, caller.subject) {
-        list.retain(mut queue, scoped fn(w: Waiting) -> bool {
-            w.expires > now
-        })
-        let mut place = list.len(queue)
-        for i in 0u64 .. list.len(queue) {
-            if queue[i].owner == caller.subject {
-                place = i
-                break
-            }
-        }
-        if place != 0 || world.crew(sea) >= cap {
-            if place == list.len(queue) {
-                list.push(mut queue, Waiting(owner: clone(caller.subject), expires: now +
-                    15000000000))
-            } else {
-                queue[place].expires = now + 15000000000
-            }
-            return Error(Queued(int.narrow(place)))
-        }
-        if list.len(queue) > 0 {
-            let _ = list.remove(mut queue, 0)
-        }
-    }
-    Ok(world.board(mut sea, caller, name))
 }
 
 // Tells a ship's Room peer to leave. Its task is joined once it has ended.
@@ -289,10 +249,9 @@ fn seat_peer(env: Environment, caller: runner.Caller, take session: world.Sessio
 }
 
 pub fn run(take job: Job) waits {
-    let Job(env: take env, requests: take requests, stop: take stop, drained: take drained, seed,
-        cap) = take job
+    let Job(env: take env, requests: take requests, stop: take stop, drained: take drained, seed) =
+        take job
     let mut ocean = world.ocean(seed)
-    let mut queue: List[Waiting] = list.new()
     let mut peers: List[Connection] = list.new()
     let mut leaving: List[Connection] = list.new()
     let mut asked: List[Asked] = list.new()
@@ -351,7 +310,7 @@ pub fn run(take job: Job) waits {
             visits -= cost
             match take request {
                 Open(take caller, take name, take reply) => {
-                    match open_seat(mut ocean, caller, name, cap, mut queue, now) {
+                    match world.admit(mut ocean, caller, name, now) {
                         Ok(ticket) => list.push(mut asked, Asked(ticket, reply: take reply)),
                         Error(problem) => {
                             let _ = channel.try_send(reply, Error(problem))

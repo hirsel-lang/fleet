@@ -61,6 +61,12 @@ source = "member:harbour/ocean"
 edges = ["auth@1", "hirsel.ai/fleet/sailing@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
+id = "hirsel.ai/fleet/ocean_load@1"
+version = "1.0.0"
+source = "member:harbour/trial/load"
+edges = ["hirsel.ai/fleet/ocean@1", "hirsel.ai/fleet/sailing@1", "runner@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/fleet/room_trial@1"
 version = "1.0.0"
 source = "member:harbour/trial"

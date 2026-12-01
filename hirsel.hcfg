@@ -13,6 +13,6 @@ pkg_v1.Workspace(
             Literal("0"), Literal("0"), Literal("--origin"), Literal("http://localhost:8040")]))),
     ]),
     members: ["harbour/trial/boat_ui", "harbour/boat_api", "harbour/boat_api/probe", "harbour",
-        "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/media", "harbour/sfu",
+        "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/trial/load", "harbour/media", "harbour/sfu",
         "launcher", "guest/tiles", "guest/tiles/tool", "guest/x11", "guest/x11/probe"],
 )

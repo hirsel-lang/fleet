@@ -137,6 +137,8 @@ pub type Ocean: send {
     // The tick of the last published image, and whether a settled change waits to be shown.
     shown: u64,
     changed: bool,
+    // Captains turned away while the ocean was full, oldest first.
+    waiting: List[Waiting],
 }
 
 pub const TICK_NS: u64 = 33333333
@@ -150,7 +152,7 @@ const HORIZON: u64 = 60
 
 pub fn ocean(seed: u64) -> Ocean {
     Ocean(seed: seed, tick: 0, seats: list.new(), opens: list.new(), writes: list.new(), ticket: 0,
-        due: None, shown: 0, changed: false)
+        due: None, shown: 0, changed: false, waiting: list.new())
 }
 
 fn image(sea: Ocean) -> List[Ship] {
@@ -240,6 +242,46 @@ pub fn crew(sea: Ocean) -> u64 {
         }
     }
     n
+}
+
+type Waiting: send {
+    owner: Bytes,
+    expires: u64,
+}
+
+// A full ocean answers a new captain with its place in line, and keeps that place for
+// 15 seconds after each ask. When a seat frees, the oldest waiting captain gets it. A captain
+// who holds a seat or has an Attach in flight is never turned away.
+pub fn admit(mut sea: Ocean, caller: runner.Caller, name: Option[String], now: u64) -> Result[u64,
+    berths.Refusal] {
+    if !berths.captain(caller) {
+        return Error(Forbidden)
+    }
+    if !known(sea, caller.subject) {
+        list.retain(mut sea.waiting, scoped fn(w: Waiting) -> bool {
+            w.expires > now
+        })
+        let mut place = list.len(sea.waiting)
+        for i in 0u64 .. list.len(sea.waiting) {
+            if sea.waiting[i].owner == caller.subject {
+                place = i
+                break
+            }
+        }
+        if place != 0 || crew(sea) >= ocean_route.CAPACITY {
+            if place == list.len(sea.waiting) {
+                list.push(mut sea.waiting, Waiting(owner: clone(caller.subject), expires: now +
+                    15000000000))
+            } else {
+                sea.waiting[place].expires = now + 15000000000
+            }
+            return Error(Queued(int.narrow(place)))
+        }
+        if list.len(sea.waiting) > 0 {
+            let _ = list.remove(mut sea.waiting, 0)
+        }
+    }
+    Ok(board(mut sea, caller, name))
 }
 
 // Asks the writer to open or renew a captain's seat and returns the ticket. Nothing about

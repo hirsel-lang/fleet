@@ -79,8 +79,8 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
         webrtc_sfu.turn_runtime.run) ?=> |_| Exit(status: 3)
     let allocations = channel.receive(started) ?=> |_| Exit(status: 3)
     let limits = webrtc_sfu.router.RoomLimits(participants: int.narrow(media.room.CONNECTIONS),
-        ids: int.narrow(4 * media.room.CONNECTIONS), publications: 9, down_tracks: int.widen(
-        media.seats.MAX_WATCHES), audio_forward: 0,
+        ids: int.narrow(4 * media.room.CONNECTIONS), publications: media.room.SHIPS,
+        down_tracks: int.widen(media.seats.MAX_WATCHES), audio_forward: 0,
         pause_delay_ms: webrtc_sfu.router.DEFAULT_PAUSE_DELAY_MS, pause: false)
     let packets: u64 = int.widen(option.unwrap(webrtc_sfu.peer.repair_slots(repair)))
     let session = webrtc_sfu.peer.PeerLimits(sections: 16, down_tracks: int.widen(

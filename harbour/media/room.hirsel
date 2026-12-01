@@ -4,8 +4,11 @@ pub type Keys: shareable + send {
 }
 
 // Only service principals join this Room. Its listener has its own Runner call-credit pool.
-// Each of nine ships can have a browser viewer and a separate Boat publisher.
-pub const CONNECTIONS: u32 = 18
+// One publication per seated ship.
+pub const SHIPS: u32 = int.narrow(ocean.ocean_route.CAPACITY)
+
+// Each seated ship can have a browser viewer and a separate Boat publisher.
+pub const CONNECTIONS: u32 = 2 * SHIPS
 
 pub const PEERS: u32 = CONNECTIONS + 1
 
@@ -52,8 +55,8 @@ pub fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
     take credential: runner.credential.Credential) -> runner.room_client.Dial {
     let mut arg: Bytes = list.new()
     std.codec.put_u32(0, mut arg)
-    runner.room_client.Dial(tasks, budget: runner.client.worker_cost(SocketWorkers), net,
-        address, clock, random, keys: result.unwrap(runner.client.entry_keys(
-        code.describe(register))), credential: take credential, socket: std.wsock.defaults(
-        std.http_origin.native_origin()), entry: 0, arg: take arg, within_ms: 3000, idle_ms: 10000)
+    runner.room_client.Dial(tasks, budget: runner.client.worker_cost(SocketWorkers), net, address,
+        clock, random, keys: result.unwrap(runner.client.entry_keys(code.describe(register))),
+        credential: take credential, socket: std.wsock.defaults(std.http_origin.native_origin()),
+        entry: 0, arg: take arg, within_ms: 3000, idle_ms: 10000)
 }

@@ -345,3 +345,58 @@ fn automatic_captains_do_not_take_a_claimed_unicode_name(parent: Dir, clock: Clo
     result.unwrap(store.close(take db))
     Ok(())
 }
+
+fn captain_named(i: u64) -> runner.Caller {
+    let mut subject: Bytes = list.new()
+    list.append(mut subject, b"captain")
+    list.push(mut subject, 97u8 + int.narrow(i))
+    store.Caller(issuer: 2, subject: take subject)
+}
+
+fn admitted(mut d: Disk, caller: runner.Caller, mut sea: Ocean) -> Result[Session,
+    berths.Refusal] waits {
+    let name = result.unwrap(string.from_utf8(clone(caller.subject)))
+    let _ = admit(mut sea, caller, Some(take name), d.now)?
+    let _ = beat(mut d, mut sea)
+    commit(mut d)
+    let mut outcomes = beat(mut d, mut sea)
+    option.unwrap(seated(mut outcomes))
+}
+
+// The rule REPORT 8056 measured: one ocean seats five ships (its tick leaves the 33 ms budget
+// at seven on a 5950X core). The first five captains are seated, the sixth is told it is first
+// in line, and it is seated once one of the five leaves.
+@test
+fn a_full_ocean_seats_the_first_waiting_captain_when_a_ship_leaves(parent: Dir, clock: Clock,
+    random: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let (take opened, _) = fresh(parent, clock, random, tasks)
+    let mut d = take opened
+    let mut sea = ocean(8004)
+    let mut aboard: List[Session] = list.new()
+    for i in 0u64 .. 5u64 {
+        let Ok(take session) = admitted(mut d, captain_named(i), mut sea) else {
+            return Error(1 + i)
+        }
+        list.push(mut aboard, take session)
+    }
+    let sixth = captain_named(5)
+    if let Error(Queued(0u32)) = admitted(mut d, sixth, mut sea) {} else {
+        return Error(10)
+    }
+    if let Error(Queued(1u32)) = admitted(mut d, captain_named(6), mut sea) {} else {
+        return Error(11)
+    }
+    if leave(mut sea, captain_named(0).subject, aboard[0].generation + 1) == None {
+        return Error(12)
+    }
+    // A seat is free, but the seventh is still behind the sixth.
+    if let Error(Queued(1u32)) = admitted(mut d, captain_named(6), mut sea) {} else {
+        return Error(13)
+    }
+    if let Ok(_) = admitted(mut d, sixth, mut sea) {} else {
+        return Error(14)
+    }
+    let Disk(db: take db, ..) = take d
+    result.unwrap(store.close(take db))
+    Ok(())
+}

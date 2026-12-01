@@ -8,15 +8,21 @@ Build `harbour/ocean` with the pinned Hirsel compiler. Run `harbour/OceanHost st
 
 Run the Store law with `hirsel test harbour/ocean --exact hirsel.ai/fleet/ocean@1/world/competing_captains_recover`, and the tick law with `--exact hirsel.ai/fleet/ocean@1/world/a_slow_moor_commit_does_not_stop_the_other_ships`. Build `harbour/trial` and run it from the harbour directory with the ocean's address as its argument and `north.device` and `south.device` in `ocean-config`, each containing 32 random bytes encoded as 64 lowercase hex digits with no trailing newline. It exercises helm under load, anchor and reconnect through the two private Rooms. Exercise the mounted tools on a fresh ocean with `python3 harbour/trial/check-mcp.py ORIGIN/mcp NORTH_DEVICE_FILE SOUTH_DEVICE_FILE`.
 
-On the two-shared-CPU, 4 GiB Fly size, twelve moving ships ran at a median
-29.90 world ticks per second over 20 seconds, without media. The default
-cap is nine. The SFU allows one publication per ship and a separate viewer for Boat captains. Set `ocean-config/ocean-cap` before
-startup to override admission. New devices wait in arrival order and their
-queue entries expire after 15 seconds without a retry.
+The ocean seats `ocean_route.CAPACITY` ships (five). The world, its Rooms and
+their wire sessions all run on one thread; on a dedicated Ryzen 9 5950X core the
+tick p95 stays inside its 33 ms budget up to six ships and leaves it at seven
+(lane 8056's load report). The Room, session and SFU limits are derived from the
+same constant. New devices wait in arrival order and their queue entries expire
+after 15 seconds without a retry.
 
-`python3 harbour/trial/ocean-capacity.py ENDPOINT --origin ORIGIN --counts 3 6 9 12`
-uses fresh devices to move and sample each ship. For the browser check run
+`harbour/trial/load` drives N native guest captains through the real wire:
+`hirsel build harbour/trial/load -o load` then `load ADDRESS SHIPS SECONDS SEED`
+against an ocean started with `--listen 127.0.0.1:0`. It prints one `ship` line
+per captain (join time, refusal, images, bytes, ticks) and one `gaps` line of
+image arrival gaps in microseconds.
+
+For the browser check run
 `python3 harbour/trial/check-ocean.py --origin ORIGIN --chrome CHROME --chromedriver DRIVER`
-from an off-host browser sandbox. When it prints `RESTART`, stop the ocean,
-set its cap to two, and restart against the same Store. Send `READY` on
+from an off-host browser sandbox. When it prints `RESTART`, stop the ocean and
+restart it against the same Store. Send `READY` on
 stdin when the ocean listener is accepting connections.

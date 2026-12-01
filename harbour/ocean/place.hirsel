@@ -237,22 +237,20 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         wire.max_subs = 2
         wire.socket.max_frame = 65536
         wire.n_granted = 131072
-        wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 32, 12, 2, 128))
+        wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 32,
+            ocean_route.ROOMS, 2, 128))
         let mut storage = store.default_settings()
         storage.resident_limit = Some(16777216)
         let place = runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory),
             sizes: take storage, selection: runner.launch_selection(args) ?=> Usage,
             place: code.describe(register), n_place: PLACE_BYTES, on_migrate: None,
-            schema: code.describe(berths.schema), session: take wire, max_sessions: 33,
-            proxies: list.new(), publisher_bytes: Some(8388608), listen: Tcp(listen), net, tasks,
-            clock, random, stop: runner.Stop(lag_ms: 0, grace_ms: 1000), wire: Some(
-            runner.watched_wire(code.describe(verify), code.describe(live), 65536,
-            runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: Some(runner.TriggerConfig(
-            entries: accounts.step_entries(), author: accounts.steps_caller())), idle: None)
-        let cap: u64 = match std.file.read_string_bounded(config, "ocean-cap", 16) {
-            Ok(n) => int.parse(std.string.trim_ascii(n)) ?=> |_| Usage(Exit(status: 64)),
-            Error(_) => ocean_route.CAPACITY,
-        }
+            schema: code.describe(berths.schema), session: take wire,
+            max_sessions: ocean_route.SESSIONS, proxies: list.new(), publisher_bytes: Some(8388608),
+            listen: Tcp(listen), net, tasks, clock, random, stop: runner.Stop(lag_ms: 0,
+            grace_ms: 1000), wire: Some(runner.watched_wire(code.describe(verify), code.describe(
+            live), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: Some(
+            runner.TriggerConfig(entries: accounts.step_entries(),
+            author: accounts.steps_caller())), idle: None)
         let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
         let grant = runner.operate_task_bytes(place) ?=> Start
         let status = result.unwrap(runner.status_root())
@@ -267,8 +265,8 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         let world = match channel.receive(listened) {
             Ok(address) => Some(task.spawn(tasks, bytes 134217728, peers.Job(env: peers.Environment(
                 address, keys: take keys, credential: take credential, net, clock, random, tasks,
-                errors), requests: take requests, stop: take stop, drained: take drain, seed: 8004,
-                cap), peers.run)),
+                errors), requests: take requests, stop: take stop, drained: take drain, seed: 8004),
+                peers.run)),
             Error(_) => None,
         }
         let ended = result.unwrap(task.join(take host))
