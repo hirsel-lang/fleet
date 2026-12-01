@@ -158,15 +158,32 @@ const HORIZON: u64 = 60
 // the world asks the Store to end the seat.
 pub const AWAY_NS: u64 = 10000000000
 
-// New ships appear on a grid west of the lighthouse: five rows this far apart, in the order
-// due west, north, south, further north, further south, then the next column further west.
-// The spacing is the Line formation's, and a slot is free when no hull is nearer than it.
+// New ships appear on a circle around the lighthouse, each facing straight out from it, so a
+// captain who weighs anchor and touches nothing sails away from land. The first lies due west,
+// then the bearings ARRIVAL_STEP degrees either side in turn: north, south, further north,
+// further south. A bearing is an arrival only when ARRIVAL_RUN ahead of it is open water for
+// ARRIVAL_BEAM either side. The mooring rings lie inside the circle and every other arrival
+// on it, so none is ahead of an arrival. Neighbouring arrivals lie 13.6 m apart, the Line
+// formation's spacing and a little more, and an arrival is free when no hull is nearer than
+// SPAWN_CLEAR.
 pub const SPAWN_CLEAR: i32 = 12000
 
-const SPAWN_ROWS: u64 = 5
+const ARRIVAL_RADIUS: i32 = 60000
 
-// The grid ends before the western edge of the ocean.
-const SPAWN_SLOTS: u64 = 195
+const ARRIVAL_STEP: i32 = 13
+
+// The bearings 180 ± 13·k for k up to 13 go once round the circle.
+const ARRIVALS: u64 = 27
+
+// More than the 255 m a hands-off ship covers in 30 s at auto-trim's top speed (8.5 m/s).
+const ARRIVAL_RUN: i32 = 300000
+
+const ARRIVAL_BEAM: i32 = 6000
+
+pub type Arrival {
+    at: sailing.Point,
+    heading: i32,
+}
 
 pub fn ocean(seed: u64, capacity: u64) -> Ocean {
     Ocean(seed: seed, capacity, tick: 0, seats: list.new(), opens: list.new(), writes: list.new(),
@@ -204,16 +221,19 @@ fn ship_index(sea: Ocean, id: u32) -> Option[u64] {
     None
 }
 
-pub fn spawn_slot(k: u64) -> sailing.Point {
-    let row: i32 = int.narrow(k % SPAWN_ROWS)
-    let column: i32 = int.narrow(k / SPAWN_ROWS)
-    let rows_out = (row + 1) / 2
-    let side = if row % 2 == 1 {
-        rows_out
+fn arrival(k: u64) -> Option[Arrival] {
+    let out: i32 = int.narrow((k + 1) / 2)
+    let swing = out * ARRIVAL_STEP
+    let heading = if k % 2 == 1 {
+        180 - swing
     } else {
-        -rows_out
+        180 + swing
     }
-    sailing.Point(x: -32000 - column * SPAWN_CLEAR, z: side * SPAWN_CLEAR)
+    let at = sailing.ahead(sailing.Point(x: 0, z: 0), heading, ARRIVAL_RADIUS)
+    if !sailing.open_water(at, heading, ARRIVAL_RUN, ARRIVAL_BEAM) {
+        return None
+    }
+    Some(Arrival(at, heading))
 }
 
 fn clear_of(hull: sailing.Hull, at: sailing.Point) -> bool {
@@ -223,33 +243,36 @@ fn clear_of(hull: sailing.Hull, at: sailing.Point) -> bool {
     dx * dx + dz * dz >= r * r
 }
 
-// The first slot with no hull within SPAWN_CLEAR of it. Every slot is open water outside the
-// mooring rings, so the answer depends only on where the ships in the water are. A hull blocks
-// at most four slots, so a fleet under 49 ships always leaves one; a larger one that fills the
-// whole grid gets the first slot.
-fn spawn(sea: Ocean) -> sailing.Point {
-    for k in 0u64 .. SPAWN_SLOTS {
-        let at = spawn_slot(k)
+// The first arrival with no hull within SPAWN_CLEAR of it, so the answer depends only on where
+// the ships in the water are. 17 bearings are arrivals and arrivals two apart lie 27 m apart,
+// so a hull blocks at most two: a fleet of eight or fewer always leaves one, and a larger one
+// that blocks them all gets the first.
+fn spawn(sea: Ocean) -> Arrival {
+    for k in 0u64 .. ARRIVALS {
+        let Some(place) = arrival(k) else {
+            continue
+        }
         let mut free = true
         for seat in sea.seats {
-            if !clear_of(seat.ship.hull, at) {
+            if !clear_of(seat.ship.hull, place.at) {
                 free = false
                 break
             }
         }
         if free {
-            return at
+            return place
         }
     }
-    spawn_slot(0)
+    option.unwrap(arrival(0))
 }
 
 fn restored(sea: Ocean, vessel: berths.Ownership, revision: u64) -> Ship {
-    let at = match vessel.occupied {
-        Some(ring) => option.unwrap(sailing.mooring(ring)),
+    let place = match vessel.occupied {
+        Some(ring) => Arrival(at: option.unwrap(sailing.mooring(ring)), heading: 0),
         None => spawn(sea),
     }
-    Ship(hull: sailing.Hull(id: vessel.ship, x: at.x, z: at.z, heading: 0, speed: 0),
+    let at = place.at
+    Ship(hull: sailing.Hull(id: vessel.ship, x: at.x, z: at.z, heading: place.heading, speed: 0),
         helm: sailing.Helm(turn: 0, sheet: -1, anchored: true), following: None,
         berth: vessel.occupied, revision)
 }

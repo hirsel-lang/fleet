@@ -106,6 +106,26 @@ fn land(x: i32, z: i32) -> bool {
         60000, z + 230000, 24000) || within(x - 250000, z + 210000, 28000)
 }
 
+// Where a hull at `at` facing `heading` lies after sailing `distance` straight on.
+pub fn ahead(at: Point, heading: i32, distance: i32) -> Point {
+    Point(x: at.x + distance * sine(heading + 90) / 1000, z: at.z + distance * sine(heading) / 1000)
+}
+
+// True when no land lies within `beam` either side of the line from `at` running `run` along
+// `heading`. Every island is wider than `beam` for any beam under 10 m, so three lines sampled
+// every half metre cannot pass one.
+pub fn open_water(at: Point, heading: i32, run: i32, beam: i32) -> bool {
+    for i in 0i32 .. run / 500 + 1 {
+        let on = ahead(at, heading, i * 500)
+        let port = ahead(on, heading + 90, beam)
+        let starboard = ahead(on, heading - 90, beam)
+        if land(on.x, on.z) || land(port.x, port.z) || land(starboard.x, starboard.z) {
+            return false
+        }
+    }
+    true
+}
+
 // The four rings sit outside the lighthouse's hull exclusion circle.
 pub fn mooring(ring: u32) -> Option[Point] {
     match ring {

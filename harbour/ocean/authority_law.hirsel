@@ -105,6 +105,7 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let mut sea = ocean(8004, ocean_route.CAPACITY)
     let a = provision(mut d, north, mut sea)
     let b = provision(mut d, south, mut sea)
+    let lay = sea.seats[1].ship.hull.heading
     let ring = option.unwrap(sailing.mooring(0))
     // The captain can send helm, never a pose. Both real hulls start at the ring.
     for i in 0u64 .. 2u64 {
@@ -125,7 +126,7 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let second = latest.read(b.snapshots)
     if first.processed != 8 || first.accepted != 1 || first.fleet[0].berth != Some(0u32) ||
         first.fleet[0].revision == 0 || second.processed != 2 || second.accepted != 2 ||
-        second.fleet[1].berth != None || second.fleet[1].hull.heading == 0 {
+        second.fleet[1].berth != None || second.fleet[1].hull.heading == lay {
         return Error(1)
     }
     let Disk(db: take db, ..) = take d
@@ -248,16 +249,17 @@ fn commands_apply_at_their_tick_and_lost_ticks_are_replayed(parent: Dir, clock: 
     let north = store.Caller(issuer: 2, subject: b"north")
     let mut sea = ocean(8004, ocean_route.CAPACITY)
     let a = provision(mut d, north, mut sea)
+    let lay = sea.seats[0].ship.hull.heading
     let aim = sea.tick + 5
     enqueue(a, b"north", 1, aim, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
     for _ in 0u64 .. 5u64 {
         let _ = beat(mut d, mut sea)
-        if sea.seats[0].ship.hull.heading != 0 || sea.seats[0].processed != 0 {
+        if sea.seats[0].ship.hull.heading != lay || sea.seats[0].processed != 0 {
             return Error(1)
         }
     }
     let _ = beat(mut d, mut sea)
-    if sea.tick != aim + 1 || sea.seats[0].ship.hull.heading == 0 || sea.seats[0].accepted != 1 ||
+    if sea.tick != aim + 1 || sea.seats[0].ship.hull.heading == lay || sea.seats[0].accepted != 1 ||
         sea.seats[0].early != 5 {
         return Error(2)
     }
@@ -414,12 +416,65 @@ fn hull_of(mut sea: Ocean, owner: Bytes, ship: u32) -> Result[sailing.Hull, u64]
     Error(101)
 }
 
-// The bug: a new ship's place came from its number alone, six metres from the next number's
-// and the same as the ship sixteen numbers on, whoever lay there. A full ocean of guests
-// joining one after another must each lie at least 12 m from every other hull (a hull is
-// under 8 m corner to corner) and outside every mooring ring, at the places the rule gives:
-// the first due west of the lighthouse, then 12 m north of it, then 12 m south. A place a
-// ship has left is the next one given.
+// A guest who weighs anchor and touches nothing: helm amidships, sail on auto-trim, no other
+// hull. Where the ship is once it has sailed 150 m from where it lay, or None when land stops
+// it first (a hull that meets land stops dead, so a speed of zero is aground).
+fn sail_hands_off(seed: u64, from: sailing.Hull) -> Option[sailing.Point] {
+    let helm = sailing.Helm(turn: 0, sheet: -1, anchored: false)
+    let mut hull = from
+    // At the 1.5 m/s floor 150 m takes 100 s, 3000 ticks.
+    for tick in 0u64 .. 3100u64 {
+        hull = sailing.step(seed, tick, hull, helm, list.new())
+        if hull.speed == 0 {
+            return None
+        }
+        let dx: i64 = int.widen(hull.x - from.x)
+        let dz: i64 = int.widen(hull.z - from.z)
+        if dx * dx + dz * dz >= 22500000000i64 {
+            return Some(sailing.Point(x: hull.x, z: hull.z))
+        }
+    }
+    None
+}
+
+// True when `p` lies at least SPAWN_CLEAR from every point of the line from `a` to `b`.
+// Centimetres keep the squared cross product inside i64 for lines of a few hundred metres.
+fn off_the_line(p: sailing.Point, a: sailing.Point, b: sailing.Point) -> bool {
+    let ux: i64 = int.widen((b.x - a.x) / 10)
+    let uz: i64 = int.widen((b.z - a.z) / 10)
+    let px: i64 = int.widen((p.x - a.x) / 10)
+    let pz: i64 = int.widen((p.z - a.z) / 10)
+    let r: i64 = int.widen(SPAWN_CLEAR / 10)
+    let along = px * ux + pz * uz
+    let length = ux * ux + uz * uz
+    if along <= 0 {
+        return px * px + pz * pz >= r * r
+    }
+    if along >= length {
+        let qx = px - ux
+        let qz = pz - uz
+        return qx * qx + qz * qz >= r * r
+    }
+    let across = px * uz - pz * ux
+    across * across >= r * r * length
+}
+
+// Within half a metre of `x`, `z` (the sine the ocean uses is an approximation).
+fn near(hull: sailing.Hull, x: i32, z: i32) -> bool {
+    int.abs(hull.x - x) <= 500 && int.abs(hull.z - z) <= 500
+}
+
+// The bugs: a new ship's place came from its number alone, six metres from the next number's
+// and the same as the ship sixteen numbers on, whoever lay there; and every new ship faced +x,
+// so the first one, ten metres west of the lighthouse, ran aground at 0 kn when its captain
+// weighed anchor and touched nothing. A full ocean of guests joining one after another must
+// each lie at least 12 m from every other hull (a hull is under 8 m corner to corner) and
+// outside every mooring ring, at the places the rule gives: the first 60 m due west of the
+// lighthouse heading west, then 60 m out on the bearing 13 degrees north of west heading
+// along it, then 13 degrees south. Every arrival, hands off, sails 150 m without touching
+// land, with no ring and no other arrival within 12 m of that run, and there are enough
+// arrivals that a full ocean always leaves one free. A place a ship has left is the next one
+// given.
 @test
 fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), u64] waits {
@@ -445,6 +500,9 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
                 return Error(1)
             }
         }
+        let Some(_) = sail_hands_off(sea.seed, hulls[a]) else {
+            return Error(6)
+        }
         for b in a + 1 .. list.len(hulls) {
             let dx: i64 = int.widen(hulls[a].x - hulls[b].x)
             let dz: i64 = int.widen(hulls[a].z - hulls[b].z)
@@ -453,9 +511,37 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
             }
         }
     }
-    if hulls[0].x != -32000 || hulls[0].z != 0 || hulls[1].x != -32000 || hulls[1].z != 12000 ||
-        hulls[2].x != -32000 || hulls[2].z != -12000 {
+    // 60 m x (cos, sin) of 180, 167 and 193 degrees.
+    if !near(hulls[0], -60000, 0) || hulls[0].heading != 180 || !near(hulls[1], -58462, 13497) ||
+        hulls[1].heading != 167 || !near(hulls[2], -58462, -13497) || hulls[2].heading != 193 {
         return Error(3)
+    }
+    let mut places: List[Arrival] = list.new()
+    for k in 0u64 .. ARRIVALS {
+        if let Some(place) = arrival(k) {
+            list.push(mut places, place)
+        }
+    }
+    // A hull blocks at most two arrivals, so a full ocean less one ship leaves one free.
+    if list.len(places) < 2 * ocean_route.CAPACITY + 1 {
+        return Error(7)
+    }
+    for a in 0u64 .. list.len(places) {
+        let from = sailing.Hull(id: 1, x: places[a].at.x, z: places[a].at.z,
+            heading: places[a].heading, speed: 0)
+        let Some(end) = sail_hands_off(sea.seed, from) else {
+            return Error(8)
+        }
+        for ring in 0u32 .. 4u32 {
+            if !off_the_line(option.unwrap(sailing.mooring(ring)), places[a].at, end) {
+                return Error(9)
+            }
+        }
+        for b in 0u64 .. list.len(places) {
+            if b != a && !off_the_line(places[b].at, places[a].at, end) {
+                return Error(10)
+            }
+        }
     }
     // The second guest's seat ends. The next ship to appear takes the place it left.
     if leave(mut sea, guests[1].subject, seats[1].generation + 1) != Some(seats[1].ship) {
@@ -464,7 +550,7 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
     let late = store.Caller(issuer: 2, subject: b"latecomer")
     let last = provision(mut d, late, mut sea)
     let lies = hull_of(mut sea, late.subject, last.ship)?
-    if lies.x != -32000 || lies.z != 12000 {
+    if !near(lies, -58462, 13497) || lies.heading != 167 {
         return Error(5)
     }
     let Disk(db: take db, ..) = take d

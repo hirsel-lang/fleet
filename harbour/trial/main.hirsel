@@ -39,8 +39,7 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Std
         return Error(bad)
     }
     let address = std.net.parse_addr(string.from(text)) ?=> |_| bad
-    let ports = ocean.bridge.Ports(address, keys: take keys,
-        net, clock, tasks, random, errors)
+    let ports = ocean.bridge.Ports(address, keys: take keys, net, clock, tasks, random, errors)
     let token_a = std.file.read_bounded(config, "north.device", 8192) ?=> |_| bad
     let token_b = std.file.read_bounded(config, "south.device", 8192) ?=> |_| bad
     let mut a = ocean.bridge.connect(ports, token_a, Some("North")) ?=> |problem| Exit(status: 10 +
@@ -50,6 +49,16 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Std
     if !caught_up(mut a, clock, 0) || !caught_up(mut b, clock, 0) || a.ticket.ship ==
         b.ticket.ship || a.principal.subject == b.principal.subject {
         return Error(bad)
+    }
+    // Where the south ship's bow pointed before its captain touched the helm.
+    let mut lay: i32 = 0
+    let first: Option[ocean.world.Snapshot] = ocean.bridge.image(b)
+    if let Some(image) = take first {
+        for ship in image.fleet {
+            if ship.hull.id == b.ticket.ship {
+                lay = ship.hull.heading
+            }
+        }
     }
     for _ in 0u64 .. 32u64 {
         let _ = ocean.bridge.intent(mut a, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
@@ -78,7 +87,7 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Std
     let mut held = false
     for ship in final.fleet {
         if ship.hull.id == b.ticket.ship {
-            held = ship.hull.speed == 0 && ship.helm.anchored && ship.hull.heading != 0
+            held = ship.hull.speed == 0 && ship.helm.anchored && ship.hull.heading != lay
         }
     }
     if !held {
