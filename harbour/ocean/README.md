@@ -8,11 +8,12 @@ Build `harbour/ocean` with the pinned Hirsel compiler. Run `harbour/OceanHost st
 
 Run the Store law with `hirsel test harbour/ocean --exact hirsel.ai/fleet/ocean@1/world/competing_captains_recover`, and the tick law with `--exact hirsel.ai/fleet/ocean@1/world/a_slow_moor_commit_does_not_stop_the_other_ships`. Build `harbour/trial` and run it from the harbour directory with the ocean's address as its argument and `north.device` and `south.device` in `ocean-config`, each containing 32 random bytes encoded as 64 lowercase hex digits with no trailing newline. It exercises helm under load, anchor and reconnect through the two private Rooms. Exercise the mounted tools on a fresh ocean with `python3 harbour/trial/check-mcp.py ORIGIN/mcp NORTH_DEVICE_FILE SOUTH_DEVICE_FILE`.
 
-The ocean seats `ocean_route.CAPACITY` ships (eight). The world, its Rooms and
-their wire sessions all run on one thread; on a dedicated Ryzen 9 5950X core the
-release build's tick p95 stays inside its 33 ms budget up to seven ships and
-leaves it at eight (lane 8057's load report; the development build leaves it at
-seven). Fleet ships release builds (`hirsel build --release`); each Place's
+The ocean seats `ocean_route.CAPACITY` ships (24). The world, its Rooms and
+their wire sessions all run on one thread; on a Ryzen 9 5950X core the release
+build's tick p95 is 0.2 ms at 24 ships against its 33 ms budget, the process
+uses 8 % of the core and 33 MiB, and each captain is sent 17 kB/s (lane 8068's
+sweep at 8 to 24 ships). The arrival rule carries 30 ships, and a larger cap
+needs more arrivals first. Fleet ships release builds (`hirsel build --release`); each Place's
 `build.root_limit` is in its package's `hirsel.hcfg`. The Room, session and SFU limits are derived from the
 same constant. New devices wait in arrival order and their queue entries expire
 after 15 seconds without a retry.

@@ -44,12 +44,12 @@ pub fn authority(address: Addr) -> Bytes {
     take b
 }
 
-// Ships one ocean seats. The arrival rule in `world` bounds it: 17 bearings are arrivals and a
-// hull blocks at most two, so a new ship is sure of a clear one among at most eight. The 30 Hz
-// world is no longer the limit: measured in lane 8055c on the release build at Hirsel
-// 177d0371, its tick p95 is 0.1 ms at 19 ships on a 5950X core, against a 33 ms budget. Every
-// other ship-count limit below, the relay in `place` and `media` follows from it.
-pub const CAPACITY: u64 = 8
+// Ships one ocean seats: the largest count measured (lane 8068, release build at Hirsel
+// 177d0371, 24 native captains for 30 s on a 5950X core: world tick p95 0.2 ms against a 33 ms
+// budget, 8 % of one core, 33 MiB resident, 17 kB/s to each captain). The arrival rule in
+// `world` carries 30 ships and its law holds the cap under that. Every other ship-count limit
+// below, the relay in `place` and `media` follows from this constant.
+pub const CAPACITY: u64 = 24
 
 // Each seated ship has one private Room. The spare three cover Rooms still closing while
 // their ships' replacements open. The world task's allowance holds a Room peer for each.
