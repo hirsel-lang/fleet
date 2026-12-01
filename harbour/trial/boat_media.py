@@ -583,7 +583,7 @@ def desk_events(path, since=0):
 
 
 # The page origin the workspace dev members take as --origin (hirsel.hcfg).
-DEV_ORIGIN = 'Literal("http://localhost:8040")'
+DEV_ORIGIN = '"http://localhost:8040"'
 
 
 def dev_stack(stack, evidence, env, origin):
@@ -593,7 +593,7 @@ def dev_stack(stack, evidence, env, origin):
     original = manifest.read_text()
     if original.count(DEV_ORIGIN) != 3:
         raise Failed("root dev origin arguments changed; update boat_media.DEV_ORIGIN")
-    manifest.write_text(original.replace(DEV_ORIGIN, f'Literal("{origin}")'))
+    manifest.write_text(original.replace(DEV_ORIGIN, f'"{origin}"'))
     stack.callback(manifest.write_text, original)
     members = ("harbour/ocean", "harbour/sfu")
     for member in members:

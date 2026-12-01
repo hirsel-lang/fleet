@@ -156,7 +156,8 @@ fn trial_call[T: send](to: Sender[TrialCall], make: scoped[view] fn(take Sender[
 }
 
 fn trial_body[T: codec](mut out: std.http.Responder) -> Result[T, u16] waits {
-    let data = std.http.read_body(mut out) ?=> |problem| problem.status
+    let mut data: Bytes = list.new()
+    std.http.read_body(mut out, mut data) ?=> |problem| problem.status
     let wire: std.json.Format[T] = result.unwrap(std.json.typed())
     Ok(std.json.decode_typed(wire, take data, 4096) ?=> |_| 400u16)
 }
@@ -318,7 +319,8 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     let (fixture_listener, fixture_port) = trial_listener(net, trial_port(argv, 1)?)?
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
     let origin = string.from(origin_text)
-    let token = std.file.read_bounded(private_dir, "gateway.token", 32) ?=> |_| Exit(status: 1)
+    let mut token: Bytes = list.new()
+    std.file.read_bounded(private_dir, mut token, "gateway.token", 32) ?=> |_| Exit(status: 1)
     let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
         runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
         Some(clone(seed))
