@@ -459,6 +459,14 @@ fn off_the_line(p: sailing.Point, a: sailing.Point, b: sailing.Point) -> bool {
     across * across >= r * r * length
 }
 
+// True when `a` and `b` lie nearer than `reach`.
+fn within(a: sailing.Point, b: sailing.Point, reach: i32) -> bool {
+    let dx: i64 = int.widen(a.x - b.x)
+    let dz: i64 = int.widen(a.z - b.z)
+    let r: i64 = int.widen(reach)
+    dx * dx + dz * dz < r * r
+}
+
 // Within half a metre of `x`, `z` (the sine the ocean uses is an approximation).
 fn near(hull: sailing.Hull, x: i32, z: i32) -> bool {
     int.abs(hull.x - x) <= 500 && int.abs(hull.z - z) <= 500
@@ -467,23 +475,31 @@ fn near(hull: sailing.Hull, x: i32, z: i32) -> bool {
 // The bugs: a new ship's place came from its number alone, six metres from the next number's
 // and the same as the ship sixteen numbers on, whoever lay there; and every new ship faced +x,
 // so the first one, ten metres west of the lighthouse, ran aground at 0 kn when its captain
-// weighed anchor and touched nothing. A full ocean of guests joining one after another must
-// each lie at least 12 m from every other hull (a hull is under 8 m corner to corner) and
-// outside every mooring ring, at the places the rule gives: the first 60 m due west of the
-// lighthouse heading west, then 60 m out on the bearing 13 degrees north of west heading
-// along it, then 13 degrees south. Every arrival, hands off, sails 150 m without touching
-// land, with no ring and no other arrival within 12 m of that run, and there are enough
-// arrivals that a full ocean always leaves one free. A place a ship has left is the next one
-// given.
+// weighed anchor and touched nothing; and the rule had 17 places, so the 18th ship of a larger
+// ocean was put on top of the first. Guests joining one after another, up to the cap and to
+// 24 whatever the cap, must each lie at least 12 m from every other hull (a hull is under 8 m
+// corner to corner) and outside every mooring ring, at the places the rule gives: the first
+// 60 m due west of the lighthouse heading west, then 60 m out on the bearing 13 degrees north
+// of west heading along it, then 13 degrees south. Every arrival, hands off, sails 150 m
+// without touching land, with no ring and no other arrival within 12 m of that run, and lies
+// within 125 m of the lighthouse. No three arrivals lie within 24 m of each other, so a hull
+// blocks at most two that are that close and one of the rest: the fewest hulls that block
+// every arrival must exceed a full ocean less one ship. Two ships that appear in one turn get
+// two places. A place a ship has left is the next one given.
 @test
 fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), u64] waits {
     let (take opened, _) = fresh(parent, clock, random, tasks)
     let mut d = take opened
-    let mut sea = ocean(8054, ocean_route.CAPACITY)
+    let most = if ocean_route.CAPACITY > 24 {
+        ocean_route.CAPACITY
+    } else {
+        24u64
+    }
+    let mut sea = ocean(8054, most)
     let mut guests: List[runner.Caller] = list.new()
     let mut seats: List[Session] = list.new()
-    for n in 0u64 .. ocean_route.CAPACITY {
+    for n in 0u64 .. most {
         let mut name = string.from("guest-")
         string.push_u64(mut name, n)
         let who = store.Caller(issuer: 2, subject: clone(string.as_bytes(name)))
@@ -522,8 +538,32 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
             list.push(mut places, place)
         }
     }
-    // A hull blocks at most two arrivals, so a full ocean less one ship leaves one free.
-    if list.len(places) < 2 * ocean_route.CAPACITY + 1 {
+    // 125 m: twice the 60 m of the first ring, and half a metre for the sine.
+    let mut paired = 0u64
+    for a in 0u64 .. list.len(places) {
+        let x: i64 = int.widen(places[a].at.x)
+        let z: i64 = int.widen(places[a].at.z)
+        if x * x + z * z > 15625000000i64 {
+            return Error(11)
+        }
+        let mut close: List[u64] = list.new()
+        for b in 0u64 .. list.len(places) {
+            if b != a && within(places[a].at, places[b].at, 2 * SPAWN_CLEAR) {
+                list.push(mut close, b)
+            }
+        }
+        for i in 0u64 .. list.len(close) {
+            for j in i + 1 .. list.len(close) {
+                if within(places[close[i]].at, places[close[j]].at, 2 * SPAWN_CLEAR) {
+                    return Error(12)
+                }
+            }
+        }
+        if list.len(close) > 0 {
+            paired += 1
+        }
+    }
+    if (paired + 1) / 2 + (list.len(places) - paired) < most {
         return Error(7)
     }
     for a in 0u64 .. list.len(places) {
@@ -552,6 +592,30 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
     let lies = hull_of(mut sea, late.subject, last.ship)?
     if !near(lies, -58462, 13497) || lies.heading != 167 {
         return Error(5)
+    }
+    // Two seats end and two ships appear in one turn: each has its own place.
+    let _ = leave(mut sea, guests[3].subject, seats[3].generation + 1)
+    let _ = leave(mut sea, guests[4].subject, seats[4].generation + 1)
+    let _ = board(mut sea, store.Caller(issuer: 2, subject: b"twin-a"), Some("twin-a"))
+    let _ = board(mut sea, store.Caller(issuer: 2, subject: b"twin-b"), Some("twin-b"))
+    let _ = beat(mut d, mut sea)
+    commit(mut d)
+    let _ = beat(mut d, mut sea)
+    let Ok(seen) = ask(mut sea, late.subject, None) else {
+        return Error(100)
+    }
+    if list.len(seen.fleet) != most {
+        return Error(13)
+    }
+    for a in 0u64 .. list.len(seen.fleet) {
+        for b in a + 1 .. list.len(seen.fleet) {
+            let one = seen.fleet[a].hull
+            let other = seen.fleet[b].hull
+            if within(sailing.Point(x: one.x, z: one.z), sailing.Point(x: other.x, z: other.z),
+                SPAWN_CLEAR) {
+                return Error(14)
+            }
+        }
     }
     let Disk(db: take db, ..) = take d
     result.unwrap(store.close(take db))

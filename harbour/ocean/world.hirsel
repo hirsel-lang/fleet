@@ -169,22 +169,36 @@ const HORIZON: u64 = 60
 // the world asks the Store to end the seat.
 pub const AWAY_NS: u64 = 10000000000
 
-// New ships appear on a circle around the lighthouse, each facing straight out from it, so a
-// captain who weighs anchor and touches nothing sails away from land. The first lies due west,
-// then the bearings ARRIVAL_STEP degrees either side in turn: north, south, further north,
-// further south. A bearing is an arrival only when ARRIVAL_RUN ahead of it is open water for
-// ARRIVAL_BEAM either side. The mooring rings lie inside the circle and every other arrival
-// on it, so none is ahead of an arrival. Neighbouring arrivals lie 13.6 m apart, the Line
-// formation's spacing and a little more, and an arrival is free when no hull is nearer than
-// SPAWN_CLEAR.
+// New ships appear on two circles around the lighthouse, each facing straight out from it, so
+// a captain who weighs anchor and touches nothing sails away from land. The first lies 60 m
+// due west, then the bearings ARRIVAL_STEP degrees either side in turn: north, south, further
+// north, further south. When the inner circle is taken the outer one, twice as far out, fills
+// the same way on the bearings between the inner ones, so an inner ship's way out passes
+// 12.5 m from the outer places either side of it (120 m x sin 6). A bearing is an arrival only
+// when ARRIVAL_RUN ahead of it is open water for ARRIVAL_BEAM either side. The mooring rings
+// lie inside the inner circle. Every arrival is within 120 m of the lighthouse, in sight of
+// it. An arrival is free when no hull is nearer than SPAWN_CLEAR.
+//
+// How many ships the rule carries: inner neighbours lie 13.6 m apart, so a hull blocks at
+// most two of them; outer neighbours lie 27 m apart, so a hull blocks one, but for the pair
+// either side of due east (21 m). 18 inner and 22 outer bearings are arrivals: blocking all
+// forty takes 10 + 20 hulls, so an ocean of up to 30 ships always has a free arrival for the
+// next one, whether its ships are sailing, moored or held for a captain who is away. The
+// ocean's law counts this from the places themselves.
 pub const SPAWN_CLEAR: i32 = 12000
 
 const ARRIVAL_RADIUS: i32 = 60000
 
 const ARRIVAL_STEP: i32 = 13
 
-// The bearings 180 ± 13·k for k up to 13 go once round the circle.
-const ARRIVALS: u64 = 27
+// The outer circle's bearings lie this far round from the inner ones.
+const ARRIVAL_STAGGER: i32 = 6
+
+// The bearings 180 ± 13·k for k up to 13 go once round the inner circle.
+const INNER: u64 = 27
+
+// The bearings 180 ± (6 + 13·k) for k up to 13 go once round the outer one.
+const ARRIVALS: u64 = 55
 
 // More than the 255 m a hands-off ship covers in 30 s at auto-trim's top speed (8.5 m/s).
 const ARRIVAL_RUN: i32 = 300000
@@ -233,14 +247,23 @@ fn ship_index(sea: Ocean, id: u32) -> Option[u64] {
 }
 
 fn arrival(k: u64) -> Option[Arrival] {
-    let out: i32 = int.narrow((k + 1) / 2)
-    let swing = out * ARRIVAL_STEP
+    let inner = k < INNER
+    let out: i32 = int.narrow(if inner {
+        (k + 1) / 2
+    } else {
+        (k - INNER) / 2
+    })
+    let (radius, swing) = if inner {
+        (ARRIVAL_RADIUS, out * ARRIVAL_STEP)
+    } else {
+        (2 * ARRIVAL_RADIUS, ARRIVAL_STAGGER + out * ARRIVAL_STEP)
+    }
     let heading = if k % 2 == 1 {
         180 - swing
     } else {
         180 + swing
     }
-    let at = sailing.ahead(sailing.Point(x: 0, z: 0), heading, ARRIVAL_RADIUS)
+    let at = sailing.ahead(sailing.Point(x: 0, z: 0), heading, radius)
     if !sailing.open_water(at, heading, ARRIVAL_RUN, ARRIVAL_BEAM) {
         return None
     }
@@ -255,9 +278,9 @@ fn clear_of(hull: sailing.Hull, at: sailing.Point) -> bool {
 }
 
 // The first arrival with no hull within SPAWN_CLEAR of it, so the answer depends only on where
-// the ships in the water are. 17 bearings are arrivals and arrivals two apart lie 27 m apart,
-// so a hull blocks at most two: a fleet of eight or fewer always leaves one, and a larger one
-// that blocks them all gets the first.
+// the ships in the water are, and ships that appear in one turn, each seeing the one before,
+// get different places. An ocean larger than the rule carries that blocks them all gets the
+// first.
 fn spawn(sea: Ocean) -> Arrival {
     for k in 0u64 .. ARRIVALS {
         let Some(place) = arrival(k) else {
