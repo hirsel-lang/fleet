@@ -8,7 +8,7 @@ Build `harbour/ocean` with the pinned Hirsel compiler. Run `harbour/OceanHost st
 
 Run the Store law with `hirsel test harbour/ocean --exact hirsel.ai/fleet/ocean@1/world/competing_captains_recover`, and the tick law with `--exact hirsel.ai/fleet/ocean@1/world/a_slow_moor_commit_does_not_stop_the_other_ships`. Build `harbour/trial` and run it from the harbour directory with the ocean's address as its argument and `north.device` and `south.device` in `ocean-config`, each containing 32 random bytes encoded as 64 lowercase hex digits with no trailing newline. It exercises helm under load, anchor and reconnect through the two private Rooms. Exercise the mounted tools on a fresh ocean with `python3 harbour/trial/check-mcp.py ORIGIN/mcp NORTH_DEVICE_FILE SOUTH_DEVICE_FILE`.
 
-The ocean seats `ocean_route.CAPACITY` ships (six). The world, its Rooms and
+The ocean seats `ocean_route.CAPACITY` ships (eight). The world, its Rooms and
 their wire sessions all run on one thread; on a dedicated Ryzen 9 5950X core the
 release build's tick p95 stays inside its 33 ms budget up to seven ships and
 leaves it at eight (lane 8057's load report; the development build leaves it at
