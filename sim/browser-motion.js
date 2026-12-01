@@ -34,7 +34,9 @@ for (const hz of [60, 120]) {
       if (held) correctedAt = now;
       nextTick = tick + 6;
     }
+    // Both clocks are fed by the same frames, so only the correction separates the two hulls.
     const own = corrected.frame(now).ships.find(s => s.isSelf);
+    const undisturbed = reference.frame(now).ships.find(s => s.isSelf);
     if (previous && now >= 950) {
       const dx = own.x - previous.x;
       if (now < 2350) {
@@ -46,7 +48,7 @@ for (const hz of [60, 120]) {
     }
     previous = own;
     if (correctedAt !== undefined) {
-      difference = own.x - reference.frame(now).ships.find(s => s.isSelf).x;
+      difference = own.x - undisturbed.x;
       if (difference >= .020 && t10 === undefined) t10 = now;
       if (difference >= .180 && t90 === undefined) t90 = now;
     }

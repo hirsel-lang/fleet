@@ -185,11 +185,8 @@ export class HarbourSession {
       if (this.account) link.account = place.subscribeDecoded.accounts.own(this.account);
       let ticket;
       while (!signal.aborted) {
-        const asked = performance.now();
         const result = await place.call.main.open(this.name == null ? { tag: 'None' } :
           { tag: 'Some', value: this.name });
-        // The open's round trip sets the prediction clock's first lead over the world.
-        this.prediction.roundTripMs = performance.now() - asked;
         if (result.tag !== 'Returned') {
           throw new Refused(undefined, result.tag === 'Refused' ? result.value.tag : result.tag);
         }
@@ -264,6 +261,7 @@ export class HarbourSession {
       link.peer = id;
       const frame = snapshot(state);
       if (state.processed > link.sequence) link.sequence = state.processed;
+      // The prediction keeps the image; the next frame replays the newest one, once.
       this.prediction.correct(frame, arrived);
       this.settle(link, state, frame);
       if (this.prediction.current === frame) this.onFrame?.(frame);

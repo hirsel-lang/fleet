@@ -22,10 +22,14 @@ Runner calls the browser's credential source on Hello. The world issues a
 fresh control generation when a captain opens a new attachment. Intents
 carry that generation, a sequence and the world tick they aim at. The browser
 predicts a helm change immediately, at that tick, and the world applies it at
-the same tick, or at once when the tick has passed. The browser's clock leads
-the world by the command's trip plus a margin; Room state reports how early
-the last processed command arrived, and the browser keeps that positive. Room
-state also carries the latest processed and accepted sequences so the browser
+the same tick, or at once when the tick has passed. The own ship runs on the
+browser's clock: frame time advances it and no image holds it back, so it
+keeps sailing while the world is silent. Each frame replays the newest image
+once, at most 30 ticks; a longer gap starts again from that image. The clock
+leads the world by the usual command trip, an allowance for a recent slow one
+that fades in about a second, and a margin. A trip is the lead its command
+would have needed: Room state reports how early the last processed command
+arrived. Until the first command the lead is 3.5 ticks. Room state also carries the latest processed and accepted sequences so the browser
 can distinguish an invalid command from one still in flight. A mooring or
 cast-off is processed only when its Store commit returns.
 

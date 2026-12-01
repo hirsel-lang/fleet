@@ -76,58 +76,80 @@ class StepFrame {
   }
 }
 
-// The own clock leads the world's tick, as arriving images show it, by `lead` ticks: the trip
-// a command takes from its stamp to the world, plus this margin. A command aimed at the
-// clock's tick then reaches the world before that tick and applies exactly there.
-const leadMargin = 1.5, leadFloor = 2, leadCeiling = 24;
-// One world tick and one Room pump interval pass before a command is taken, on top of the wire.
-const leadLocal = 2;
+// Own-ship time is local. The clock is fed by frame time alone and never waits for the world:
+// an image corrects where the ship is, not when. The clock runs `lead` ticks ahead of the
+// world's tick as on-time images show it, so a command aimed at the clock's tick reaches the
+// world before that tick and applies exactly there.
+const leadMargin = 1.5, leadFloor = 2;
+// One world tick and one Room pump interval, until a command's trip has been measured.
+const leadStart = 2;
+// The most ticks one frame replays or steps. A lead leaves room for the frame after an image.
+const replayLimit = 30, leadCeiling = replayLimit - 2;
+// How long the allowance for one slow trip lasts.
+const jitterMs = 1000;
+// A changed lead moves the clock by at most this share of its rate.
+const trim = 0.05;
+// Past this frame gap a correction is shown at once instead of eased.
+const easeLimitMs = 100;
+// Images too old to replay are passed over for this long before the clock gives in to them.
+const staleMs = 1000;
+// Steps kept behind the own tick once no image has rebased them, for a late helm change.
+const historyTicks = 8;
 
-// The local prediction clock uses ticks relative to the first image.
-class Timeline {
-  constructor(tick, at, roundTripMs) {
-    this.origin = tick;
-    this.at = at;
+// The lead a command needs: the usual trip plus an allowance for a slow one that fades with
+// time. A trip is the lead a command would have needed to arrive exactly on its tick.
+class Lead {
+  constructor() {
     this.trips = [];
-    this.lead = clamp(roundTripMs / tickMs + leadLocal + leadMargin, leadFloor, leadCeiling);
-    this.latest = 0;
-    this.own = this.lead;
-    this.ownRate = 1;
-    this.arrivals = [];
+    this.usual = leadStart;
+    this.slow = 0;
+    this.at = 0;
   }
 
-  ownAt(at) {
-    return clamp(this.own + (at - this.at) * this.ownRate / tickMs, this.latest, this.latest + 30);
-  }
-
-  // The world tick whose image would arrive at `at`.
-  phaseAt(at) {
-    let phase = -Infinity;
-    for (const s of this.arrivals) phase = Math.max(phase, s.tick + (at - s.at) / tickMs);
-    return phase;
-  }
-
-  receive(tick, at) {
-    const newest = Number(tick - this.origin);
-    const own = this.ownAt(at);
-    this.arrivals.push({tick: newest, at: Math.round(at * 1000) / 1000});
-    if (this.arrivals.length > 32) this.arrivals.shift();
-    this.own = Math.max(newest, own);
-    this.ownRate = clamp(1 + (this.phaseAt(at) + this.lead - this.own) * .015, .97, 1.03);
+  heard(trip, at) {
+    const trips = this.trips, slow = this.allowance(at);
+    trips.push(trip);
+    if (trips.length > 5) trips.shift();
+    this.usual = trips.toSorted((a, b) => a - b)[(trips.length - 1) >> 1];
+    this.slow = Math.max(slow, trip - this.usual);
     this.at = at;
-    this.latest = newest;
   }
 
-  // A command stamped at world phase `phase` was taken by the world at tick `arrival`.
-  // The lead covers the longest of the last eight trips.
-  heard(arrival, phase) {
-    this.trips.push(arrival - phase);
-    if (this.trips.length > 8) this.trips.shift();
-    this.lead = clamp(Math.max(...this.trips) + leadMargin, leadFloor, leadCeiling);
+  allowance(at) {
+    return this.slow * Math.exp(-Math.max(0, at - this.at) / jitterMs);
+  }
+
+  ticks(at) {
+    return clamp(this.usual + this.allowance(at) + leadMargin, leadFloor, leadCeiling);
   }
 }
 
-const pose = () => ({ x: 0, z: 0, heading: 0, vx: 0, vz: 0, yaw: 0, step: 0, helm: null });
+// `own` is the own ship's world tick, with its fraction, at local time `at`. `ahead` is the
+// lead the clock was set with plus what it has been trimmed by since.
+class Clock {
+  constructor(own, at, ahead) {
+    this.own = own;
+    this.at = at;
+    this.ahead = ahead;
+    this.rate = 1;
+  }
+
+  // Own time shortly after the last frame, without moving the clock.
+  read(at) {
+    return this.own + clamp(at - this.at, 0, easeLimitMs) * this.rate / tickMs;
+  }
+
+  run(at, lead) {
+    const ticks = Math.max(0, at - this.at) / tickMs, short = lead - this.ahead;
+    const gain = Math.sign(short) * Math.min(Math.abs(short), ticks * trim * Math.min(1, Math.abs(short)));
+    if (ticks > 0) this.rate = 1 + gain / ticks;
+    this.own += ticks + gain;
+    this.ahead += gain;
+    this.at = Math.max(at, this.at);
+  }
+}
+
+const pose = () => ({ x: 0, z: 0, heading: 0, vx: 0, vz: 0, yaw: 0, tick: 0, helm: null });
 
 // Hull velocity in model units per tick, as sailing.step integrates it.
 const velocityX = hull => hull.speed * Math.cos(hull.heading * radians) / 30;
@@ -141,72 +163,127 @@ export class Prediction {
     this.out = { tick: 0, timeOfDay: 0, wind: { dir: 0, speed: 0 }, ships: [] };
     this.shown = pose();
     this.rawPose = pose();
-    // Milliseconds a call to the world and its answer took, measured when the seat opened.
-    this.roundTripMs = 0;
     this.reset();
   }
 
   reset() {
     this.current = this.clock = this.error = this.self = null;
+    this.lead = new Lead();
     this.windTick = null;
     this.pending = [];
-    // Each sent sequence's aimed tick and the world phase at its stamp, until it is processed.
+    // The lead each sent sequence was aimed with, until the world has processed it.
     this.stamps = new Map();
+    // steps[i] is the own hull at world tick base + i, from the image the frame last took.
+    this.base = 0;
     this.steps = [];
     this.helms = [];
+    // The newest image has not reached the steps yet; it arrived at `arrived`.
+    this.fresh = false;
+    this.arrived = 0;
+    this.stale = null;
     this.captains = new Map();
     this.indexed = new Map();
     this.ships = new Map();
     this.remote = new Map();
   }
 
-  correct(frame, at = performance.now(), resync = false) {
+  // Takes an image as it arrives. It is the authority at once; the frame replays the newest.
+  correct(frame, at = performance.now()) {
     const self = frame.fleet.find(ship => ship.hull.id === frame.ship);
     if (!self) throw new Error('Captain missing from the harbour snapshot');
     const tick = BigInt(frame.tick), processed = BigInt(frame.processed);
     const same = this.current && frame.ship === this.current.ship && frame.generation === this.current.generation;
-    if (same && (tick < this.tick || (tick === this.tick && !resync && processed <= BigInt(this.current.processed)))) return;
+    if (same && (tick < this.tick || (tick === this.tick && processed <= BigInt(this.current.processed)))) return;
     if (!same) this.reset();
-    const displayed = same ? this.displayed(at, this.shown) : null;
-    if (!this.clock) this.clock = new Timeline(tick, at, this.roundTripMs);
     // The image says how early its last processed command reached the world.
     const stamp = this.stamps.get(processed);
-    if (stamp) this.clock.heard(stamp.tick - frame.early, stamp.phase);
+    if (stamp) this.lead.heard(stamp.lead - frame.early, at);
     for (const sequence of this.stamps.keys()) if (sequence <= processed) this.stamps.delete(sequence);
-    if (!same || tick > this.tick) this.clock.receive(tick, at);
     // A processed sequence is already in this image, accepted or not.
-    this.pending = resync ? [] : this.pending.filter(input => input.sequence > processed);
-    this.args.contacts(frame.fleet);
+    this.pending = this.pending.filter(input => input.sequence > processed);
     this.self = self;
     this.tick = tick;
     this.tickNumber = Number(tick);
     this.seed = BigInt(frame.seed);
     this.current = frame;
-    this.steps = [self.hull];
-    this.helms = [];
     this.captains = new Map(frame.captains.map(c => [c.ship, c]));
     this.indexed.clear();
-    if (displayed) {
-      const raw = this.raw(at, this.rawPose);
-      this.error = { at, x: displayed.x - raw.x, z: displayed.z - raw.z,
-        heading: turnBetween(raw.heading, displayed.heading),
-        vx: displayed.vx - raw.vx, vz: displayed.vz - raw.vz, yaw: displayed.yaw - raw.yaw };
+    this.fresh = true;
+    this.arrived = at;
+  }
+
+  // Starts the steps again from the newest image.
+  rebase() {
+    this.args.contacts(this.current.fleet);
+    this.base = this.tickNumber;
+    this.steps = [this.self.hull];
+    this.helms = [];
+    this.fresh = false;
+    this.stale = null;
+  }
+
+  // Moves the clock to `at` and takes the newest image, if one came since the last frame.
+  advance(at) {
+    const clock = this.clock, lead = this.lead.ticks(at);
+    let set = !clock || at - clock.at > replayLimit * tickMs;
+    if (!set) {
+      const gap = at - clock.at;
+      clock.run(at, lead);
+      if (!this.fresh) return;
+      // An on-time image arrives when the clock is `ahead` of its tick. One that arrives with
+      // the clock closer than that came sooner than any before it: the clock was set from a
+      // later one and is that much behind.
+      const since = Math.max(0, at - this.arrived) * clock.rate / tickMs;
+      const behind = Math.max(0, clock.ahead - (clock.own - since - this.tickNumber));
+      const past = clock.own + behind - this.tickNumber;
+      if (past < since) set = true;
+      else if (past > replayLimit) {
+        this.stale ??= this.arrived;
+        set = at - this.stale > staleMs;
+      } else {
+        const shown = gap <= easeLimitMs ? this.displayed(this.shown) : null;
+        if (behind > .25) clock.own += behind;
+        this.rebase();
+        if (shown) {
+          const raw = this.raw(this.rawPose);
+          this.error = { at: clock.at, x: shown.x - raw.x, z: shown.z - raw.z,
+            heading: turnBetween(raw.heading, shown.heading),
+            vx: shown.vx - raw.vx, vz: shown.vz - raw.vz, yaw: shown.yaw - raw.yaw };
+        } else this.error = null;
+      }
     }
+    if (set) {
+      // The clock starts, or lost more time than a frame may make up, or is out of the world's
+      // reach: place it `lead` ahead of the newest image, plus the time since that came.
+      const age = Math.max(0, at - this.arrived) / tickMs;
+      this.clock = new Clock(this.tickNumber + Math.min(lead + age, replayLimit), at, lead);
+      this.rebase();
+      this.error = null;
+    }
+  }
+
+  // A read with a time is a frame and moves the clock. One without reads the last frame, and
+  // moves the clock itself only when no frame has (a page that is not rendering).
+  settle(at, now = at ?? performance.now()) {
+    if (at !== undefined || !this.clock || now - this.clock.at > easeLimitMs) this.advance(now);
   }
 
   // Steps before the input's tick keep their poses; later ones are replayed.
   replayFrom(tick) {
-    const keep = Math.max(0, Number(tick - this.tick));
+    const keep = Math.max(0, Number(tick) - this.base);
     if (this.steps.length > keep + 1) this.steps.length = keep + 1;
     if (this.helms.length > keep) this.helms.length = keep;
   }
 
-  // The world tick a command stamped now aims at: the tick the own ship is drawn in.
+  // The world tick a command stamped now aims at: the tick the own ship is drawn in, or
+  // later by what the clock is still short of the lead.
   stamp(sequence, at = performance.now()) {
     if (!this.current) throw new Error('Waiting for a harbour snapshot');
-    const clock = this.clock, own = Math.floor(clock.ownAt(at));
-    this.stamps.set(BigInt(sequence), { tick: own, phase: clock.phaseAt(at) });
-    return clock.origin + BigInt(own);
+    this.settle(undefined, at);
+    const clock = this.clock, own = clock.read(at);
+    const tick = Math.floor(own) + Math.ceil(Math.max(0, this.lead.ticks(at) - clock.ahead - .5));
+    this.stamps.set(BigInt(sequence), { lead: clock.ahead + tick - own });
+    return BigInt(tick);
   }
 
   // Predicts a helm from now and returns the tick its command must carry.
@@ -246,34 +323,41 @@ export class Prediction {
     return this.self.berth == null ? helm : { ...helm, anchored: true };
   }
 
-  raw(at, out) {
-    const delta = this.clock.ownAt(at) - this.clock.latest;
-    const n = Math.floor(delta), steps = this.steps;
+  // The predicted pose at the clock's time.
+  raw(out) {
+    const clock = this.clock, steps = this.steps, helms = this.helms;
+    const delta = clock.own - this.base, n = Math.floor(delta);
     while (steps.length <= n + 1) {
-      const i = steps.length - 1, tick = this.tick + BigInt(i);
-      const helm = this.helms[i] = this.controls(steps[i], tick);
+      const i = steps.length - 1, tick = BigInt(this.base + i);
+      const helm = helms[i] = this.controls(steps[i], tick);
       steps.push(this.args.step(this.seed, tick, steps[i], helm));
     }
     const a = steps[n], b = steps[n + 1], fraction = delta - n;
-    const turn = turnBetween(a.heading, b.heading);
-    const rate = delta >= 30 ? 0 : this.clock.ownRate / tickMs;
+    const turn = turnBetween(a.heading, b.heading), rate = clock.rate / tickMs;
     out.x = a.x + (b.x - a.x) * fraction;
     out.z = a.z + (b.z - a.z) * fraction;
     out.heading = a.heading + turn * fraction;
     out.vx = (b.x - a.x) * rate;
     out.vz = (b.z - a.z) * rate;
     out.yaw = turn * rate;
-    out.step = n;
-    out.helm = this.helms[n];
+    out.tick = this.base + n;
+    out.helm = helms[n];
+    // With the world silent nothing rebases the steps, so the oldest are dropped.
+    if (n > replayLimit + historyTicks) {
+      const cut = n - historyTicks;
+      steps.splice(0, cut);
+      helms.splice(0, cut);
+      this.base += cut;
+    }
     return out;
   }
 
-  displayed(at, out) {
-    const pose = this.raw(at, out), error = this.error;
+  displayed(out) {
+    const pose = this.raw(out), error = this.error;
     if (!error) return pose;
     // Critically damp the difference, preserving position AND velocity when
     // several corrections arrive during the same recovery.
-    const elapsed = Math.max(0, at - error.at), k = 1 / 90, decay = Math.exp(-k * elapsed);
+    const elapsed = Math.max(0, this.clock.at - error.at), k = 1 / 90, decay = Math.exp(-k * elapsed);
     let c = error.vx + k * error.x, offset = error.x + c * elapsed;
     pose.x += offset * decay;
     pose.vx += (c - k * offset) * decay;
@@ -373,11 +457,11 @@ export class Prediction {
   }
 
   // A timed read (`reuse`) rewrites one frame object and one object per ship id in place.
-  frame(at = performance.now(), sample, reuse = false) {
+  frame(at, sample, reuse = false) {
     const frame = this.current;
     if (!frame) return null;
-    const own = this.displayed(at, this.shown);
-    const tick = this.tickNumber + own.step;
+    this.settle(at);
+    const own = this.displayed(this.shown), tick = own.tick;
     if (tick !== this.windTick) {
       this.wind = value(this.compute.sailing.weather(this.seed, BigInt(tick), limits));
       this.windTick = tick;

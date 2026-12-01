@@ -612,7 +612,8 @@ export function createHarbourView(canvas, opts = {}) {
   function render(now) {
     raf = requestAnimationFrame(render);
     const t0 = performance.now();
-    const dt = Math.max(0, (now - last) / 1000);
+    // A long frame or a hidden tab moves the camera and controls by at most 100 ms.
+    const dt = clamp((now - last) / 1000, 0, .1);
     last = now;
     const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr);
     const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
