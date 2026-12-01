@@ -1,9 +1,10 @@
-"""Check the settings panel in real Chromium against a local harbour: layout at phone, tablet
-and desktop widths, Esc and M, each music choice, Auto handing music back to the scene, and
-volume and graphics quality applying at once and surviving a reload; and the minimap: clear of
-every other control at each width (touch on for phone and tablet), oriented like the camera,
-naming ships on hover and tap, N and its Settings switches persisting, and its frame cost; and the
-hotbar: every button on screen, uncovered, unclipped, at least 44 px tall and answering a tap at 320, 360 and 390 px."""
+"""Check the settings panel in real Chromium against a running Fleet origin (ocean, harbour and
+edge, so a ship joins): layout at phone, tablet and desktop widths, Esc and M, each music
+choice, Auto handing music back to the scene, and volume and graphics quality applying at once
+and surviving a reload; and the minimap: clear of every other control at each width (touch on
+for phone and tablet), oriented like the camera, naming ships on hover and tap, N and its
+Settings switches persisting, and its frame cost; and the hotbar: every button on screen,
+uncovered, unclipped, at least 44 px tall and answering a tap at 320, 360 and 390 px."""
 import argparse
 import json
 import sys
@@ -14,7 +15,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 from browser import Chrome, start
-from room_browser import closed_port
 
 # The minimap's half-width in metres (web/game/minimap.js SPAN).
 SPAN = 80
@@ -220,13 +220,6 @@ def check(args):
     with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
         path = Path(scratch)
         origin = args.origin
-        if origin is None:
-            # The settings page needs no ocean or SFU; both peers are closed ports.
-            port = stack.enter_context(start([args.harbour, "0", f"127.0.0.1:{closed_port()}",
-                                              f"127.0.0.1:{closed_port()}"],
-                                             args.evidence / "harbour.log",
-                                             r"^LISTEN 127\.0\.0\.1:(\d+)$"))
-            origin = f"http://localhost:{port}"
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                            r"started successfully on port (\d+)"))
         chrome = Chrome(driver, args, path, path / "profile", netlog=False)
@@ -470,9 +463,7 @@ def check_minimap(chrome, origin, shots):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--harbour")
-    source.add_argument("--origin")
+    p.add_argument("--origin", required=True)
     p.add_argument("--evidence", type=Path, required=True)
     p.add_argument("--chromedriver", default="chromedriver")
     p.add_argument("--chrome")
