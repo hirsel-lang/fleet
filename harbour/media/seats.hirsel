@@ -634,6 +634,11 @@ pub fn serve(take service: Service) waits {
                 fresh = now + 5000000000
             }
         }
+        // A stale image seats nobody and must not set the wake: a deadline already past would
+        // spin this task until the next call.
+        if now >= fresh {
+            ocean = None
+        }
         let mut i = list.len(seats)
         while i > 0 {
             i -= 1
