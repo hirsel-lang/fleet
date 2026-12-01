@@ -609,6 +609,11 @@ export function createHarbourView(canvas, opts = {}) {
   let raf = 0, last = performance.now(), disposed = false;
   const onFrame = opts.onFrame;
 
+  // The canvas's CSS size, kept by an observer: reading clientWidth in render() would force a
+  // layout of the whole page (HUD included) every frame.
+  let cssW = canvas.clientWidth, cssH = canvas.clientHeight;
+  const sized = new ResizeObserver(([e]) => { cssW = e.contentRect.width; cssH = e.contentRect.height; });
+  sized.observe(canvas);
   function render(now) {
     raf = requestAnimationFrame(render);
     const t0 = performance.now();
@@ -616,7 +621,7 @@ export function createHarbourView(canvas, opts = {}) {
     const dt = clamp((now - last) / 1000, 0, .1);
     last = now;
     const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr);
-    const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
+    const W = Math.round(cssW * dpr), H = Math.round(cssH * dpr);
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
     const ov = controls.overlay;
     if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
@@ -803,7 +808,7 @@ export function createHarbourView(canvas, opts = {}) {
     const W = controls.overlay.width, H = controls.overlay.height;
     octx.clearRect(0, 0, W, H);
     if (F.mode !== 'helm') return;
-    octx.font = `600 ${Math.round(12.5 * dpr)}px system-ui, sans-serif`;
+    octx.font = `700 ${Math.round(12.5 * dpr)}px system-ui, sans-serif`;
     octx.textAlign = 'center';
     octx.textBaseline = 'middle';
     // Nearest ships claim their spot first; farther tags climb above any overlap.
@@ -821,12 +826,12 @@ export function createHarbourView(canvas, opts = {}) {
     for (const [, st, x, y] of items) {
       const s = st.data;
       const lines = [];
-      lines.push([`${s.isAgent ? '◆ ' : ''}${s.owner ?? s.id}${s.isAgent ? ' · agent' : ''}`, '#F4FBFF']);
+      lines.push([`${s.owner ?? s.id}${s.isAgent ? ' · agent' : ''}`, '#2A2440']);
       const e = sails.get(st.id);
-      if (e?.stale) lines.push([`◐ stale · ${Math.round((e.ageMs + now - e.ageAt) / 1000)} s`, '#FFCF7A']);
-      if (s.moored) lines.push(['⚓ moored', '#CFE3FF']);
-      else if (s.anchored) lines.push(['⚓ anchored', '#CFE3FF']);
-      const bw = Math.max(...lines.map(([t]) => octx.measureText(t).width)) + 14 * dpr;
+      if (e?.stale) lines.push([`stale · ${Math.round((e.ageMs + now - e.ageAt) / 1000)} s`, '#B7741A']);
+      if (s.moored) lines.push(['moored', '#5E5772']);
+      else if (s.anchored) lines.push(['at anchor', '#5E5772']);
+      const bw = Math.max(...lines.map(([t]) => octx.measureText(t).width)) + 16 * dpr;
       const bh = lines.length * 21 * dpr;
       let top = y - bh / 2;
       for (let guard = 0; guard < 12; guard++) {
@@ -837,10 +842,10 @@ export function createHarbourView(canvas, opts = {}) {
       placed.push([x - bw / 2, top, bw, bh]);
       let yy = top + 10.5 * dpr;
       for (const [text, color] of lines) {
-        const w = octx.measureText(text).width + 14 * dpr, h = 19 * dpr;
-        octx.fillStyle = 'rgba(14,22,48,0.74)';
+        const w = octx.measureText(text).width + 16 * dpr, h = 19 * dpr;
+        octx.fillStyle = 'rgba(252,246,234,0.9)';
         octx.beginPath();
-        octx.roundRect(x - w / 2, yy - h / 2, w, h, 8 * dpr);
+        octx.roundRect(x - w / 2, yy - h / 2, w, h, 9.5 * dpr);
         octx.fill();
         octx.fillStyle = color;
         octx.fillText(text, x, yy + 0.5 * dpr);
@@ -883,6 +888,7 @@ export function createHarbourView(canvas, opts = {}) {
       if (disposed) return;
       disposed = true;
       cancelAnimationFrame(raf);
+      sized.disconnect();
       controls.dispose();
       settings.dispose();
       minimap.dispose();

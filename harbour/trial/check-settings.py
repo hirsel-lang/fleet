@@ -3,7 +3,7 @@ and desktop widths, Esc and M, each music choice, Auto handing music back to the
 volume and graphics quality applying at once and surviving a reload; and the minimap: clear of
 every other control at each width (touch on for phone and tablet), oriented like the camera,
 naming ships on hover and tap, N and its Settings switches persisting, and its frame cost; and the
-touch bar: every control on screen, unclipped and at least 44 px tall at 320, 360 and 390 px."""
+hotbar: every button on screen, uncovered, unclipped, at least 44 px tall and answering a tap at 320, 360 and 390 px."""
 import argparse
 import json
 import sys
@@ -41,10 +41,10 @@ LAYOUT = """
       .filter(([, h]) => h);
     const box = el => el.getBoundingClientRect();
     const meet = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-    // The phone bottom sheet is modal (a backdrop covers the scene), so it may cover the touch bar.
+    // The phone bottom sheet is modal (a backdrop covers the scene), so it may cover the hotbar.
     const modal = !panel.hidden && getComputedStyle(panel).position === 'fixed';
-    const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-touch, .hv-note')]
-      .filter(el => !mine(el) && visible(el) && !(modal && el.closest('.hv-touch')));
+    const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-hotbar, .hv-note')]
+      .filter(el => !mine(el) && visible(el) && !(modal && el.closest('.hv-hotbar')));
     const front = panel.hidden ? [root.querySelector('.fs-gear')] : [panel];
     const meets = list => list.filter(o => front.some(f => meet(box(f), box(o))))
       .map(o => o.tagName + '#' + o.id + '.' + o.className);
@@ -74,28 +74,40 @@ SCENE = """
 """
 
 
-# Phone widths the touch bar must fit at.
+# Phone widths the hotbar must fit at.
 PHONES = [320, 360, 390]
 
-# Every touch-bar control (the bar, its label, the trim slider and both buttons) lies inside the
-# viewport, shows its whole text, and is at least 44 px tall; the page has no sideways scroll.
+# Every hotbar button a finger can see lies inside the viewport, is the topmost element at its
+# centre (nothing covers it), shows its whole label, and is at least 44 px tall; the page has no
+# sideways scroll. Returns the centre of the main action so the check can tap it for real.
 TOUCH_FIT = """
-    const bar = document.querySelector('.hv-touch:not([hidden])');
+    const bar = document.querySelector('.hv-hotbar');
     if (!bar) return { bar: false };
-    const parts = [bar, ...bar.querySelectorAll('label, input, button')];
-    const name = el => el.tagName + (el.textContent ? ' ' + el.textContent : '');
-    const out = parts.map(el => { const r = el.getBoundingClientRect(); return { el: name(el),
-      rect: [r.left, r.top, r.right, r.bottom].map(Math.round),
-      inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
-      clipped: el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth,
-      short: el !== bar && el.tagName !== 'LABEL' && r.height < 44 }; });
-    return { bar: true, bad: out.filter(o => !o.inside || o.clipped || o.short),
-      rect: out[0].rect, scroll: document.documentElement.scrollWidth > innerWidth };
+    const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const buttons = [...bar.querySelectorAll('button')].filter(el => visible(el) && !el.closest('.hb-narrow'));
+    const name = el => el.getAttribute('aria-label') || el.textContent.trim();
+    const out = buttons.map(el => { const r = el.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const label = el.querySelector('.hb-label');
+      return { el: name(el), rect: [r.left, r.top, r.right, r.bottom].map(Math.round),
+        inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+        covered: !(top === el || el.contains(top)),
+        // A screen-reader-only label is a 1 px box; only a label drawn at size can be cut off.
+        clipped: !!label && visible(label) && label.clientWidth > 1 && label.scrollWidth > label.clientWidth + 1,
+        short: r.height < 44 }; });
+    const main = bar.querySelector('[data-slot="anchor"]');
+    const m = main && visible(main) ? main.getBoundingClientRect() : null;
+    const r = bar.getBoundingClientRect();
+    return { bar: true, count: out.length, bad: out.filter(o => !o.inside || o.covered || o.clipped || o.short),
+      rect: [r.left, r.top, r.right, r.bottom].map(Math.round), scroll: document.documentElement.scrollWidth > innerWidth,
+      main: m && [m.left + m.width / 2, m.top + m.height / 2],
+      state: bar.querySelector('.hb-state')?.dataset.state };
 """
 
 
 # The minimap is shown, inside the viewport, topmost at its centre, and meets no other visible
-# control, the touch bar, the status note, the name bar of the focus view or the captain's log.
+# control, the hotbar, the status note, the name bar of the focus view or the captain's log.
 MAP_LAYOUT = """
     const root = document.querySelector('.mm-root');
     const chart = root.querySelector('.mm-chart');
@@ -105,12 +117,11 @@ MAP_LAYOUT = """
     const meet = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
     const r = box(chart);
     const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-touch, .hv-note, .hv-bar, .fs-gear')]
+    const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-hotbar, .hv-note, .fs-gear')]
       .filter(el => !root.contains(el) && visible(el));
     return { shown: visible(chart), covered: top === chart ? null : (top ? top.tagName + '.' + top.className : 'none'),
       clash: others.filter(o => meet(r, box(o))).map(o => o.tagName + '#' + o.id + '.' + o.className),
       inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
-      touch: !!document.querySelector('.hv-touch:not([hidden])'),
       rect: [r.left, r.top, r.right, r.bottom].map(Math.round) };
 """
 
@@ -237,16 +248,15 @@ def check(args):
             chart = chrome.guest(MAP_LAYOUT)
             results["layout"][name] = {"closed": closed, "open": opened, "minimap": chart}
             assert chart["shown"] and chart["inside"] and not chart["covered"] and not chart["clash"], (name, chart)
-            assert chart["touch"] == mobile, (name, chart)
             for state in (closed, opened):
                 assert not state["page_clash"] and not state["covered"] and not state["clash"] and not state["scroll"], (name, state)
             assert opened["open"] and not closed["open"]
             print(f"{name} {width}px: gear {closed['rect']}, panel {opened['rect']}, nothing covered."
                   + (f" Gear meets the start flow's entry panel: {closed['page_clash']}" if closed["page_clash"] else "")
-                  + f" Minimap {chart['rect']} clear{' of the touch bar' if mobile else ''}.",
+                  + f" Minimap {chart['rect']} clear{' of the hotbar' if mobile else ''}.",
                   flush=True)
 
-        # 1b. The touch bar fits whole at each phone width, and the minimap still clears it.
+        # 1b. The hotbar fits whole and answers a finger at each phone width, and the minimap still clears it.
         for width in PHONES:
             metrics(chrome, width, 780, 2, True)
             chrome.go(origin + "/")
@@ -256,9 +266,18 @@ def check(args):
             chart = chrome.guest(MAP_LAYOUT)
             chrome.screenshot(shots / f"touch-{width}.png")
             results["layout"][f"touch-{width}"] = {"bar": fit, "minimap": chart}
-            assert fit["bar"] and not fit["bad"] and not fit["scroll"], (width, fit)
+            assert fit["bar"] and fit["main"] and not fit["bad"] and not fit["scroll"], (width, fit)
             assert chart["shown"] and chart["inside"] and not chart["clash"], (width, chart)
-            print(f"Touch bar {width}px: {fit['rect']}, every control on screen, whole and 44 px tall;"
+            # A finger tap on the main action drops or weighs the anchor, and a second tap undoes it.
+            before = fit["state"]
+            for _ in range(2):
+                point(chrome, *fit["main"], True)
+                after = chrome.wait_js(f"(() => {{ const s = document.querySelector('.hb-state').dataset.state;"
+                                       f" return s !== {json.dumps(before)} && s; }})()")
+                assert (before == "anchored") != (after == "anchored"), (width, before, after)
+                before = after
+            print(f"Hotbar {width}px: {fit['rect']}, {fit['count']} buttons on screen, uncovered, whole and"
+                  f" 44 px tall; a tap on the main action toggled the anchor twice;"
                   f" minimap {chart['rect']} clear of it.", flush=True)
 
         # 2. Esc opens and closes; M mutes from the helm.
@@ -325,7 +344,9 @@ def check(args):
             await new Promise(r => setTimeout(r, 400));
         """)
         applied = chrome.wait_js("""(() => { const g = __fleetAudio.gains();
-            return Math.abs(g.music - 0.25) < 0.01 && Math.abs(g.effects - 0.6) < 0.01 && {
+            // The canvas resizes on the next frame, which software GL at 2560 px can take a while to draw.
+            return Math.abs(g.music - 0.25) < 0.01 && Math.abs(g.effects - 0.6) < 0.01
+              && document.querySelector('canvas').width === 1280 && {
               gains: { music: g.music, effects: g.effects }, canvas: document.querySelector('canvas').width,
               quality: __fleetSettings.quality }; })()""")
         assert high == 2560 and applied["canvas"] == 1280 and applied["quality"] == "low", (high, applied)
@@ -363,7 +384,6 @@ def check_minimap(chrome, origin, shots):
         chrome.guest(MAP_SCENE)
         chart = chrome.guest(MAP_LAYOUT)
         assert chart["shown"] and chart["inside"] and not chart["covered"] and not chart["clash"], (name, chart)
-        assert chart["touch"] == mobile, (name, chart)
         names = {"Bram": named(chrome, 70, 0, SPAN, mobile), "Tove": named(chrome, 0, -70, SPAN, mobile),
                  "Marlinspike": named(chrome, 0, 0, SPAN, mobile)}
         assert names == {"Bram": "Bram", "Tove": "Tove", "Marlinspike": "Marlinspike (you)"}, (name, names)

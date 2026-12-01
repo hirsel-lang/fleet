@@ -43,7 +43,6 @@ Fleet project owner. No license is stated for them here.
 - `sfx-ocean-bed.mp3`: sound effect supplied by the Fleet project owner
 - `sfx-wind-loop.mp3`: sound effect supplied by the Fleet project owner
 - `sfx-sail-flap.mp3`: sound effect supplied by the Fleet project owner
-- `sfx-hull-creak.mp3`: sound effect supplied by the Fleet project owner
 - `sfx-ship-bell.mp3`: sound effect supplied by the Fleet project owner
 - `sfx-ship-horn.mp3`: sound effect supplied by the Fleet project owner
 - `sfx-ui-click.mp3`: sound effect supplied by the Fleet project owner

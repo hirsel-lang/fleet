@@ -1,19 +1,21 @@
 // Helm input (keyboard, gamepad, hotbar), camera drag, and the focus-mode sail view.
 // Everything leaves as intents through `emit`; nothing here talks to the network.
 import { createHotbar } from './hotbar.js';
+import { icon } from './icons.js';
 
 // One table for every key the helm owns. The hotbar's slots (in order, also on 1–9), the
-// Settings key list and the canvas label all read it. `helm` slots do nothing at anchor or moored.
+// Settings key list and the canvas label all read it. `helm` slots do nothing at anchor or moored;
+// `group` places a slot in the hotbar (paired steer and trim, the main action, the quiet tools).
 export const BINDINGS = [
-  { id: 'port', label: 'Port', icon: '⟲', codes: ['KeyA', 'ArrowLeft'], does: 'Steer to port', slot: true, hold: true, helm: true },
-  { id: 'stbd', label: 'Stbd', icon: '⟳', codes: ['KeyD', 'ArrowRight'], does: 'Steer to starboard', slot: true, hold: true, helm: true },
-  { id: 'ease', label: 'Ease', icon: '▼', codes: ['KeyS', 'ArrowDown'], does: 'Ease the sail (double tap: auto trim)', slot: true, hold: true, helm: true, meter: true },
-  { id: 'haul', label: 'Haul', icon: '▲', codes: ['KeyW', 'ArrowUp'], does: 'Haul in the sail (double tap: auto trim)', slot: true, hold: true, helm: true },
-  { id: 'anchor', label: 'Anchor', icon: '⚓', codes: ['Space'], does: 'Drop or weigh anchor', slot: true, gap: true },
-  { id: 'moor', label: 'Moor', icon: '⛯', codes: ['KeyF'], does: 'Moor at a lighthouse ring, or cast off', slot: true, wide: true },
-  { id: 'desk', label: 'Desk', icon: '▣', codes: ['Enter', 'NumpadEnter'], does: 'Open your desktop', slot: true },
-  { id: 'glass', label: 'Glass', icon: '🔭', codes: ['KeyZ'], does: 'Spyglass', slot: true, wide: true },
-  { id: 'horn', label: 'Horn', icon: '📯', codes: ['KeyH'], does: 'Sound the horn', slot: true, wide: true },
+  { id: 'port', label: 'Port', group: 'steer', codes: ['KeyA', 'ArrowLeft'], does: 'Steer to port', slot: true, hold: true, helm: true },
+  { id: 'stbd', label: 'Stbd', group: 'steer', codes: ['KeyD', 'ArrowRight'], does: 'Steer to starboard', slot: true, hold: true, helm: true },
+  { id: 'ease', label: 'Ease', group: 'trim', codes: ['KeyS', 'ArrowDown'], does: 'Ease the sail (double tap: auto trim)', slot: true, hold: true, helm: true },
+  { id: 'haul', label: 'Haul', group: 'trim', codes: ['KeyW', 'ArrowUp'], does: 'Haul in the sail (double tap: auto trim)', slot: true, hold: true, helm: true },
+  { id: 'anchor', label: 'Anchor', group: 'main', codes: ['Space'], does: 'Drop or weigh anchor', slot: true },
+  { id: 'moor', label: 'Moor', group: 'tool', codes: ['KeyF'], does: 'Moor at a lighthouse ring, or cast off', slot: true },
+  { id: 'desk', label: 'Desk', group: 'tool', codes: ['Enter', 'NumpadEnter'], does: 'Open your desktop', slot: true },
+  { id: 'glass', label: 'Spyglass', group: 'tool', codes: ['KeyZ'], does: 'Spyglass', slot: true },
+  { id: 'horn', label: 'Horn', group: 'tool', codes: ['KeyH'], does: 'Sound the horn', slot: true },
   { id: 'slots', text: '1 – 9', codes: [], does: 'The hotbar slots in order' },
   { id: 'return', text: '⇧ ⇧ / hold Esc', codes: [], does: 'Back to the ship from a desktop' },
   { id: 'mute', codes: ['KeyM'], does: 'Mute' },
@@ -71,7 +73,6 @@ function el(tag, attrs = {}, children = []) {
   for (const [k, v] of Object.entries(attrs)) {
     if (k === 'class') e.className = v;
     else if (k === 'text') e.textContent = v;
-    else if (k === 'html') e.innerHTML = v;
     else e.setAttribute(k, v);
   }
   for (const c of children) e.append(c);
@@ -97,7 +98,8 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   const hotbar = createHotbar({ root: hud, bindings: SLOTS, hint: keyHint, press: (id, down, how) => slotPress(id, down, how) });
 
   // Desktop row: Return to ship │ sticky modifiers │ key palette │ on-screen keyboard │ input.
-  const returnBtn = el('button', { class: 'hv-btn hb-return', type: 'button', html: '⎈ Return to ship<kbd>⇧⇧ / hold Esc</kbd>' });
+  const returnBtn = el('button', { class: 'hv-btn hb-return', type: 'button' },
+    [icon('wheel'), el('span', { text: 'Return to ship' }), el('kbd', { text: '⇧⇧ / hold Esc' })]);
   const modBtns = new Map();
   const modGroup = el('span', { class: 'hb-group', role: 'group', 'aria-label': 'Sticky modifiers' });
   for (const [label, code] of MODS) {
@@ -112,7 +114,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     palBtns.push([b, code, key]);
     palGroup.append(b);
   }
-  const typeBtn = el('button', { class: 'hv-btn hv-key', type: 'button', text: '⌨', 'aria-label': 'Open the on-screen keyboard', title: 'Keyboard' });
+  const typeBtn = el('button', { class: 'hv-btn hv-key', type: 'button', 'aria-label': 'Open the on-screen keyboard', title: 'Keyboard' }, [icon('keyboard')]);
   const typer = el('textarea', { class: 'hb-type', 'aria-label': 'Type into the desktop', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
   // The page puts who holds the desktop's input, and the owner's grant/take-back buttons, here.
   const extra = el('span', { class: 'hv-extra' });
@@ -303,7 +305,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     stage.classList.toggle('stale', !!info.stale);
     hotbar.desk({
       who: info.isSelf ? 'Your desktop' : `Desktop of ${info.owner}`,
-      live: info.stale ? `◐ Stale frame · ${Math.round(info.ageMs / 1000)} s old` : src ? '● Live' : '○ No desktop',
+      live: info.stale ? `Stale frame · ${Math.round(info.ageMs / 1000)} s old` : src ? 'Live' : 'No desktop',
       stale: !!info.stale,
     });
   }
@@ -333,7 +335,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     const b = slotOf.get(c);
     if (!b) return;
     // Enter and Space on a focused button or summary operate that control.
-    if ((c === 'Enter' || c === 'Space') && e.target?.closest?.('button, summary')) return;
+    if ((c === 'Enter' || c === 'NumpadEnter' || c === 'Space') && e.target?.closest?.('button, summary')) return;
     e.preventDefault();
     if (b.hold) {
       // No helm during the camera's move into a desktop: the keyup would land after the focus.

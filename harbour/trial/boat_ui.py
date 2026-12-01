@@ -813,7 +813,7 @@ return out;
 HUD_CLEAR = """
 const rect = e => { const r = e.getBoundingClientRect(); return r.width && r.height ? r : null; };
 const hit = (a, b) => a && b && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-const hud = ['.fs-gear', '.mm-root', '.hv-touch'].map(s => [s, document.querySelector(s)]).filter(([, e]) => e && !e.closest('[hidden]'));
+const hud = ['.fs-gear', '.mm-root', '.hv-hotbar'].map(s => [s, document.querySelector(s)]).filter(([, e]) => e && !e.closest('[hidden]'));
 const problems = [];
 for (const css of arguments[0]) {
   const e = document.querySelector(css);
@@ -1005,7 +1005,7 @@ def ocean(suite):
         B.wait(f"document.querySelector('#nearby-list button[data-ship=\"{ship}\"]')", "Marlow in Desktops nearby")
         B.click(f"#nearby-list button[data-ship='{ship}']")
         B.wait(visible(".hv-focus") + " && " + text(".hv-chip") + ".startsWith('View only')", "view-only focus")
-        assert "Desktop of Marlow" in B.js("return document.querySelector('.hv-captain').textContent")
+        assert "Desktop of Marlow" in B.js("return document.querySelector('.hb-who').textContent")
         first = B.wait(SCREEN_SAMPLE + "?.w > 0 && " + SCREEN_SAMPLE, "visitor screen")
         B.wait(f"{SCREEN_SAMPLE}.hash !== {first['hash']}", "changing pixels")
         before = len(s.state()["inputs"])
@@ -1041,7 +1041,7 @@ def ocean(suite):
         mark = len(s.state()["inputs"])
         B.keys(("keyDown", "x"))
         time.sleep(.4)
-        B.tap(".hv-helm")
+        B.tap(".hb-return")
         time.sleep(.8)
         B.release()
         after = s.state()["inputs"][mark:]
@@ -1074,7 +1074,7 @@ def ocean(suite):
         edge = B.wait(f"(() => {{ const s = {SCREEN_SAMPLE}; return s && Math.abs(s.edge[0] - {want[0]}) + Math.abs(s.edge[1] - {want[1]}) + Math.abs(s.edge[2] - {want[2]}) < 60 && s.edge; }})()",
                       "screen shows the new generation", 10)
         assert not near(edge, stale, 20) or near(want, stale, 20), f"retired generation's texture still shown: {edge}"
-        assert "Desktop of Marlow" in B.js("return document.querySelector('.hv-captain').textContent")
+        assert "Desktop of Marlow" in B.js("return document.querySelector('.hb-who').textContent")
         mark = len(s.state()["inputs"])
         B.js("document.querySelector('.hv-screen').focus()")
         B.keys("k")
@@ -1228,11 +1228,11 @@ def ocean(suite):
         P.screenshot(s.evidence / "signed-in-360.png")
         P.tap("#focus-desktop")
         P.wait(visible(".hv-focus"), "phone focus")
-        problems = P.run("return (function () {" + HUD_CLEAR + "}).call(null, ['.hv-helm', '.hv-chip'])")
+        problems = P.run("return (function () {" + HUD_CLEAR + "}).call(null, ['.hb-return', '.hv-chip'])")
         assert not problems, problems
         time.sleep(.6)
         P.screenshot(s.evidence / "focus-360.png")
-        P.tap(".hv-helm")
+        P.tap(".hb-return")
         P.wait("!(" + visible(".hv-focus") + ")", "phone helm return")
     s.law("360px: CTA, queue/status, desk controls, sign-out and helm return reachable and clear of the HUD",
           "mock HTTP+Room", phone_layout)
@@ -1242,9 +1242,9 @@ def ocean(suite):
         assert not problems, problems
         A.click("#focus-desktop")
         A.wait(visible(".hv-focus"), "focus")
-        problems = A.run("return (function () {" + HUD_CLEAR + "}).call(null, ['.hv-helm', '.hv-chip'])")
+        problems = A.run("return (function () {" + HUD_CLEAR + "}).call(null, ['.hb-return', '.hv-chip'])")
         assert not problems, problems
-        A.click(".hv-helm")
+        A.click(".hb-return")
     s.law("desktop: signed-in controls and focus bar reachable and clear of the HUD", "mock HTTP", desktop_layout)
 
     def disconnect():

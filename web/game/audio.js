@@ -2,8 +2,7 @@
 // Nothing is created or fetched until the first click, key or touch.
 //
 // view(frame)       renderer frame: tack/gybe detection and the moored music state
-// authority(frame)  authoritative session snapshot: wind gain from hull speed, berth bell,
-//                   hull creak on hard helm turns
+// authority(frame)  authoritative session snapshot: wind gain from hull speed, berth bell
 // controls          mute, levels and the music choice, driven by the settings panel
 //
 // window.__fleetAudio exposes the graph's gain values and one-shot counts for checks.
@@ -19,15 +18,13 @@ export const TRACKS = [
 ];
 const CYCLE = ['sail', 'crew', 'dusk', 'sea'];
 const LOOPS = { ocean: 'sfx-ocean-bed.mp3', wind: 'sfx-wind-loop.mp3' };
-const SHOTS = { flap: 'sfx-sail-flap.mp3', creak: 'sfx-hull-creak.mp3', bell: 'sfx-ship-bell.mp3', horn: 'sfx-ship-horn.mp3', click: 'sfx-ui-click.mp3' };
+const SHOTS = { flap: 'sfx-sail-flap.mp3', bell: 'sfx-ship-bell.mp3', horn: 'sfx-ship-horn.mp3', click: 'sfx-ui-click.mp3' };
 const STORE = 'fleet.audio';
 const FADE_S = 2.5;
 const OCEAN_GAIN = 0.25;
 // Music files are mastered to -16 LUFS; 0.5 puts them near -22 LUFS, under the sea and effects.
 const DEFAULTS = { muted: false, music: 0.5, effects: 0.8, track: 'auto' };
 const TOP_SPEED = 10000; // mm/s, the sailing model's ceiling
-const HARD_TURN_SPEED = 1500; // mm/s, above this the helm turns at double rate
-const CREAK_GAP_MS = 6000;
 const FLAP_GAP_MS = 1500;
 
 function load() {
@@ -57,7 +54,7 @@ export function createAudio({ root }) {
   const counts = Object.fromEntries(Object.keys(SHOTS).map((k) => [k, 0]));
   let mood = 'sail', current = null, nextSail = 'sail';
   let speed = 0, wantMoored = false;
-  let lastBerth, lastSide = 0, lastFlap = -1e9, lastCreak = -1e9;
+  let lastBerth, lastSide = 0, lastFlap = -1e9;
 
   function applyLevels() {
     if (!ctx) return;
@@ -159,7 +156,7 @@ export function createAudio({ root }) {
     master.connect(ctx.destination);
     applyLevels();
     for (const key of Object.keys(MUSIC)) tracks[key] = track(key);
-    voice('flap', 0.7); voice('creak', 0.6); voice('bell', 0.9); voice('horn', 0.9); voice('click', 0.5);
+    voice('flap', 0.7); voice('bell', 0.9); voice('horn', 0.9); voice('click', 0.5);
     play(fixed() ? settings.track : sceneTrack());
     const all = { ...LOOPS, ...SHOTS };
     const decoded = await Promise.all(Object.entries(all).map(async ([k, name]) => [k, await decode(name).catch(() => null)]));
@@ -248,11 +245,6 @@ export function createAudio({ root }) {
     lastBerth = berth;
     wantMoored = berth != null;
     setMood(wantMoored);
-    const now = performance.now();
-    if (own.helm.turn && own.hull.speed >= HARD_TURN_SPEED && now - lastCreak >= CREAK_GAP_MS) {
-      lastCreak = now;
-      shot('creak');
-    }
   }
 
   const hook = {

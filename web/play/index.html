@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0E1630">
+<meta name="color-scheme" content="light"><meta name="theme-color" content="#FCF6EA">
 <title>Fleet · Ocean</title><link rel="stylesheet" href="./harbour.css"></head>
 <body>
 <main id="harbour">
@@ -9,27 +9,27 @@
 <section id="deck" class="deck" aria-label="Your ship">
   <div class="deck-top">
   <header class="deck-head">
-    <svg class="pennant" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2v20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6 3h13l-4 4.5 4 4.5H6z" fill="currentColor"/></svg>
+    <svg class="pennant" viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 21V3"/><path d="M5.5 4h12.5l-3.5 4.5 3.5 4.5H5.5"/></svg>
     <div class="who">
       <span id="captain" class="deck-name">Joining the ocean…</span>
       <span id="kind" class="deck-kind">Guest</span>
     </div>
     <button id="rename-open" class="icon" type="button" aria-expanded="false" aria-controls="rename" title="Rename your ship">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13 7l4 4"/></svg>
       <span class="sr-only">Rename your ship</span></button>
     <button id="desk-toggle" class="icon" type="button" aria-expanded="false" aria-controls="desk" title="Ship's desk">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
       <span class="sr-only">Ship's desk</span></button>
   </header>
   <p id="status" class="deck-status" role="status" aria-live="polite"></p>
   </div>
   <div id="notice" class="notice" role="alert" hidden><span id="notice-text"></span>
-    <button id="notice-close" class="icon small" type="button"><span aria-hidden="true">×</span><span class="sr-only">Dismiss</span></button></div>
+    <button id="notice-close" class="icon small" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/></svg><span class="sr-only">Dismiss</span></button></div>
 
   <form id="signin" class="cta" method="post" action="/auth/boat/start">
     <input type="hidden" name="csrf" id="signin-csrf" value="">
     <button id="signin-button" class="primary" type="submit">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15h18l-3 5H6z" fill="currentColor"/><path d="M11 3v10H5z" fill="currentColor"/><path d="M13 6l6 7h-6z" fill="currentColor" opacity=".7"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15.5h18l-3 4.5H6z"/><path d="M11 3.5v9H5.5z"/><path d="M13.5 6.5l5 6h-5z"/></svg>
       Sign in with boat</button>
     <span class="cta-note">Put your boat desktop on your sail.</span>
   </form>

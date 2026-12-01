@@ -99,7 +99,7 @@ decoded once into `AudioBuffer`s.
 
 | call | effect |
 |---|---|
-| `applyAuthority(sessionFrame)` | the authoritative session snapshot (`session.prediction.current`): wind gain follows own `hull.speed` (0 at anchor, 1 at 10 m/s), the bell rings when own `berth` becomes set, the hull creaks on hard turns (at most every 6 s) |
+| `applyAuthority(sessionFrame)` | the authoritative session snapshot (`session.prediction.current`): wind gain follows own `hull.speed` (0 at anchor, 1 at 10 m/s), the bell rings when own `berth` becomes set |
 
 `applyFrame` also drives the sail flap (heading crosses the wind) and the moored music state.
 `M` toggles mute and `H` sounds the horn (local only). HUD buttons click. Mute, Music,

@@ -11,6 +11,7 @@
 
 import { TRACKS } from './audio.js';
 import { BINDINGS, HELM_CODES, keyHint } from './controls.js';
+import { icon } from './icons.js';
 
 const STORE = 'fleet.graphics';
 export const QUALITIES = [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']];
@@ -52,16 +53,6 @@ function el(tag, attrs = {}, children = []) {
   for (const c of children) e.append(c);
   return e;
 }
-const SVG = 'http://www.w3.org/2000/svg';
-function gearIcon() {
-  const svg = document.createElementNS(SVG, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(SVG, 'path');
-  path.setAttribute('d', 'M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z');
-  svg.append(path);
-  return svg;
-}
 const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 
 export function createSettings({ root, audio, graphics, minimap, captain = () => null, blocked = () => false }) {
@@ -71,7 +62,7 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   const gear = el('button', {
     class: 'fs-gear', type: 'button', title: 'Settings (Esc)', 'aria-label': 'Settings',
     'aria-expanded': 'false', 'aria-controls': `${id}-panel`, 'aria-keyshortcuts': 'Escape',
-  }, [gearIcon()]);
+  }, [icon('gear')]);
 
   // ---- audio ----
   const mute = el('button', { class: 'fs-switch', type: 'button', role: 'switch', 'aria-keyshortcuts': 'M' });
@@ -113,7 +104,7 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   let keys = keyList();
 
   const title = el('h2', { id: `${id}-title`, text: 'Settings' });
-  const close = el('button', { class: 'fs-close', type: 'button', 'aria-label': 'Close settings', title: 'Close (Esc)', text: '✕' });
+  const close = el('button', { class: 'fs-close', type: 'button', 'aria-label': 'Close settings', title: 'Close (Esc)' }, [icon('close')]);
   const section = (name, children) => el('section', { 'aria-labelledby': `${id}-${name}` }, [
     el('h3', { id: `${id}-${name}`, text: name[0].toUpperCase() + name.slice(1) }), ...children]);
   const panel = el('div', {
@@ -211,8 +202,9 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
     open();
   }
   window.addEventListener('keydown', onKey);
-  // Keys pressed on the gear or inside the panel operate them, never the helm.
-  box.addEventListener('keydown', (e) => { if (HELM_CODES.has(e.code)) e.stopPropagation(); });
+  // Keys pressed on the gear or inside the panel operate them, never the helm; Esc still reaches
+  // onKey on window so it closes the panel from inside.
+  box.addEventListener('keydown', (e) => { if (HELM_CODES.has(e.code) && e.code !== 'Escape') e.stopPropagation(); });
   // A press outside closes the panel and stops there: it never also sets a course or presses a slot.
   function onOutside(e) {
     if (panel.hidden || (e.target !== box && box.contains(e.target))) return;
