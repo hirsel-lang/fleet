@@ -1,0 +1,281 @@
+// WebDriver async script, run by the two-captain session check on a fresh harbour-origin page.
+// Render-frame laws: what the main thread does inside a frame, and what the picture does across
+// a frame. The law owns the frame clock: requestAnimationFrame callbacks run only when `pump(now)`
+// is called, so two runs of the renderer see the same frame times.
+const { createHarbourView } = await import('/game/harbour.js');
+const { SailMedia } = await import('/net/media.js');
+const { createLabelLayout } = await import('/game/labels.js');
+const { WATER_VS } = await import('/game/shaders.js');
+const { waterMesh, waterLevels, drawWater } = await import('/game/water.js');
+const { program } = await import('/game/gl.js');
+
+const report = {};
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const frameMs = 1000 / 60;
+
+// ---- the frame clock ----
+let queued = [], nextId = 1, inFrame = false;
+const realRaf = window.requestAnimationFrame, realCancel = window.cancelAnimationFrame;
+window.requestAnimationFrame = cb => { const id = nextId++; queued.push({ id, cb }); return id; };
+window.cancelAnimationFrame = id => { queued = queued.filter(q => q.id !== id); };
+function pump(now) {
+  const run = queued; queued = [];
+  inFrame = true;
+  try { for (const q of run) q.cb(now); } finally { inFrame = false; }
+}
+
+// ---- call counters (main thread only) ----
+const calls = { canvas2d: 0, texStorage3D: 0, texImage3D: 0, texImage2D: 0, blit: 0, videoDraw: 0, videoUpload: 0 };
+const isVideo = s => s instanceof HTMLVideoElement || (typeof VideoFrame !== 'undefined' && s instanceof VideoFrame);
+for (const proto of [CanvasRenderingContext2D.prototype, globalThis.OffscreenCanvasRenderingContext2D?.prototype].filter(Boolean)) {
+  for (const name of Object.getOwnPropertyNames(proto)) {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    if (typeof d.value !== 'function' || name === 'constructor') continue;
+    proto[name] = function (...a) {
+      if (inFrame) calls.canvas2d++;
+      if (name === 'drawImage' && isVideo(a[0])) calls.videoDraw++;
+      return d.value.apply(this, a);
+    };
+  }
+}
+const G = WebGL2RenderingContext.prototype;
+for (const [name, count] of [['texStorage3D', a => calls.texStorage3D++], ['texImage3D', a => calls.texImage3D++],
+  ['texImage2D', a => calls.texImage2D++], ['blitFramebuffer', a => calls.blit++],
+  ['texSubImage3D', a => { if (isVideo(a.at(-1))) calls.videoUpload++; }]]) {
+  const f = G[name];
+  G[name] = function (...a) { count(a); return f.apply(this, a); };
+}
+const reset = () => { for (const k in calls) calls[k] = 0; };
+
+function stage(width = 640, height = 360) {
+  const hud = document.createElement('main');
+  hud.style.cssText = `position:fixed;left:0;top:0;width:${width}px;height:${height}px;margin:0;padding:0`;
+  const canvas = document.createElement('canvas');
+  canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
+  hud.append(canvas);
+  document.body.replaceChildren(hud);
+  return { hud, canvas };
+}
+const ship = (id, owner, x, z, heading, extra = {}) => ({ id, x, z, heading, heel: 0, trim: 0.5, anchored: false,
+  moored: false, isSelf: false, isAgent: false, owner, lod: 'mid', ...extra });
+
+const failed = {};
+async function law(name, body) {
+  try { await body(); } catch (e) { failed[name] = String(e?.message || e); }
+  finally { queued = []; document.body.replaceChildren(); }
+}
+try {
+  localStorage.removeItem('fleet.minimap');
+
+  // 1. No canvas-2D call inside a frame: the minimap and the name tags are drawn elsewhere.
+  //    Six ships about the harbour, one of them on a stale sail, the chart shown, 3 s of frames.
+  await law('canvas2d', async () => {
+    const { hud, canvas } = stage();
+    let t = 0;
+    const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
+      tick: t, timeOfDay: 0.2, wind: { dir: 2.2, speed: 6 }, ships: [
+        ship(1, 'Marlinspike', 30 + t * .002, -20, 0.4, { isSelf: true, lod: 'near' }),
+        ship(2, 'Bram', 40, 10 + t * .003, 1.9), ship(3, 'Tove', 20, 15, -2.4, { anchored: true }),
+        ship(4, 'Ines', 60 - t * .002, 0, 0.3, { isAgent: true }), ship(5, 'Odd', 10, 30, 2.8, { moored: true }),
+        ship(6, 'Pia', 45, 25, -1, { lod: 'far' })] }) });
+    const still = Object.assign(document.createElement('canvas'), { width: 480, height: 270 });
+    view.setSailSource(3, still, { stale: true, ageMs: 4000 });
+    for (let i = 0; i < 30; i++) { t += frameMs; pump(t); await sleep(4); }
+    reset();
+    for (let i = 0; i < 180; i++) { t += frameMs; pump(t); await sleep(4); }
+    report.canvas2dCallsInFrames = calls.canvas2d;
+    view.dispose();
+    if (calls.canvas2d !== 0) throw Error(`${calls.canvas2d} canvas-2D calls inside 180 frames`);
+  });
+
+  // 2. Two ships cross on screen and swap which is nearer: each name tag moves at most 4 px a
+  //    frame. The anchors move under 1 px a frame, so any larger step is the tag changing slot.
+  await law('labels', async () => {
+    const layout = createLabelLayout();
+    const last = new Map();
+    let worst = 0;
+    for (let i = 0; i <= 240; i++) {
+      const f = i / 240;
+      const items = [
+        { key: 'A', x: 300 + 200 * f, y: 200, w: 96, h: 21, depth: 50 + 20 * f },
+        { key: 'B', x: 500 - 200 * f, y: 200, w: 96, h: 21, depth: 70 - 20 * f },
+      ];
+      for (const p of layout.place(items, frameMs / 1000)) {
+        const prev = last.get(p.key);
+        if (prev) worst = Math.max(worst, Math.hypot(p.x - prev.x, p.top - prev.top));
+        last.set(p.key, p);
+      }
+    }
+    report.labelStepPx = +worst.toFixed(2);
+    if (worst > 4) throw Error(`a crossing name tag moved ${worst.toFixed(1)} px in one frame`);
+  });
+
+  // 3. Adding the 2nd..8th sail allocates no texture storage; each sail still reaches the GPU.
+  await law('sailAlloc', async () => {
+    const { hud, canvas } = stage();
+    let t = 0;
+    const fleet = [ship(1, 'Self', 0, 0, 0, { isSelf: true, lod: 'near' })];
+    for (let i = 2; i <= 9; i++) fleet.push(ship(i, 'S' + i, Math.cos(i) * 30, Math.sin(i) * 30, i));
+    const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true,
+      sampleFrame: () => ({ tick: t, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: fleet }) });
+    const sail = () => { const c = Object.assign(document.createElement('canvas'), { width: 960, height: 540 });
+      c.getContext('2d').fillRect(0, 0, 10, 10); return c; };
+    view.setSailSource(2, sail());
+    for (let i = 0; i < 10; i++) { t += frameMs; pump(t); await sleep(2); }
+    reset();
+    for (let id = 3; id <= 9; id++) {
+      view.setSailSource(id, sail());
+      for (let i = 0; i < 10; i++) { t += frameMs; pump(t); await sleep(2); }
+    }
+    report.sailAllocations = calls.texStorage3D + calls.texImage3D;
+    view.dispose();
+    if (report.sailAllocations) throw Error(`adding sails 3..9 allocated texture storage ${report.sailAllocations} times`);
+  });
+
+  // 4. A decoded video frame reaches its sail layer in one copy: the video element is the upload
+  //    source, never drawn into a 2D canvas or staged through another texture first.
+  await law('videoCopy', async () => {
+    const { hud, canvas } = stage();
+    let t = performance.now();
+    const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
+      tick: 0, timeOfDay: 0, wind: { dir: 1, speed: 6 },
+      ships: [ship(1, 'Self', 0, 0, 0, { isSelf: true, lod: 'near' }), ship(5, 'Desk', 0, 20, 0, { lod: 'near' })] }) });
+    const desk = Object.assign(document.createElement('canvas'), { width: 480, height: 270 });
+    const dctx = desk.getContext('2d');
+    const track = desk.captureStream(30).getVideoTracks()[0];
+    let n = 0;
+    const paint = setInterval(() => { dctx.fillStyle = n++ % 2 ? '#E8553B' : '#22A6B3'; dctx.fillRect(0, 0, 480, 270); }, 33);
+    const media = new SailMedia({ prediction: { current: { captains: [{ ship: 5, attached: true, generation: '1' }] } } },
+      view, () => {});
+    const w = { sail: { ship: 5, generation: '1' }, last: 0, started: performance.now(), binding: {} };
+    media.watches.set(5, w);
+    media.bind(w, { track }, w.binding);
+    const until = performance.now() + 4000;
+    while (!w.last && performance.now() < until) { pump(t = performance.now()); await sleep(frameMs); }
+    reset();
+    for (let i = 0; i < 60; i++) { pump(t = performance.now()); await sleep(frameMs); }
+    clearInterval(paint);
+    report.video = { uploads: calls.videoUpload, drawnInto2d: calls.videoDraw, texImage2D: calls.texImage2D, blits: calls.blit };
+    const decoded = !!w.last;
+    media.clear(w);
+    track.stop();
+    view.dispose();
+    if (!decoded) throw Error('the test video never decoded');
+    if (calls.videoDraw || calls.texImage2D || calls.blit || !calls.videoUpload)
+      throw Error('a video frame took more than one copy to its sail: ' + JSON.stringify(report.video));
+  });
+
+  // 5. The water surface at a fixed world point does not change when the grid recentres on the
+  //    camera. The production vertex shader, mesh and snap draw the water top down into a small
+  //    target whose fragment shader writes height; the pixel at P is read before and after the
+  //    camera crosses a snap boundary by 2 cm, at a frozen time.
+  await law('waterSnap', async () => {
+    const HEIGHT_FS = `#version 300 es
+precision highp float;
+in vec3 vWorld; out vec4 o;
+void main(){
+  float h = clamp((vWorld.y + 4.0) / 8.0, 0.0, 1.0) * 65535.0;
+  o = vec4(floor(h / 256.0) / 255.0, mod(floor(h), 256.0) / 255.0, 0.0, 1.0); }`;
+    const c = Object.assign(document.createElement('canvas'), { width: 33, height: 33 });
+    const gl = c.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+    const P = program(gl, WATER_VS, HEIGHT_FS, 'water-height');
+    const waves = new Float32Array([[0.0, 0.42, 31], [0.55, 0.3, 17], [-0.6, 0.18, 9]].flatMap(([off, a, l]) =>
+      [Math.sin(1.1 + off), Math.cos(1.1 + off), a, l]));
+    const vao = gl.createVertexArray(), vb = gl.createBuffer(), ib = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    const height = (mesh, eye, px, pz, level) => {
+      const s = 1; // half-extent of the target in metres
+      // Top-down orthographic: world x → clip x, world z → clip y, height → depth (higher wins).
+      const vp = new Float32Array([1 / s, 0, 0, 0, 0, 0, -0.1, 0, 0, 1 / s, 0, 0, -px / s, -pz / s, 0, 1]);
+      gl.viewport(0, 0, 33, 33);
+      gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.disable(gl.CULL_FACE);
+      gl.useProgram(P.p);
+      const u = P.u;
+      gl.uniformMatrix4fv(u.uViewProj, false, vp);
+      const levels = waterLevels(eye, level);
+      gl.uniform4fv(u.uLevels, levels);
+      gl.uniform3f(u.uCamPos, eye[0], eye[1], eye[2]);
+      gl.uniform1f(u.uTime, 12.5);
+      gl.uniform4fv(u.uWaves, waves);
+      gl.uniform1f(u.uWaveScale, 1);
+      drawWater(gl, mesh, u, levels);
+      const px8 = new Uint8Array(4);
+      gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px8);
+      if (px8[3] === 0) throw Error('no water drawn at the probe point');
+      return (px8[0] * 256 + px8[1]) / 65535 * 8 - 4;
+    };
+    let worst = 0, straddles = 0;
+    for (const level of ['low', 'medium', 'high']) {
+      const mesh = waterMesh(level);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.index, gl.STATIC_DRAW);
+      for (const [ex, ez, dx, dz] of [[3.3, -7.1, 1, 0], [-41.7, 12.2, 0, 1], [118.4, 60.6, -0.6, 0.8]]) {
+        // Walk the camera 70 m; at the first recentre of each level, straddle it by 2 cm.
+        const at = d => [ex + dx * d, 9, ez + dz * d];
+        let prev = waterLevels(at(0), level);
+        const seen = new Set();
+        for (let d = 0.005; d < 70; d += 0.005) {
+          const cur = waterLevels(at(d), level);
+          const moved = [];
+          for (let k = 0; k < cur.length / 4; k++) if ((cur[4 * k] !== prev[4 * k] || cur[4 * k + 1] !== prev[4 * k + 1]) && !seen.has(k)) moved.push(k);
+          prev = cur;
+          if (!moved.length) continue;
+          moved.forEach(k => seen.add(k));
+          straddles++;
+          const before = at(d - 0.01), after = at(d + 0.01);
+          for (const [ox, oz] of [[17.3, 24.1], [-63.2, 41.9], [130.7, -88.4], [-201.5, -150.2]]) {
+            const px = before[0] + ox, pz = before[2] + oz;
+            worst = Math.max(worst, Math.abs(height(mesh, before, px, pz, level) - height(mesh, after, px, pz, level)));
+          }
+        }
+      }
+    }
+    if (straddles < 9) throw Error('the water grid never recentred');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    report.waterSnapCm = +(worst * 100).toFixed(2);
+    if (worst >= 0.02) throw Error(`water height at a fixed point jumped ${(worst * 100).toFixed(1)} cm when the grid recentred`);
+  });
+
+  // 6. A level-of-detail change cross-fades. Two runs of the renderer see the same frames at the
+  //    same times; in the second the ship ahead drops from the near to the far level at frame 60.
+  //    The picture difference between the runs one frame after the change is under half of the
+  //    settled difference (a switch puts all of it in that one frame).
+  await law('lodFade', async () => {
+    const run = async change => {
+      const { hud, canvas } = stage(320, 240);
+      let t = 0, i = 0;
+      const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
+        tick: i, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: [
+          ship(1, 'Self', -100, -20, 0, { isSelf: true, lod: 'near', anchored: true }),
+          ship(2, 'Ahead', -100, 4, 0.6, { anchored: true, lod: change && i >= 60 ? 'far' : 'mid' })] }) });
+      const gl = canvas.getContext('webgl2');
+      const shots = [];
+      for (i = 0; i < 110; i++) {
+        t += frameMs; pump(t);
+        if (i >= 58) { const px = new Uint8Array(320 * 240 * 4); gl.readPixels(0, 0, 320, 240, gl.RGBA, gl.UNSIGNED_BYTE, px); shots[i] = px; }
+        // Let anything the view prepares off the frame (its name tag) arrive before the frames compared.
+        await sleep(i === 40 ? 300 : 1);
+      }
+      view.dispose();
+      return shots;
+    };
+    const same = await run(false), dropped = await run(true);
+    const diff = i => { let s = 0; const a = same[i], b = dropped[i]; for (let k = 0; k < a.length; k++) s += Math.abs(a[k] - b[k]); return s; };
+    const first = diff(60), settled = diff(109);
+    report.lodFade = { firstFrame: first, settled, before: diff(59) };
+    if (diff(59) !== 0) throw Error('the two runs differ before the change: ' + diff(59));
+    if (!settled) throw Error('the far level looks the same as the near level');
+    if (first > settled / 2) throw Error(`level change drew ${Math.round(100 * first / settled)}% of its difference in one frame`);
+  });
+} finally {
+  window.requestAnimationFrame = realRaf;
+  window.cancelAnimationFrame = realCancel;
+}
+report.failed = failed;
+return report;

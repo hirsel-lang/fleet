@@ -127,7 +127,6 @@ el('reconnect').onclick = () => { backoff = 1000; void enter(); };
 
 function renderMedia(m) {
   if (m !== media) return;
-  if (m.limit) view.reserveSailLayers(m.limit + 1);
   const live = Array.from(m.watches.values()).filter(w => w.last && !w.stale).length;
   if (m.active && Array.from(m.watches.values()).some(w => w.stale)) {
     el('media-state').textContent = 'A nearby desktop stopped updating';

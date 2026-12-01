@@ -82,7 +82,6 @@ function el(tag, attrs = {}, children = []) {
 export function createControls({ canvas, root, emit, view, horn, reducedMotion }) {
   const style = el('link', { rel: 'stylesheet', href: new URL('./controls.css', import.meta.url).href });
   const hud = el('div', { class: 'hv-root' });
-  const overlay = el('canvas', { class: 'hv-overlay', 'aria-hidden': 'true' });
   const note = el('div', { class: 'hv-note', role: 'status', hidden: '' });
 
   // Focus view: the desktop screen; its controls live in the hotbar's desktop row.
@@ -91,7 +90,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   const stage = el('div', { class: 'hv-stage' }, [screen, empty]);
   const focusBox = el('div', { class: 'hv-focus', hidden: '' }, [stage]);
 
-  hud.append(overlay, focusBox, note);
+  hud.append(focusBox, note);
   root.append(style, hud);
   const sctx = screen.getContext('2d', { alpha: false });
 
@@ -542,7 +541,6 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   }
 
   return {
-    overlay,
     get spyglass() { return spyglass; },
     get orbitYaw() { return orbitYaw; },
     get orbitPitch() { return orbitPitch; },

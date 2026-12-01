@@ -461,10 +461,12 @@ if (location.pathname.startsWith('/play/')) import('/net/media.js').then(({SailM
   const frame = SailMedia.prototype.frame;
   SailMedia.prototype.frame = function (f) { frame.call(this, f); window.scene = f; };
 });
+const wide = src => src instanceof HTMLVideoElement ? src.videoWidth : src.width;
 const centre = src => {
   const c = document.createElement('canvas'); c.width = c.height = 1;
   const ctx = c.getContext('2d');
-  ctx.drawImage(src, src.width / 2 - 2, src.height / 2 - 2, 4, 4, 0, 0, 1, 1);
+  const w = wide(src), h = src instanceof HTMLVideoElement ? src.videoHeight : src.height;
+  ctx.drawImage(src, w / 2 - 2, h / 2 - 2, 4, 4, 0, 0, 1, 1);
   return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
 };
 const error = (a, b) => a.reduce((n, v, i) => n + (v - b[i]) ** 2, 0);
@@ -473,7 +475,7 @@ window.sailSamples = names => {
   return names.map(id => {
     const ship = scene.ships.find(s => s.id === id), src = textures.get(id);
     return {id, lod: ship?.lod, meters: ship && Math.hypot(ship.x - own.x, ship.z - own.z),
-            width: src?.width, color: src?.width ? centre(src) : null,
+            width: src && wide(src), color: src && wide(src) ? centre(src) : null,
             last: viewer.watches.get(id)?.last ?? 0};
   });
 };
@@ -481,7 +483,7 @@ window.sailSamples = names => {
 window.watchColours = expected => setInterval(() => {
   for (const [ship, src] of textures) {
     const want = expected[ship];
-    if (!want || !src.width) continue;
+    if (!want || !wide(src)) continue;
     const got = centre(src);
     if (error(got, want) < 45 ** 2) continue;
     const owner = Object.keys(expected).find(id => error(got, expected[id]) < 45 ** 2);

@@ -273,8 +273,6 @@ export class SailMedia {
     video.playsInline = true;
     video.srcObject = new MediaStream([receiver.track]);
     w.video = video;
-    w.canvas = document.createElement('canvas');
-    const ctx = w.canvas.getContext('2d', { alpha: false });
     const decoded = now => {
       if (this.watches.get(w.sail.ship) !== w || w.video !== video ||
           w.binding !== binding || receiver.track !== video.srcObject?.getVideoTracks()[0]) return;
@@ -283,16 +281,11 @@ export class SailMedia {
         this.update(this);
         return;
       }
-      if (w.canvas.width !== video.videoWidth || w.canvas.height !== video.videoHeight) {
-        w.canvas.width = video.videoWidth;
-        w.canvas.height = video.videoHeight;
-      }
-      ctx.drawImage(video, 0, 0);
       const publish = !w.last || w.stale;
       w.last = now;
       if (publish) {
         w.stale = false;
-        this.view.setSailSource(w.sail.ship, w.canvas);
+        this.view.setSailSource(w.sail.ship, video);
         this.update(this);
       }
       w.frame = video.requestVideoFrameCallback(decoded);
@@ -310,7 +303,7 @@ export class SailMedia {
         this.update(this);
       } else if (!w.stale && performance.now() - (w.last || w.started) >= 2000) {
         w.stale = true;
-        if (w.last) this.view.setSailSource(w.sail.ship, w.canvas, { stale: true, ageMs: performance.now() - w.last });
+        if (w.last) this.view.setSailSource(w.sail.ship, w.video, { stale: true, ageMs: performance.now() - w.last });
         this.update(this);
       }
     }

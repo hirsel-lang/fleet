@@ -53,6 +53,15 @@ def open_captain(chrome, origin, name):
     """, name)
 
 
+def render_laws(chrome, origin):
+    """The render frame's laws (sim/browser-render.js) on a page of their own."""
+    chrome.go(origin + "/blank.html")
+    chrome.call("POST", "/timeouts", {"script": 600000})
+    report = chrome.guest((ROOT / "sim" / "browser-render.js").read_text())
+    print("Render frame laws:", json.dumps(report, sort_keys=True), flush=True)
+    assert not report["failed"], report["failed"]
+
+
 def run_pair(a, b, origin, config):
     first = open_captain(a, origin, "north")
     second = open_captain(b, origin, "south")
@@ -197,6 +206,7 @@ def check(args):
         with ocean(args.ocean, args.ocean_dir, log, origin, ocean_port):
             north, south = browser("north"), browser("south")
             last = run_pair(north, south, origin, config)
+            render_laws(north, origin)
         with ocean(args.ocean, args.ocean_dir, log, origin, ocean_port):
             recovered = open_captain(south, origin, "south")
             assert recovered["ship"] == last["ship"] and int(recovered["generation"]) > int(last["generation"])

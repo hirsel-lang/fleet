@@ -394,14 +394,6 @@ export function ribbonStrip(n = 40) {
   return new Float32Array(out);
 }
 
-export function waterGrid(n = 160) {
-  const out = [];
-  const g = (i) => (i / n) * 2 - 1;
-  for (let j = 0; j < n; j++)
-    for (let i = 0; i < n; i++) out.push(g(i), g(j), g(i + 1), g(j), g(i + 1), g(j + 1), g(i), g(j), g(i + 1), g(j + 1), g(i), g(j + 1));
-  return new Float32Array(out);
-}
-
 // Two opposed beams leaving the lantern: (x,y,z, alpha) per vertex.
 export function beamCone() {
   const out = [];

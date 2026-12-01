@@ -5,26 +5,35 @@ import {
 } from './math.js';
 import { program, celVao, instanceAttrs, dynamicBuffer } from './gl.js';
 import * as S from './shaders.js';
-import { buildShip, buildHarbour, buildCloud, sailGrid, ribbonStrip, waterGrid, beamCone } from './meshes.js';
+import { buildShip, buildHarbour, buildCloud, sailGrid, ribbonStrip, beamCone } from './meshes.js';
 import { paletteAt } from './palette.js';
 import { createControls } from './controls.js';
 import { createAudio } from './audio.js';
 import { createSettings } from './settings.js';
 import { createMinimap } from './minimap.js';
 import { createTileUploader, UPLOAD_BUDGET } from './sailtiles.js';
+import { waterMesh, waterLevels, drawWater } from './water.js';
+import { createLabelLayout, createLabelPass } from './labels.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
 // Graphics quality: pixel-ratio cap, ships whose shadows and wakes the water draws, draw lists
-// that get the outline pass (harbour, near ships, far ships, clouds), water grid cells per side.
+// that get the outline pass (harbour, near ships, far ships, clouds). The water's own detail per
+// level is in water.js.
 const QUALITY = {
-  low: { dpr: 1, waterShips: 8, outlined: 2, grid: 64 },
-  medium: { dpr: 1.5, waterShips: 24, outlined: 3, grid: 112 },
-  high: { dpr: 2, waterShips: WATER_SHIPS, outlined: 4, grid: 160 },
+  low: { dpr: 1, waterShips: 8, outlined: 2 },
+  medium: { dpr: 1.5, waterShips: 24, outlined: 3 },
+  high: { dpr: 2, waterShips: WATER_SHIPS, outlined: 4 },
 };
 const LAYER_W = 960, LAYER_H = 540;
+// Sail texture layers: the most desktops one viewer watches (harbour/media/admission.hirsel
+// MAX_WATCHES) and the viewer's own.
+const SAIL_LAYERS = 9;
 const INST = 20; // floats per instance (5 vec4)
 const TIERS = { near: 0, mid: 1, far: 2, pennant: 3 };
+// Tiers per second a ship's level of detail moves toward its tier: one step cross-fades in a third
+// of a second rather than switching between frames.
+const LOD_RATE = 3;
 const HUES = ['#E8553B', '#F2B134', '#4DBA6C', '#8E5BD6', '#E35D9C', '#22A6B3', '#F27F3D', '#5468D4'].map(hexRgb);
 const LAMP = { live: hexRgb('#5CFF8A'), stale: hexRgb('#FFB84A'), agent: hexRgb('#5CA8FF'), off: hexRgb('#6B5A3C') };
 // Swell relative to the wind: [angle offset, amplitude m, wavelength m].
@@ -66,6 +75,7 @@ export function createHarbourView(canvas, opts = {}) {
 
   // ---- programs and geometry ----
   const celP = program(gl, S.CEL_VS, S.CEL_FS, 'cel');
+  const celFadeP = program(gl, S.CEL_VS, S.CEL_FADE_FS, 'cel-fade');
   const waterP = program(gl, S.WATER_VS, S.WATER_FS, 'water');
   const skyP = program(gl, S.SKY_VS, S.SKY_FS, 'sky');
   const sailP = program(gl, S.SAIL_VS, S.SAIL_FS, 'sail');
@@ -74,9 +84,14 @@ export function createHarbourView(canvas, opts = {}) {
 
   const shipNearBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
   const shipFarBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
+  const shipNearFadeBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
+  const shipFarFadeBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
   const sailBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
   const shipNear = celVao(gl, buildShip(true), shipNearBuf);
   const shipFar = celVao(gl, buildShip(false), shipFarBuf);
+  // Ships in a level-of-detail cross-fade, drawn with the screen-door cel program.
+  const shipNearFade = celVao(gl, null, shipNearFadeBuf, shipNear);
+  const shipFarFade = celVao(gl, null, shipFarFadeBuf, shipFar);
 
   const staticInst = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, staticInst);
@@ -109,14 +124,21 @@ export function createHarbourView(canvas, opts = {}) {
   gl.bindBuffer(gl.ARRAY_BUFFER, wgBuf);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-  let waterCount = 0;
+  const wiBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wiBuf);
+  gl.bindVertexArray(null);
+  let water = null, waterQuality = 'high';
+  const waterU = new Float32Array(4 * 8);
   let quality = QUALITY.high;
   function applyQuality(level) {
     quality = QUALITY[level];
-    const wg = waterGrid(quality.grid);
+    waterQuality = level;
+    water = waterMesh(level);
+    gl.bindVertexArray(waterVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, wgBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, wg, gl.STATIC_DRAW);
-    waterCount = wg.length / 2;
+    gl.bufferData(gl.ARRAY_BUFFER, water.data, gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, water.index, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
   }
 
   const ribbonVao = gl.createVertexArray();
@@ -159,43 +181,38 @@ export function createHarbourView(canvas, opts = {}) {
   const glowCount = bc.length / 4;
   gl.bindVertexArray(null);
 
-  // ---- sail textures: one array layer per live sail ----
+  // ---- sail textures: one array layer per live sail, allocated once at its full size ----
   // One level with LINEAR filtering: a mip chain would be rebuilt over every layer on each upload.
-  let sailTex;
-  let layerCount = 0;
-  const freeLayers = [];
-  const zeros = new Uint8Array(LAYER_W * LAYER_H * 4);
-  function reserveSailLayers(count) {
-    if (count <= layerCount) return;
-    if (sailTex) gl.deleteTexture(sailTex);
-    sailTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, LAYER_W, LAYER_H, count);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    for (let i = count - 1; i >= layerCount; i--) freeLayers.push(i);
-    layerCount = count;
-    for (const e of sails.values()) { e.dirty = true; e.last = -Infinity; e.tiles?.invalidate(); }
-  }
-  // A source of another size goes to a scratch texture, then the GPU scales it into its layer.
-  const scratchTex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, scratchTex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  const scratchFbo = gl.createFramebuffer(), layerFbo = gl.createFramebuffer();
+  // A source of any size up to the layer is copied once, into the layer's top-left corner; the sail
+  // instance carries the part of the layer it fills.
+  const sailTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, LAYER_W, LAYER_H, SAIL_LAYERS);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const freeLayers = Array.from({ length: SAIL_LAYERS }, (_, i) => SAIL_LAYERS - 1 - i);
+  const layerFbo = gl.createFramebuffer();
   const sails = new Map(); // shipId -> { source | tiles, layer, stale, ageMs, ageAt, last, dirty, w, h }
-  let tileUp = null;
+  const tileUp = createTileUploader(gl);
   const tileSails = [];
 
-  reserveSailLayers(1);
-
-  function clearLayer(layer) {
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, LAYER_W, LAYER_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, zeros);
+  // A freed layer is cleared on the GPU and goes to a sail still waiting for one.
+  function releaseLayer(layer) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerFbo);
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, sailTex, 0, layer);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (const e of sails.values()) {
+      if (e.layer >= 0) continue;
+      e.layer = layer; e.dirty = true; e.last = -1e9; e.tiles?.invalidate();
+      return;
+    }
+    freeLayers.push(layer);
   }
+  const sourceSize = (s) => s instanceof HTMLVideoElement ? [s.videoWidth, s.videoHeight] : [s.width || 0, s.height || 0];
   const srcReady = (s) => !!s && (s instanceof HTMLVideoElement ? s.readyState >= 2 : (s.width || 0) > 0);
 
   // ---- world state ----
@@ -253,8 +270,8 @@ export function createHarbourView(canvas, opts = {}) {
   function sailEntry(shipId) {
     let e = sails.get(shipId);
     if (!e) {
-      if (!freeLayers.length) reserveSailLayers(layerCount + 1);
-      e = { id: shipId, layer: freeLayers.pop(), last: -1e9 };
+      // With every layer taken the sail flies its cloth until one is released.
+      e = { id: shipId, layer: freeLayers.pop() ?? -1, last: -1e9 };
       sails.set(shipId, e);
     }
     return e;
@@ -272,11 +289,15 @@ export function createHarbourView(canvas, opts = {}) {
     let e = sails.get(shipId);
     if (!source) {
       if (e) {
-        if (e.layer >= 0) { clearLayer(e.layer); freeLayers.push(e.layer); }
         sails.delete(shipId);
+        if (e.layer >= 0) releaseLayer(e.layer);
         if (F.id === shipId && F.mode === 'focused') controls.drawFocus({ owner: ships.get(shipId)?.data.owner, isSelf: !!ships.get(shipId)?.data.isSelf, source: null, access: access.get(shipId) });
       }
       return;
+    }
+    if (!(source instanceof HTMLVideoElement)) {
+      const [w, h] = sourceSize(source);
+      if (w > LAYER_W || h > LAYER_H) throw new Error(`harbour: a sail source is at most ${LAYER_W}×${LAYER_H}, not ${w}×${h}`);
     }
     e = sailEntry(shipId);
     e.tiles = null;
@@ -306,7 +327,6 @@ export function createHarbourView(canvas, opts = {}) {
     }
     if (!tileSails.length) return;
     tileSails.sort(byEye);
-    tileUp ||= createTileUploader(gl);
     let left = UPLOAD_BUDGET;
     for (const e of tileSails) {
       left -= e.tiles.upload(tileUp, sailTex, e.layer, left);
@@ -323,24 +343,14 @@ export function createHarbourView(canvas, opts = {}) {
       if (due && (!next || e.last < next.last)) next = e;
     }
     if (!next) return;
-    const src = next.source, w = src.videoWidth || src.width || 0, h = src.videoHeight || src.height || 0;
-    next.w = w; next.h = h;
-    if (w === LAYER_W && h === LAYER_H) {
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
-      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, next.layer, LAYER_W, LAYER_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, src);
-    } else {
-      gl.bindTexture(gl.TEXTURE_2D, scratchTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, scratchFbo);
-      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, scratchTex, 0);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, layerFbo);
-      gl.framebufferTextureLayer(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, sailTex, 0, next.layer);
-      gl.blitFramebuffer(0, 0, w, h, 0, 0, LAYER_W, LAYER_H, gl.COLOR_BUFFER_BIT, gl.LINEAR);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    }
+    const src = next.source, [w, h] = sourceSize(src);
     next.last = now;
     next.dirty = false;
+    // A video larger than a layer (the publisher sends at most one) is not shown rather than cropped.
+    if (w > LAYER_W || h > LAYER_H) { next.w = 0; return; }
+    next.w = w; next.h = h;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, next.layer, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, src);
   }
 
   // ---- waves on the CPU, matching WATER_VS ----
@@ -513,10 +523,12 @@ export function createHarbourView(canvas, opts = {}) {
       self: () => selfShip() || null,
     },
   });
-  const octx = controls.overlay.getContext('2d');
   const audio = createAudio({ root });
+  // The HUD's 2D drawing (the chart, the name-tag cards) happens in this worker, never in a frame.
+  const hudWorker = new Worker(new URL('./hud-worker.js', import.meta.url), { type: 'module' });
+  const tagPass = createLabelPass(gl, hudWorker);
   const minimap = createMinimap({
-    root, isles: renderIsles, moorings: renderMoorings, land: HARBOUR_MESH, bound: OCEAN_HALF,
+    root, worker: hudWorker, isles: renderIsles, moorings: renderMoorings, land: HARBOUR_MESH, bound: OCEAN_HALF,
     ships: () => ships.values(),
     wind: () => wind,
     camera: () => cam,
@@ -536,6 +548,8 @@ export function createHarbourView(canvas, opts = {}) {
     const wv = [Math.sin(wind.dir) * wind.speed, Math.cos(wind.dir) * wind.speed];
     for (const st of ships.values()) {
       const s = st.data;
+      const tier = tierOf(st);
+      st.lod = st.lod == null ? tier : st.lod + clamp(tier - st.lod, -LOD_RATE * dt, LOD_RATE * dt);
       // Apparent wind in the hull frame (direction it blows toward).
       const ax = wv[0] - st.vx, az = wv[1] - st.vz;
       const lx = ax * Math.cos(st.heading) - az * Math.sin(st.heading);
@@ -575,12 +589,15 @@ export function createHarbourView(canvas, opts = {}) {
   }
 
   const nearArr = new Float32Array(MAX_SHIPS * INST), farArr = new Float32Array(MAX_SHIPS * INST), sailArr = new Float32Array(MAX_SHIPS * INST);
+  const nearFadeArr = new Float32Array(MAX_SHIPS * INST), farFadeArr = new Float32Array(MAX_SHIPS * INST);
   const cloudArr = new Float32Array(clouds.length * INST);
   // Clouds keep their height, yaw, scale and white tint; each frame moves x and z.
   clouds.forEach((c, i) => cloudArr.set([0, c[1], 0, c[3], 0, 0, 0, c[7], 1, 1, 1], i * INST));
   const list = [], byDist = [];
-  // Cel draw lists in outline order: harbour, near ships, far ships, clouds.
-  const drawMeshes = [harbourMesh, shipNear, shipFar, cloudMesh], drawCounts = [1, 0, 0, clouds.length];
+  // Cel draw lists: harbour, near ships, far ships, clouds, then the near and far ships in a
+  // cross-fade; outlineRank is each list's place in the outline order (quality.outlined).
+  const drawMeshes = [harbourMesh, shipNear, shipFar, cloudMesh, shipNearFade, shipFarFade];
+  const drawCounts = [1, 0, 0, clouds.length, 0, 0], outlineRank = [0, 1, 2, 3, 1, 2], FADING = 4;
   const nearer = (a, b) => a.dist - b.dist;
   const shipU = new Float32Array(WATER_SHIPS * 4);
   const isleU = new Float32Array(12 * 4);
@@ -623,8 +640,6 @@ export function createHarbourView(canvas, opts = {}) {
     const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr);
     const W = Math.round(cssW * dpr), H = Math.round(cssH * dpr);
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
-    const ov = controls.overlay;
-    if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
     cam.aspect = W / Math.max(1, H);
 
     const frame = opts.sampleFrame?.(now);
@@ -648,27 +663,37 @@ export function createHarbourView(canvas, opts = {}) {
     } else spyTarget = null;
 
     // Instances.
-    let nn = 0, nf = 0, ns = 0;
+    let nn = 0, nf = 0, ns = 0, nnf = 0, nff = 0;
     list.length = 0;
     for (const st of ships.values()) list.push(st);
     for (const st of list) {
-      const tier = tierOf(st);
+      const tier = st.lod;
       const lamp = lampOf(st);
-      const near = tier <= 1, arr = near ? nearArr : farArr, o = INST * (near ? nn++ : nf++);
-      arr[o] = st.x; arr[o + 1] = st.y; arr[o + 2] = st.z; arr[o + 3] = st.heading;
-      arr[o + 4] = st.roll; arr[o + 5] = st.pitch; arr[o + 6] = st.pose; arr[o + 7] = 1;
-      arr[o + 8] = st.hue[0]; arr[o + 9] = st.hue[1]; arr[o + 10] = st.hue[2]; arr[o + 11] = st.luff;
-      arr[o + 12] = st.awa; arr[o + 13] = st.wstr; arr[o + 14] = 0; arr[o + 15] = 0;
-      arr[o + 16] = lamp[0]; arr[o + 17] = lamp[1]; arr[o + 18] = lamp[2]; arr[o + 19] = st.swing;
+      // The near hull up to tier 1, the far one from tier 2; in between both, each drawing its
+      // share of a screen-door pattern (the cel shader's fade: + keeps below it, - the rest).
+      const nearShare = clamp(2 - tier, 0, 1);
+      for (const near of [true, false]) {
+        const share = near ? nearShare : 1 - nearShare;
+        if (!share) continue;
+        const arr = share < 1 ? (near ? nearFadeArr : farFadeArr) : near ? nearArr : farArr;
+        const o = INST * (share < 1 ? (near ? nnf++ : nff++) : near ? nn++ : nf++);
+        arr[o] = st.x; arr[o + 1] = st.y; arr[o + 2] = st.z; arr[o + 3] = st.heading;
+        arr[o + 4] = st.roll; arr[o + 5] = st.pitch; arr[o + 6] = st.pose; arr[o + 7] = 1;
+        arr[o + 8] = st.hue[0]; arr[o + 9] = st.hue[1]; arr[o + 10] = st.hue[2]; arr[o + 11] = st.luff;
+        arr[o + 12] = st.awa; arr[o + 13] = st.wstr; arr[o + 14] = share === 1 ? 0 : near ? nearShare : -nearShare; arr[o + 15] = 0;
+        arr[o + 16] = lamp[0]; arr[o + 17] = lamp[1]; arr[o + 18] = lamp[2]; arr[o + 19] = st.swing;
+      }
       const e = sails.get(st.id);
       const live = e && e.layer >= 0 && (e.tiles ? e.tiles.live : e.w);
       const q = INST * ns++;
       sailArr[q] = st.x; sailArr[q + 1] = st.y; sailArr[q + 2] = st.z; sailArr[q + 3] = st.heading;
-      sailArr[q + 4] = st.roll; sailArr[q + 5] = st.pitch; sailArr[q + 6] = 0; sailArr[q + 7] = 1;
+      // The part of the layer this sail's pixels fill (a tile painter fills the whole layer).
+      const fillW = live && !e.tiles ? e.w / LAYER_W : 1, fillH = live && !e.tiles ? e.h / LAYER_H : 1;
+      sailArr[q + 4] = st.roll; sailArr[q + 5] = st.pitch; sailArr[q + 6] = fillW; sailArr[q + 7] = 1;
       sailArr[q + 8] = live ? e.layer : -1; sailArr[q + 9] = st.billow; sailArr[q + 10] = st.luff; sailArr[q + 11] = tier;
       sailArr[q + 12] = e && e.stale ? 1 : 0; sailArr[q + 13] = st.pattern; sailArr[q + 14] = live ? (e.tiles ? LAYER_W / LAYER_H : e.w / e.h) : 4 / 3;
       sailArr[q + 15] = st.swing;
-      sailArr[q + 16] = st.hue[0]; sailArr[q + 17] = st.hue[1]; sailArr[q + 18] = st.hue[2]; sailArr[q + 19] = 0;
+      sailArr[q + 16] = st.hue[0]; sailArr[q + 17] = st.hue[1]; sailArr[q + 18] = st.hue[2]; sailArr[q + 19] = fillH;
     }
     const drift = ((now / 1000) * 1.2 * motion) % 1400;
     for (let i = 0; i < clouds.length; i++) {
@@ -696,24 +721,26 @@ export function createHarbourView(canvas, opts = {}) {
     gl.enable(gl.CULL_FACE);
 
     // Cel geometry: fill pass then inverted-hull outline pass.
-    gl.useProgram(celP.p);
-    setCommon(celP, pal, now);
-    gl.uniform3fv(celP.u.uRim, pal.rim);
-    gl.uniform3fv(celP.u.uGlass, pal.glass);
-    gl.bindBuffer(gl.ARRAY_BUFFER, shipNearBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, nearArr, 0, nn * INST);
-    gl.bindBuffer(gl.ARRAY_BUFFER, shipFarBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, farArr, 0, nf * INST);
+    for (const P of nnf + nff ? [celFadeP, celP] : [celP]) {
+      gl.useProgram(P.p);
+      setCommon(P, pal, now);
+      gl.uniform3fv(P.u.uRim, pal.rim);
+      gl.uniform3fv(P.u.uGlass, pal.glass);
+    }
+    const upload = (buf, arr, n) => { if (n) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr, 0, n * INST); } };
+    upload(shipNearBuf, nearArr, nn); upload(shipFarBuf, farArr, nf);
+    upload(shipNearFadeBuf, nearFadeArr, nnf); upload(shipFarFadeBuf, farFadeArr, nff);
     gl.bindBuffer(gl.ARRAY_BUFFER, cloudBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, cloudArr);
-    drawCounts[1] = nn;
-    drawCounts[2] = nf;
+    drawCounts[1] = nn; drawCounts[2] = nf; drawCounts[4] = nnf; drawCounts[5] = nff;
     for (let pass = 0; pass < 2; pass++) {
       gl.cullFace(pass ? gl.FRONT : gl.BACK);
-      gl.uniform1f(celP.u.uOutline, pass ? 1 : 0);
-      for (let d = 0, end = pass ? quality.outlined : drawMeshes.length; d < end; d++) {
+      let P = null;
+      for (let d = 0; d < drawMeshes.length; d++) {
         const m = drawMeshes[d], n = drawCounts[d];
-        if (!n) continue;
+        if (!n || (pass && outlineRank[d] >= quality.outlined)) continue;
+        const want = d >= FADING ? celFadeP : celP;
+        if (want !== P) { P = want; gl.useProgram(P.p); gl.uniform1f(P.u.uOutline, pass ? 1 : 0); }
         gl.bindVertexArray(m.vao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, m.count, n);
       }
@@ -724,9 +751,7 @@ export function createHarbourView(canvas, opts = {}) {
     gl.useProgram(waterP.p);
     setCommon(waterP, pal, now);
     const u = waterP.u;
-    const R = 900;
-    gl.uniform2f(u.uCenter, Math.round(cam.eye[0] / 16) * 16, Math.round(cam.eye[2] / 16) * 16);
-    gl.uniform1f(u.uRadius, R);
+    gl.uniform4fv(u.uLevels, waterLevels(cam.eye, waterQuality, waterU));
     gl.uniform4fv(u.uWaves, waveU);
     gl.uniform1f(u.uWaveScale, motion);
     for (const [k, v] of WATER_UNIFORMS) gl.uniform3fv(u[k], pal[v]);
@@ -747,7 +772,7 @@ export function createHarbourView(canvas, opts = {}) {
     gl.uniform1i(u.uIsleCount, ISLES.length);
     gl.disable(gl.CULL_FACE);
     gl.bindVertexArray(waterVao);
-    gl.drawArrays(gl.TRIANGLES, 0, waterCount);
+    drawWater(gl, water, u, waterU);
 
     // Sails (two-sided; back face shows the unmirrored image dimmed under weave).
     gl.useProgram(sailP.p);
@@ -787,7 +812,7 @@ export function createHarbourView(canvas, opts = {}) {
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
 
-    drawLabels(list, now, dpr);
+    drawLabels(list, now, dpr, dt, W, H);
     if (F.mode === 'focused') {
       const st = ships.get(F.id);
       const e = sails.get(F.id);
@@ -800,30 +825,19 @@ export function createHarbourView(canvas, opts = {}) {
     }
     const self = list.find((st) => st.data.isSelf);
     if (self) controls.nav({ heading: self.heading, vx: self.vx, vz: self.vz, wind });
-    minimap.tick(now);
     onFrame?.(performance.now() - t0);
   }
 
-  function drawLabels(list, now, dpr) {
-    const W = controls.overlay.width, H = controls.overlay.height;
-    octx.clearRect(0, 0, W, H);
-    if (F.mode !== 'helm') return;
-    octx.font = `700 ${Math.round(12.5 * dpr)}px system-ui, sans-serif`;
-    octx.textAlign = 'center';
-    octx.textBaseline = 'middle';
-    // Nearest ships claim their spot first; farther tags climb above any overlap.
-    const placed = [];
-    const items = [];
-    for (const st of list) {
+  const labelLayout = createLabelLayout();
+  const tagItems = [], shownCard = new Map();
+  function drawLabels(list, now, dpr, dt, W, H) {
+    tagItems.length = 0;
+    if (F.mode === 'helm') for (const st of list) {
       if (tierOf(st) >= 3 || st.data.isSelf) continue;
       const p = transformPoint(cam.vp, [st.x, st.y + 9.2, st.z]);
       if (p[3] <= 0) continue;
       const x = ((p[0] / p[3]) * 0.5 + 0.5) * W, y = (1 - ((p[1] / p[3]) * 0.5 + 0.5)) * H;
       if (x < -50 || x > W + 50 || y < -20 || y > H + 20) continue;
-      items.push([p[3], st, x, y]);
-    }
-    items.sort((a, b) => a[0] - b[0]);
-    for (const [, st, x, y] of items) {
       const s = st.data;
       const lines = [];
       lines.push([`${s.owner ?? s.id}${s.isAgent ? ' · agent' : ''}`, '#2A2440']);
@@ -831,28 +845,49 @@ export function createHarbourView(canvas, opts = {}) {
       if (e?.stale) lines.push([`stale · ${Math.round((e.ageMs + now - e.ageAt) / 1000)} s`, '#B7741A']);
       if (s.moored) lines.push(['moored', '#5E5772']);
       else if (s.anchored) lines.push(['at anchor', '#5E5772']);
-      const bw = Math.max(...lines.map(([t]) => octx.measureText(t).width)) + 16 * dpr;
-      const bh = lines.length * 21 * dpr;
-      let top = y - bh / 2;
-      for (let guard = 0; guard < 12; guard++) {
-        const hit = placed.find((r) => x - bw / 2 < r[0] + r[2] && x + bw / 2 > r[0] && top < r[1] + r[3] && top + bh > r[1]);
-        if (!hit) break;
-        top = hit[1] - bh - 2 * dpr;
-      }
-      placed.push([x - bw / 2, top, bw, bh]);
-      let yy = top + 10.5 * dpr;
-      for (const [text, color] of lines) {
-        const w = octx.measureText(text).width + 16 * dpr, h = 19 * dpr;
-        octx.fillStyle = 'rgba(252,246,234,0.9)';
-        octx.beginPath();
-        octx.roundRect(x - w / 2, yy - h / 2, w, h, 9.5 * dpr);
-        octx.fill();
-        octx.fillStyle = color;
-        octx.fillText(text, x, yy + 0.5 * dpr);
-        yy += 21 * dpr;
+      // A changed card shows the ship's previous one until the worker has drawn it.
+      let key = lines.join('|') + '@' + dpr, c = tagPass.card(key, lines, dpr);
+      if (c) shownCard.set(st.id, key);
+      else if ((key = shownCard.get(st.id))) c = tagPass.peek(key);
+      if (!c) continue;
+      tagItems.push({ key: st.id, card: key, x, y, w: c.w, h: c.h, depth: p[3] });
+    }
+    for (const id of shownCard.keys()) if (!ships.has(id)) shownCard.delete(id);
+    tagPass.draw(labelLayout.place(tagItems, dt, 2 * dpr, dpr), W, H);
+  }
+
+  // Every pipeline draws once offscreen at load, so none is first built mid-game (the dusk beam
+  // is first needed at dusk).
+  (function warm() {
+    const rb = gl.createRenderbuffer(), db = gl.createRenderbuffer(), fb = gl.createFramebuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, db);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, 1, 1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, db);
+    gl.viewport(0, 0, 1, 1);
+    gl.enable(gl.DEPTH_TEST);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sailTex);
+    const draws = [[skyP, null, 3, 0], [celP, harbourMesh.vao, 3, 1], [celFadeP, harbourMesh.vao, 3, 1], [waterP, waterVao, 3, 1],
+      [sailP, sailVao, 3, 1], [ribbonP, ribbonVao, 3, 1], [glowP, glowVao, 3, 0], [null, null, 0, 0]];
+    for (const blend of [false, true]) {
+      if (blend) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
+      for (const [P, vao, n, inst] of draws) {
+        if (!P) { tagPass.warm(); continue; }
+        gl.useProgram(P.p);
+        gl.bindVertexArray(vao);
+        if (inst) gl.drawArraysInstanced(gl.TRIANGLES, 0, n, inst); else gl.drawArrays(gl.TRIANGLES, 0, n);
       }
     }
-  }
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fb); gl.deleteRenderbuffer(rb); gl.deleteRenderbuffer(db);
+  })();
 
   raf = requestAnimationFrame(render);
 
@@ -868,7 +903,6 @@ export function createHarbourView(canvas, opts = {}) {
     hotbarMenu: controls.hotbarMenu,
     // { anchored, moored, canMoor, sheet, course, desk: { ok, reason }, waypoint } for the hotbar.
     setHelm: (state) => controls.setHelm(state),
-    reserveSailLayers,
     requestedSailLayer(id) {
       if (F.id === id || spyTarget === id) return 2;
       const st = ships.get(id);
@@ -892,9 +926,11 @@ export function createHarbourView(canvas, opts = {}) {
       controls.dispose();
       settings.dispose();
       minimap.dispose();
+      tagPass.dispose();
+      hudWorker.terminate();
       audio.dispose();
       sails.clear();
-      tileUp?.dispose();
+      tileUp.dispose();
       intentCbs.clear();
       focusCbs.clear();
       gl.getExtension('WEBGL_lose_context')?.loseContext();

@@ -30,12 +30,13 @@ export function program(gl, vsSrc, fsSrc, name) {
 // Interleaved cel vertex: pos3 normal3 color3 flags4 outlineNormal3 = 16 floats.
 export const CEL_STRIDE = 16;
 
-export function celVao(gl, data, instBuf) {
+// A cel mesh's VAO over `instBuf`; pass `share` (another celVao) to reuse that mesh's vertices.
+export function celVao(gl, data, instBuf, share = null) {
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
-  const vb = gl.createBuffer();
+  const vb = share ? share.vb : gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  if (!share) gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
   const st = CEL_STRIDE * 4;
   const attr = (loc, size, off) => {
     gl.enableVertexAttribArray(loc);
@@ -44,7 +45,7 @@ export function celVao(gl, data, instBuf) {
   attr(0, 3, 0); attr(1, 3, 3); attr(2, 3, 6); attr(3, 4, 9); attr(4, 3, 13);
   instanceAttrs(gl, instBuf, 5, 5);
   gl.bindVertexArray(null);
-  return { vao, count: data.length / CEL_STRIDE };
+  return { vao, vb, count: share ? share.count : data.length / CEL_STRIDE };
 }
 
 // `count` consecutive vec4 instance attributes starting at `loc`.

@@ -38,10 +38,10 @@ layout(location=4) in vec3 aOutN;
 layout(location=5) in vec4 iPos;     // x y z yaw
 layout(location=6) in vec4 iRot;     // heel pitch pose scale
 layout(location=7) in vec4 iHue;     // rgb luff
-layout(location=8) in vec4 iWind;    // apparent-wind angle (local, toward), strength
+layout(location=8) in vec4 iWind;    // apparent-wind angle (local, toward), strength, fade share
 layout(location=9) in vec4 iLamp;    // rgb, yard swing
 uniform mat4 uViewProj; uniform vec3 uCamPos; uniform float uTime; uniform float uOutline; uniform float uMotion;
-out vec3 vColor; out vec3 vNormal; out vec3 vWorld; flat out float vMat; flat out vec3 vLamp;
+out vec3 vColor; out vec3 vNormal; out vec3 vWorld; flat out float vMat; flat out vec3 vLamp; flat out float vFade;
 ${SHIP}
 const vec3 TILLER=${v3(RIG.tiller)}; const vec3 DESK=${v3(RIG.desk)};
 const vec3 MASTHEAD=${v3(RIG.masthead)}; const vec3 NECK=${v3(RIG.neck)}; const float MASTZ=${RIG.mastZ.toFixed(3)};
@@ -77,7 +77,7 @@ void main(){
     float d = distance(world, uCamPos);
     world += won * uOutline * clamp(d * 0.0019, 0.014, 0.9);
   }
-  vWorld = world; vMat = aFlags.x; vLamp = iLamp.rgb;
+  vWorld = world; vMat = aFlags.x; vLamp = iLamp.rgb; vFade = iWind.z;
   vColor = aColor;
   if (aFlags.x > 0.5 && aFlags.x < 1.5) vColor = iHue.rgb;
   else if (aFlags.x > 1.5 && aFlags.x < 2.5) vColor = iHue.rgb * 0.6 + vec3(0.04);
@@ -86,11 +86,22 @@ void main(){
 
 export const CEL_FS = `#version 300 es
 precision highp float;
-in vec3 vColor; in vec3 vNormal; in vec3 vWorld; flat in float vMat; flat in vec3 vLamp;
+in vec3 vColor; in vec3 vNormal; in vec3 vWorld; flat in float vMat; flat in vec3 vLamp; flat in float vFade;
 uniform vec3 uLightDir, uLit, uShade, uRim, uCamPos, uGlass; uniform float uOutline;
 ${FOG}
 out vec4 o;
+const float BAYER[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
 void main(){
+  // A level-of-detail cross-fade (CEL_FADE_FS only, so the plain pass keeps early depth): the two
+  // meshes split the pixels between them by a 4x4 pattern, the first keeping those under its share
+  // and the second the rest.
+#ifdef FADE
+  {
+    ivec2 c = ivec2(gl_FragCoord.xy) & 3;
+    float t = (BAYER[c.x + 4 * c.y] + 0.5) / 16.0;
+    if (vFade > 0.0 ? t >= vFade : t < -vFade) discard;
+  }
+#endif
   vec3 n = normalize(vNormal); vec3 v = normalize(uCamPos - vWorld);
   vec3 col;
   if (vMat > 2.5 && vMat < 3.5) col = vLamp;
@@ -108,14 +119,21 @@ void main(){
 export const WATER_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 aGrid;
-uniform mat4 uViewProj; uniform vec2 uCenter; uniform float uRadius; uniform float uTime;
+// Per level (water.js waterLevels): centre x, z, cell, half-size; uLevel is the one drawn.
+uniform vec4 uLevels[8]; uniform int uLevel;
+uniform mat4 uViewProj; uniform vec3 uCamPos; uniform float uTime;
 uniform vec4 uWaves[3]; uniform float uWaveScale;
 out vec3 vWorld; out float vH; out vec2 vBase;
 void main(){
-  vec2 g = sign(aGrid) * pow(abs(aGrid), vec2(2.4));
-  vec2 b = uCenter + g * uRadius;
+  vec4 L = uLevels[uLevel];
+  vec2 b = L.xy + aGrid * L.z;
+  // Toward the level's edge its odd vertices slide onto the coarser lattice: none by 23 cells
+  // from the eye, all by 30 (the edge is at least 31 away), so the level meets the next exactly.
+  vec2 e = abs(b - uCamPos.xz);
+  float m = clamp((max(e.x, e.y) - (L.w - 9.0 * L.z)) / (7.0 * L.z), 0.0, 1.0);
+  b -= mod(aGrid, 2.0) * L.z * m;
   vec3 p = vec3(b.x, 0.0, b.y);
-  float fade = 1.0 - smoothstep(140.0, 380.0, length(g * uRadius));
+  float fade = 1.0 - smoothstep(140.0, 380.0, length(b - uCamPos.xz));
   for (int i = 0; i < 3; i++) {
     vec4 w = uWaves[i];
     float k = 6.2831853 / w.w; float c = sqrt(9.8 / k);
@@ -208,16 +226,19 @@ void main(){
   o = vec4(col, 1.0);
 }`;
 
+// The cel pass for ships in a level-of-detail cross-fade.
+export const CEL_FADE_FS = CEL_FS.replace('precision highp float;', '#define FADE\nprecision highp float;');
+
 export const SAIL_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 aUV;
 layout(location=5) in vec4 iPos;
-layout(location=6) in vec4 iRot;
+layout(location=6) in vec4 iRot;     // heel pitch, layer width filled, scale
 layout(location=7) in vec4 iSail;   // layer(-1 cloth), billow, luff, tier(0 near,1 mid,2 far,3 pennant)
 layout(location=8) in vec4 iSail2;  // stale, pattern, source aspect, yard swing
-layout(location=9) in vec4 iHue;    // rgb, -
+layout(location=9) in vec4 iHue;    // rgb, layer height filled
 uniform mat4 uViewProj; uniform float uTime; uniform float uMotion;
-out vec2 vUV; out vec3 vNormal; out vec3 vWorld; flat out vec4 vS; flat out vec4 vS2; flat out vec3 vHue;
+out vec2 vUV; out vec3 vNormal; out vec3 vWorld; flat out vec4 vS; flat out vec4 vS2; flat out vec3 vHue; flat out vec2 vFill;
 ${SHIP}
 void main(){
   float u = aUV.x, v = aUV.y; float W = ${RIG.sailW.toFixed(3)}, H = ${RIG.sailH.toFixed(3)};
@@ -230,14 +251,14 @@ void main(){
   p = q + vec3(0.0, 0.0, ${RIG.mastZ.toFixed(3)});
   vec3 world = shipPoint(p, iPos, iRot);
   vNormal = shipDir(rotY(vec3(0.0, 0.0, -1.0), iSail2.w), iPos, iRot);
-  vUV = aUV; vWorld = world; vS = iSail; vS2 = iSail2; vHue = iHue.rgb;
+  vUV = aUV; vWorld = world; vS = iSail; vS2 = iSail2; vHue = iHue.rgb; vFill = vec2(iRot.z, iHue.w);
   gl_Position = uViewProj * vec4(world, 1.0);
 }`;
 
 export const SAIL_FS = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
-in vec2 vUV; in vec3 vNormal; in vec3 vWorld; flat in vec4 vS; flat in vec4 vS2; flat in vec3 vHue;
+in vec2 vUV; in vec3 vNormal; in vec3 vWorld; flat in vec4 vS; flat in vec4 vS2; flat in vec3 vHue; flat in vec2 vFill;
 uniform sampler2DArray uTex; uniform float uGain;
 uniform vec3 uLightDir, uLit, uShade, uCamPos;
 ${FOG}
@@ -257,15 +278,9 @@ vec3 sailcloth(vec2 uv, float pat, vec3 hue){
   c *= 1.0 - 0.07 * step(0.94, fract(uv.x * 6.0));
   return c;
 }
-void main(){
-  bool front = gl_FrontFacing;
-  vec2 uv = vUV; if (!front) uv.x = 1.0 - uv.x;
-  vec2 bz = vec2(0.03, 0.048);
-  bool bezel = any(lessThan(uv, bz)) || any(greaterThan(uv, 1.0 - bz));
-  float layer = vS.x; float tier = vS.w;
-  vec3 n = normalize(vNormal); if (!front) n = -n;
-  float lit = step(0.1, abs(dot(n, uLightDir)));
-  vec3 light = mix(uShade, uLit, lit);
+const vec2 bz = vec2(0.03, 0.048); // the rope bezel's width and height in uv
+// The sail at a whole tier: 0 sharp, 1 softened, 2 a 4x3 mosaic, 3 (or no layer) sailcloth.
+vec3 look(vec2 uv, bool front, bool bezel, vec3 light, float layer, float tier){
   vec3 col;
   bool live = layer >= 0.0 && tier < 2.5;
   if (!live) {
@@ -286,10 +301,12 @@ void main(){
       if (tier > 1.5) {
         vec2 g = cuv * vec2(4.0, 3.0); vec2 cell = floor(g); vec2 fr = fract(g);
         vec2 cc = (cell + 0.5) / vec2(4.0, 3.0);
-        col = textureLod(uTex, vec3(cc.x, 1.0 - cc.y, layer), 6.0).rgb;
+        col = textureLod(uTex, vec3(vec2(cc.x, 1.0 - cc.y) * vFill, layer), 0.0).rgb;
         if (any(lessThan(fr, vec2(0.08))) || any(greaterThan(fr, vec2(0.92)))) col = BAR;
       } else {
-        col = texture(uTex, vec3(t, layer), tier > 0.5 ? 1.0 : 0.0).rgb;
+        // The source fills the layer's top-left corner; stay half a texel inside it.
+        vec2 half_ = 0.5 / vec2(textureSize(uTex, 0).xy);
+        col = texture(uTex, vec3(clamp(t * vFill, half_, vFill - half_), layer), tier > 0.5 ? 1.0 : 0.0).rgb;
       }
       col *= uGain;
     }
@@ -303,6 +320,19 @@ void main(){
       col *= 0.85 * weave;
     }
   }
+  return col;
+}
+void main(){
+  bool front = gl_FrontFacing;
+  vec2 uv = vUV; if (!front) uv.x = 1.0 - uv.x;
+  bool bezel = any(lessThan(uv, bz)) || any(greaterThan(uv, 1.0 - bz));
+  vec3 n = normalize(vNormal); if (!front) n = -n;
+  float lit = step(0.1, abs(dot(n, uLightDir)));
+  vec3 light = mix(uShade, uLit, lit);
+  // Between two tiers (a level-of-detail change under way) the sail is a mix of both looks.
+  float tier = vS.w, t0 = floor(tier);
+  vec3 col = look(uv, front, bezel, light, vS.x, t0);
+  if (tier > t0) col = mix(col, look(uv, front, bezel, light, vS.x, t0 + 1.0), tier - t0);
   o = vec4(fogged(col, distance(vWorld, uCamPos)), 1.0);
 }`;
 

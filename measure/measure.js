@@ -62,14 +62,14 @@ async function inbound(viewer) {
   return [...viewer.watches.values()].map(w => {
     const row = [...reports.values()].find(s => s.type === 'inbound-rtp' &&
       s.ssrc === w.binding?.source.primary);
-    if (!row || !w.last || w.stale || !w.video || w.canvas?.width !== widths[requested.get(w.sail.ship)] ||
+    if (!row || !w.last || w.stale || !w.video || w.video.videoWidth !== widths[requested.get(w.sail.ship)] ||
         reports.get(row.codecId)?.mimeType?.toLowerCase() !== 'video/vp8') {
       throw Error('Missing live VP8 tier ' + JSON.stringify({ ship: w.sail.ship, ssrc: w.binding?.source.primary,
-        mid: w.binding?.mid, expected: widths[requested.get(w.sail.ship)], width: w.canvas?.width,
+        mid: w.binding?.mid, expected: widths[requested.get(w.sail.ship)], width: w.video?.videoWidth,
         stale: w.stale, decoded: row?.framesDecoded, codec: reports.get(row?.codecId)?.mimeType,
         inbound: [...reports.values()].filter(r => r.type === 'inbound-rtp').map(r => r.ssrc) }));
     }
-    return {ship: w.sail.ship, ssrc: row.ssrc, tier: w.tier, width: w.canvas.width,
+    return {ship: w.sail.ship, ssrc: row.ssrc, tier: w.tier, width: w.video.videoWidth,
       painted: w.last, frames: row.framesDecoded, dropped: row.framesDropped ?? null,
       decodeSeconds: row.totalDecodeTime ?? null, bytes: row.bytesReceived};
   });
@@ -139,7 +139,6 @@ async function run() {
   const gpu = renderer();
   const proxy = /swiftshader|llvmpipe|softpipe|software rasterizer/i.test(gpu);
   const scope = proxy ? 'PROXY' : device;
-  view.reserveSailLayers(8);
   status.textContent = 'Opening receiver…';
   const identity = await account.refresh();
   session = await HarbourSession.open({
@@ -166,7 +165,7 @@ async function run() {
     }
     await until(() => [...requested].every(([id, tier]) => {
       const w = viewer.watches.get(id);
-      return w?.last && !w.stale && w.canvas.width === widths[tier] && w.tier === ['far','mid','near'][tier];
+      return w?.last && !w.stale && w.video?.videoWidth === widths[tier] && w.tier === ['far','mid','near'][tier];
     }), 'all ' + count + ' negotiated VP8 tiers');
     for (const moving of [false, true]) {
       status.textContent = count + ' remote sails · ' + (moving ? 'sail-by' : 'stationary view');

@@ -57,7 +57,6 @@ export class SailMedia {
   async start(canvas) {
     log.starts.push({ publishing: Boolean(canvas) });
     if (canvas) throw new Error('trial: the play page must not publish a desktop');
-    this.view.reserveSailLayers(this.limit + 1);
     this.timer = setInterval(() => this.sync(), 150);
     this.update(this);
   }
@@ -94,10 +93,8 @@ export class SailMedia {
     Object.assign(video, { autoplay: true, muted: true, playsInline: true });
     video.srcObject = new MediaStream([link.track]);
     w.video = video;
-    w.canvas = document.createElement('canvas');
-    w.canvas.dataset.ship = w.sail.ship;
-    w.canvas.dataset.generation = w.sail.generation;
-    const ctx = w.canvas.getContext('2d', { alpha: false });
+    video.dataset.ship = w.sail.ship;
+    video.dataset.generation = w.sail.generation;
     const decoded = now => {
       const retired = this.watches.get(w.sail.ship) !== w || w.video !== video;
       // A callback already queued for a retired watch can still fire; it must not paint anyone's sail.
@@ -109,14 +106,12 @@ export class SailMedia {
         if (log.holdRetired) w.frame = video.requestVideoFrameCallback(decoded);
         return;
       }
-      if (w.canvas.width !== video.videoWidth) { w.canvas.width = video.videoWidth; w.canvas.height = video.videoHeight; }
-      ctx.drawImage(video, 0, 0);
       const first = !w.last;
       w.last = now;
       if (first) {
         log.sources.push({ ship: w.sail.ship, generation: w.sail.generation,
           remote: video.srcObject.getVideoTracks()[0] === link.receiver.track });
-        this.view.setSailSource(w.sail.ship, w.canvas);
+        this.view.setSailSource(w.sail.ship, video);
         this.update(this);
       }
       w.frame = video.requestVideoFrameCallback(decoded);
