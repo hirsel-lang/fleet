@@ -40,6 +40,8 @@ type Peer: send {
     captain: Bytes,
     session: world.Session,
     alive: Latest[bool],
+    // Whether the captain is in the Room. The world decides what an absence means.
+    present: Latest[bool],
     ended: Latest[bool],
     errors: Stderr,
 }
@@ -54,7 +56,7 @@ pub type Job: send {
 
 fn pump(take peer: Peer) waits {
     let Peer(room: take dial, captain: take captain, session: take session, alive: take alive,
-        ended: take ended, errors) = take peer
+        present: take present, ended: take ended, errors) = take peer
     let clock = dial.clock
     let room: Result[runner.room_client.Membership[world.Snapshot, world.Intent],
         runner.room_client.RoomError] = runner.room_client.join(take dial)
@@ -66,7 +68,7 @@ fn pump(take peer: Peer) waits {
         let mut messages: List[runner.room_client.RoomIn[world.Snapshot, world.Intent]] = list.new()
         let mut last_tick: Option[u64] = None
         let mut recipient: Option[u32] = None
-        let mut arrival = host.mono_ns(clock) + ATTACH_WINDOW_NS
+        let mut shown = false
         let commands: std.codec.Codec[world.Intent] = std.codec.of()
         while latest.read(alive) {
             let start = host.mono_ns(clock)
@@ -92,7 +94,6 @@ fn pump(take peer: Peer) waits {
                         },
                         Left(id) => if recipient == Some(id) {
                             recipient = None
-                            arrival = start + ATTACH_WINDOW_NS
                         },
                         PartEnd => {
                             gap = false
@@ -117,8 +118,12 @@ fn pump(take peer: Peer) waits {
                     }
                 }
             }
-            if left || recipient == None && start >= arrival {
+            if left {
                 break
+            }
+            if (recipient != None) != shown {
+                shown = recipient != None
+                latest.publish(present, arc.new(shown))
             }
             let current = latest.read(session.snapshots)
             if Some(current.tick) != last_tick {
@@ -211,6 +216,7 @@ fn scribe(take job: Scribe) waits {
 type Connection {
     ship: u32,
     alive: Latest[bool],
+    present: Latest[bool],
     ended: Latest[bool],
     task: Task[()],
 }
@@ -236,6 +242,7 @@ fn seat_peer(env: Environment, caller: runner.Caller, take session: world.Sessio
     let arg = berths.room_key(caller.subject, session.generation)
     let ship = session.ship
     let alive = latest.new(arc.new(true))
+    let present = latest.new(arc.new(false))
     let ended = latest.new(arc.new(false))
     let dial = runner.room_client.Dial(tasks: env.tasks, budget: runner.client.worker_cost(
         SocketWorkers), net: env.net, address: env.address, clock: env.clock, random: env.random,
@@ -243,9 +250,9 @@ fn seat_peer(env: Environment, caller: runner.Caller, take session: world.Sessio
         socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 1, arg: take arg,
         within_ms: 5000, idle_ms: 3000)
     let worker = task.spawn(env.tasks, bytes 8388608, Peer(room: take dial, captain: clone(
-        caller.subject), session: take session, alive: latest.handle(alive), ended: latest.handle(
-        ended), errors: env.errors), pump)
-    Connection(ship, alive: take alive, ended: take ended, task: take worker)
+        caller.subject), session: take session, alive: latest.handle(alive), present: latest.handle(
+        present), ended: latest.handle(ended), errors: env.errors), pump)
+    Connection(ship, alive: take alive, present: take present, ended: take ended, task: take worker)
 }
 
 pub fn run(take job: Job) waits {
@@ -280,6 +287,8 @@ pub fn run(take job: Job) waits {
                     }
                 }
                 list.push(mut leaving, take old)
+            } else {
+                world.presence(mut ocean, peers[i].ship, latest.read(peers[i].present), now)
             }
         }
         // Only a peer that has ended is joined, so the join returns at once.

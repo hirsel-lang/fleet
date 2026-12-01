@@ -7,8 +7,9 @@ pub type Ownership: codec + send {
 }
 
 // Seated(captain, generation) records that the world holds the seat the Attach committed.
+// Vacate(captain, generation) ends that seat: its captain stayed out of its Room.
 pub type Change: codec + send = Attach(Bytes, Option[String], bool) | Berth(Bytes, u32, u64, Option[
-    u32]) | Seated(Bytes, u64)
+    u32]) | Seated(Bytes, u64) | Vacate(Bytes, u64)
 
 pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage | NameTaken
     | Queued(u32) | ConnectUnavailable
@@ -358,6 +359,20 @@ pub fn change(mut tx: store.Tx, tables: Tables, caller: runner.Caller, take requ
             // The world holds this seat now: a Boat captain's capture step can find it.
             accounts.seat_opened(mut tx, tables, owner) ?=> |_| Storage
             Ok(current)
+        },
+        Vacate(take owner, gen) => {
+            let Some(current) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {
+                return Error(Stale)
+            }
+            // The captain opened again: that seat is not this one.
+            if current.generation != gen {
+                return Error(Stale)
+            }
+            accounts.end_seat(mut tx, tables, owner) ?=> |_| Storage
+            let Some(ended) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {
+                return Error(Storage)
+            }
+            Ok(ended)
         },
         Berth(take owner, ship, gen, ring) => {
             let Some(previous) = store.fetch(tx, tables.captains, owner) ?=> |_| Storage else {

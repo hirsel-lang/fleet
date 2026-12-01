@@ -260,8 +260,9 @@ def check(args):
         for width in PHONES:
             metrics(chrome, width, 780, 2, True)
             chrome.go(origin + "/")
-            chrome.wait_js("document.querySelector('.fs-gear')")
-            time.sleep(1)
+            # The page ignores the helm until it has joined. Joining names the captain and paints
+            # the ship's own helm on the hotbar in one step.
+            chrome.wait_js("document.querySelector('.fs-gear') && document.getElementById('name').value")
             fit = chrome.guest(TOUCH_FIT)
             chart = chrome.guest(MAP_LAYOUT)
             chrome.screenshot(shots / f"touch-{width}.png")

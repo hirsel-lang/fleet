@@ -80,6 +80,8 @@ pub type Seat: send {
     owner: Bytes,
     name: String,
     detached_until: Option[u64],
+    // When the captain, out of the seat's Room since AWAY_NS before this, counts as gone.
+    away: Option[u64],
     generation: u64,
     processed: u64,
     accepted: u64,
@@ -150,6 +152,20 @@ pub const CATCH_UP: u64 = 30
 // A command may aim at most this many ticks ahead of the world.
 const HORIZON: u64 = 60
 
+// How long a captain may be out of the seat's Room (a reload, a dropped connection) before
+// the world asks the Store to end the seat.
+pub const AWAY_NS: u64 = 10000000000
+
+// New ships appear on a grid west of the lighthouse: five rows this far apart, in the order
+// due west, north, south, further north, further south, then the next column further west.
+// The spacing is the Line formation's, and a slot is free when no hull is nearer than it.
+pub const SPAWN_CLEAR: i32 = 12000
+
+const SPAWN_ROWS: u64 = 5
+
+// The grid ends before the western edge of the ocean.
+const SPAWN_SLOTS: u64 = 195
+
 pub fn ocean(seed: u64) -> Ocean {
     Ocean(seed: seed, tick: 0, seats: list.new(), opens: list.new(), writes: list.new(), ticket: 0,
         due: None, shown: 0, changed: false, waiting: list.new())
@@ -186,12 +202,52 @@ fn ship_index(sea: Ocean, id: u32) -> Option[u64] {
     None
 }
 
-fn restored(vessel: berths.Ownership, revision: u64) -> Ship {
-    let spawn = match vessel.occupied {
-        Some(ring) => option.unwrap(sailing.mooring(ring)),
-        None => sailing.Point(x: -32000, z: (int.narrow(vessel.ship % 16) : i32) * 6000 - 6000),
+pub fn spawn_slot(k: u64) -> sailing.Point {
+    let row: i32 = int.narrow(k % SPAWN_ROWS)
+    let column: i32 = int.narrow(k / SPAWN_ROWS)
+    let rows_out = (row + 1) / 2
+    let side = if row % 2 == 1 {
+        rows_out
+    } else {
+        -rows_out
     }
-    Ship(hull: sailing.Hull(id: vessel.ship, x: spawn.x, z: spawn.z, heading: 0, speed: 0),
+    sailing.Point(x: -32000 - column * SPAWN_CLEAR, z: side * SPAWN_CLEAR)
+}
+
+fn clear_of(hull: sailing.Hull, at: sailing.Point) -> bool {
+    let dx: i64 = int.widen(hull.x - at.x)
+    let dz: i64 = int.widen(hull.z - at.z)
+    let r: i64 = int.widen(SPAWN_CLEAR)
+    dx * dx + dz * dz >= r * r
+}
+
+// The first slot with no hull within SPAWN_CLEAR of it. Every slot is open water outside the
+// mooring rings, so the answer depends only on where the ships in the water are. A hull blocks
+// at most four slots, so a fleet under 49 ships always leaves one; a larger one that fills the
+// whole grid gets the first slot.
+fn spawn(sea: Ocean) -> sailing.Point {
+    for k in 0u64 .. SPAWN_SLOTS {
+        let at = spawn_slot(k)
+        let mut free = true
+        for seat in sea.seats {
+            if !clear_of(seat.ship.hull, at) {
+                free = false
+                break
+            }
+        }
+        if free {
+            return at
+        }
+    }
+    spawn_slot(0)
+}
+
+fn restored(sea: Ocean, vessel: berths.Ownership, revision: u64) -> Ship {
+    let at = match vessel.occupied {
+        Some(ring) => option.unwrap(sailing.mooring(ring)),
+        None => spawn(sea),
+    }
+    Ship(hull: sailing.Hull(id: vessel.ship, x: at.x, z: at.z, heading: 0, speed: 0),
         helm: sailing.Helm(turn: 0, sheet: -1, anchored: true), following: None,
         berth: vessel.occupied, revision)
 }
@@ -291,6 +347,37 @@ pub fn board(mut sea: Ocean, caller: runner.Caller, name: Option[String]) -> u64
     let ticket = issue(mut sea, Attach(clone(caller.subject), clone(name), recovering))
     list.push(mut sea.opens, Opening(ticket, caller: clone(caller), ended: 0))
     ticket
+}
+
+// Whether the captain of `ship` is in the seat's Room now, as its Room peer sees it. The first
+// turn without the captain starts the AWAY_NS wait and the captain's return ends it.
+pub fn presence(mut sea: Ocean, ship: u32, present: bool, now: u64) {
+    let Some(i) = ship_index(sea, ship) else {
+        return
+    }
+    if present {
+        sea.seats[i].away = None
+    } else if sea.seats[i].away == None {
+        sea.seats[i].away = Some(now + AWAY_NS)
+    }
+}
+
+// Asks the Store to end every seat whose captain has stayed away for AWAY_NS. The seat stays
+// as it is: the commit raises the captain's generation and its trigger comes back as `leave`.
+// A captain who opened again in the meantime holds a newer generation and the Store refuses.
+// The wait starts over, so a change that did not commit is asked again.
+fn vacate(mut sea: Ocean, now: u64) {
+    for i in 0u64 .. list.len(sea.seats) {
+        let gone = match sea.seats[i].away {
+            Some(at) => at <= now && sea.seats[i].detached_until == None,
+            None => false,
+        }
+        if gone {
+            sea.seats[i].away = Some(now + AWAY_NS)
+            let change: berths.Change = Vacate(clone(sea.seats[i].owner), sea.seats[i].generation)
+            let _ = issue(mut sea, take change)
+        }
+    }
 }
 
 // The Store ended every seat of `owner` below `generation`, in the commit that ended the
@@ -437,7 +524,7 @@ fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revis
     // A ship at sea keeps its pose. One whose berth differs from the row is replaced by the row.
     let ship = match index {
         Some(i) if sea.seats[i].ship.berth == vessel.occupied => sea.seats[i].ship,
-        _ => restored(vessel, revision),
+        _ => restored(sea, vessel, revision),
     }
     let mark = if berths.account_captain(caller.subject) {
         Some(issue(mut sea, Seated(clone(caller.subject), vessel.generation)))
@@ -450,8 +537,8 @@ fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revis
     let session = Session(ship: vessel.ship, generation: vessel.generation, input: take to,
         snapshots: latest.handle(latest_image))
     let seat = Seat(owner: clone(caller.subject), name: clone(vessel.name), detached_until: None,
-        generation: vessel.generation, processed: 0, accepted: 0, early: 0, ship, inbox: take inbox,
-        held: list.new(), pending: None, mark, snapshots: take latest_image)
+        away: None, generation: vessel.generation, processed: 0, accepted: 0, early: 0, ship,
+        inbox: take inbox, held: list.new(), pending: None, mark, snapshots: take latest_image)
     if let Some(i) = index {
         sea.seats[i] = take seat
     } else {
@@ -743,6 +830,7 @@ pub fn turn(mut sea: Ocean, now: u64, release: u64, answers: Receiver[Wrote], wr
         next = now + TICK_NS
     }
     sea.due = Some(next)
+    vacate(mut sea, now)
     let writes = replace(mut sea.writes, list.new())
     for write in writes {
         if let Error(_) = channel.try_send(writer, clone(write)) {

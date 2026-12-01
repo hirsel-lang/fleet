@@ -875,3 +875,97 @@ fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock
     result.unwrap(store.close(take db))
     Ok(())
 }
+
+// Runs the world for `ticks` as the Place does: the Room peers of `absent` report their
+// captains out of the Room, the writer commits, and due triggers fire.
+fn sail_on(mut d: Disk, mut sea: Ocean, ticks: u64, absent: List[u32]) -> Result[(), u64] waits {
+    for _ in 0u64 .. ticks {
+        for ship in absent {
+            presence(mut sea, ship, false, d.now)
+        }
+        let _ = beat(mut d, mut sea)
+        commit(mut d)
+        run_due(mut d.db, d.tables, mut sea, T0)?
+    }
+    Ok(())
+}
+
+// The bug: a guest has no session row, so no commit ever ended a guest's seat; the ship of a
+// closed tab stayed twenty seconds on two timers of the Room peer. The rule: a captain out
+// of the seat's Room for 10 s is gone, the world commits that, and the commit takes the ship
+// out of the water, so a watcher sees it gone within 11 s. That covers each way a guest goes
+// without a commit of its own: the tab or the connection closes, or the page opens a seat and
+// never joins its Room. (A sign-in replacing the guest is the law above.) A captain back
+// within 10 s, by a new open as after a reload, keeps the ship where it lay.
+@test
+fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir, wall: Clock,
+    random: Random, tasks: Tasks) -> Result[(), u64] waits {
+    let (time, _) = provide.clock(1000, T0)
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
+    let mut d = disk(take db0, tables)
+    let mut sea = ocean(7)
+    let watcher = store.Caller(issuer: 2, subject: b"watcher")
+    let closer = store.Caller(issuer: 2, subject: b"closer")
+    let reloader = store.Caller(issuer: 2, subject: b"reloader")
+    let _ = provision(mut d, watcher, mut sea)
+    let closed = provision(mut d, closer, mut sea)
+    let kept = provision(mut d, reloader, mut sea)
+    // The reloader sails off its first place and drops anchor.
+    enqueue(kept, b"reloader", 1, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    sail_on(mut d, mut sea, 150, list.new())?
+    enqueue(kept, b"reloader", 2, 0, Steer(sailing.Helm(turn: 0, sheet: -1, anchored: true)))
+    sail_on(mut d, mut sea, 30, list.new())?
+    let Ok(before) = ask(mut sea, b"reloader", None) else {
+        return Error(1u64)
+    }
+    let lay = before.fleet[2].hull
+    if lay.id != kept.ship || lay.x == -32000 && lay.z == -12000 {
+        return Error(2u64)
+    }
+    let mut ships: List[u32] = list.new()
+    list.push(mut ships, closed.ship)
+    list.push(mut ships, kept.ship)
+    // Both tabs go. Nine seconds on, both ships are still in the water.
+    sail_on(mut d, mut sea, 270, ships)?
+    if list.len(afloat(mut sea, watcher.subject, ships)?) != 2 {
+        return Error(3u64)
+    }
+    // The reloader's page is back and opens its seat again; the closed tab stays closed.
+    let back = provision(mut d, reloader, mut sea)
+    presence(mut sea, back.ship, true, d.now)
+    let mut gone: List[u32] = list.new()
+    list.push(mut gone, closed.ship)
+    sail_on(mut d, mut sea, 60, gone)?
+    if !only(afloat(mut sea, watcher.subject, ships)?, kept.ship) {
+        return Error(4u64)
+    }
+    // A guest opens a seat and never joins its Room.
+    let ghost = store.Caller(issuer: 2, subject: b"ghost")
+    let never = provision(mut d, ghost, mut sea)
+    list.push(mut ships, never.ship)
+    let mut unseen: List[u32] = list.new()
+    list.push(mut unseen, never.ship)
+    sail_on(mut d, mut sea, 330, unseen)?
+    if !only(afloat(mut sea, watcher.subject, ships)?, kept.ship) {
+        return Error(5u64)
+    }
+    // Thirty seconds after the reload the reloader's ship lies where it was anchored.
+    sail_on(mut d, mut sea, 570, list.new())?
+    let Ok(after) = ask(mut sea, b"reloader", None) else {
+        return Error(6u64)
+    }
+    let mut found = false
+    for vessel in after.fleet {
+        if vessel.hull.id == kept.ship {
+            found = vessel.hull.x == lay.x && vessel.hull.z == lay.z
+        }
+    }
+    if !found || back.ship != kept.ship {
+        return Error(7u64)
+    }
+    let Disk(db: take db, ..) = take d
+    result.unwrap(store.close(take db))
+    Ok(())
+}

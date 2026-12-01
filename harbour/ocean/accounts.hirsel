@@ -392,11 +392,12 @@ pub fn step_entries() -> runner.triggers.Entries {
     entries
 }
 
-// Ends the captain's seat in the transaction that ends its session. The row's generation
+// Ends the captain's seat in the transaction that ends its session, or in the world's commit
+// that its captain stayed away. The row's generation
 // passes every seat and Room the world holds for it, so their writes are Stale and their Room
 // admits nobody, and one trigger tells the world to take the ship out of the water. Nothing
 // here waits for a connection to close.
-fn end_seat(mut tx: store.Tx, tables: berths.Tables, captain: Bytes) -> Result[(), Fault] {
+pub fn end_seat(mut tx: store.Tx, tables: berths.Tables, captain: Bytes) -> Result[(), Fault] {
     let Some(take found) = store.fetch(tx, tables.captains, captain) ?=> |_| Storage else {
         return Ok(())
     }
