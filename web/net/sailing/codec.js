@@ -1,3 +1,4 @@
+// @ts-nocheck
 // Shared by generated browser and Node bindings. Descriptors follow std.codec.
 export class Malformed extends Error {
   constructor(message = 'Malformed') { super(message); this.name = 'Malformed'; }

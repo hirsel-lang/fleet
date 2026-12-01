@@ -147,17 +147,14 @@ fn ledger(to: Sender[LedgerCall], take op: ocean.accounts.Op) -> Result[ocean.ac
     ledger_ask(to, Change(take op))
 }
 
-// A live session's View. The query cannot read the clock, so expiry is checked here.
-fn look(to: Sender[LedgerCall], clock: Clock, take q: ocean.accounts.Lookup) -> Result[
-    ocean.accounts.View, u16] waits {
-    let v = viewed(ledger_ask(to, Look(take q)))?
-    if host.wall_ms(clock) >= v.expires_at {
-        return Error(401)
-    }
-    Ok(v)
+// A live session's View; the query refuses a session past its expiry.
+fn look(to: Sender[LedgerCall], take q: ocean.accounts.Lookup) -> Result[ocean.accounts.View,
+    u16] waits {
+    viewed(ledger_ask(to, Look(take q)))
 }
 
-fn ledger_ask(to: Sender[LedgerCall], take request: LedgerAsk) -> Result[ocean.accounts.Reply, u16] waits {
+fn ledger_ask(to: Sender[LedgerCall], take request: LedgerAsk) -> Result[ocean.accounts.Reply,
+    u16] waits {
     let (reply, from): (Sender[Result[ocean.accounts.Reply, u16]], Receiver[Result[
         ocean.accounts.Reply, u16]]) = channel.new(1)
     if let Error(_) = channel.send(to, LedgerCall(request: take request, reply: take reply)) {
@@ -256,7 +253,7 @@ fn random_text(random: Random) -> (String, Bytes) {
     let mut raw: Bytes = list.with_capacity(32)
     list.fill(mut raw, 32, 0)
     host.random(random, mut raw)
-    let text = std.base64.encode_url(raw, false)
+    let text = url64(raw)
     let digest = digest_of(string.as_bytes(text))
     (take text, take digest)
 }
@@ -302,7 +299,7 @@ fn start(p: boat_api.oauth.Provider, w: Worker, take c: ocean.accounts.Credentia
     let endpoints = boat_api.oauth.discover(p) ?=> provider_status
     let (state, state_digest) = random_text(w.random)
     let (verifier, _) = random_text(w.random)
-    let challenge = std.base64.encode_url(digest_of(string.as_bytes(verifier)), false)
+    let challenge = url64(digest_of(string.as_bytes(verifier)))
     let url = boat_api.oauth.authorize(p, endpoints, redirect, state, challenge) ?=> |_| 503u16
     let wrapped = boat_api.oauth.wrap(p, string.into_bytes(take verifier)) ?=> |_| 503u16
     done(ledger(w.ledger, Begin(take c, take state_digest, take wrapped, clone(redirect), to_ocean(
@@ -651,7 +648,9 @@ fn capture_step(p: boat_api.oauth.Provider, w: Worker, user: String, now: u64,
             image.generation || publication.grant_epoch != grant.epoch || publication.target !=
             target {
             if let Some(prior) = view publication.digest {
-                if std.hex.encode(prior) == digest {
+                let mut prior_hex = string.new()
+                std.hex.encode(mut prior_hex, prior)
+                if prior_hex == digest {
                     let Some(rotation_command) = boat_bootstrap(w.origin, artifact, "",
                         w.capture_ca, Some(clone(digest))) else {
                         return Error(503)
@@ -801,17 +800,15 @@ fn watch_steps(take job: StepWatch) waits {
                 }
             }
             if let Ok(sub) = runner.client.subscribe(mut link, entry, (), 5000) {
+                // `changed` returns only when the counter moved, and once for the first image
+                // of each connection.
                 let mut version = 0u64
-                let mut last: Option[u64] = None
                 loop {
-                    match runner.client.seen_at(mut link, sub, version, 3600000) {
+                    match runner.client.changed(mut link, sub, version, 3600000) {
                         Ok(seen) => {
-                            version = seen.version + 1
-                            if last != Some(seen.value) {
-                                last = Some(seen.value)
-                                for wake in wakes {
-                                    let _ = channel.try_send(wake, ())
-                                }
+                            version = seen.version
+                            for wake in wakes {
+                                let _ = channel.try_send(wake, ())
                             }
                         },
                         Error(Deadline(_)) => {},
@@ -921,7 +918,7 @@ fn media_viewer(to: Sender[LedgerCall], clock: Clock, viewer: BoatViewer) -> boo
     let Ok(id) = string.from_utf8(clone(viewer.session)) else {
         return false
     }
-    let Ok(v) = look(to, clock, Identity(clone(id), clone(viewer.subject))) else {
+    let Ok(v) = look(to, Identity(clone(id), clone(viewer.subject))) else {
         return false
     }
     viewer_of(id, v) == Some(clone(viewer))

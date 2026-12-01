@@ -7,10 +7,10 @@ const straight = { turn: 0, sheet: -1, anchored: false };
 
 // A predictor whose sailing steps are recorded by the world tick each one starts from.
 async function predictor() {
-  const binding = await load(wasm), sailing = binding.raw.sailing, step = sailing.step, stepped = [];
-  sailing.step = (frame, limits) => {
+  const binding = await load(wasm), sailing = binding.rawInto.sailing, step = sailing.step, stepped = [];
+  sailing.step = (dest, frame, limits) => {
     stepped.push(Number(new DataView(frame.buffer, frame.byteOffset).getBigUint64(8, true)));
-    return step.call(sailing, frame, limits);
+    return step.call(sailing, dest, frame, limits);
   };
   return { view: new Prediction(binding), stepped };
 }
@@ -139,6 +139,21 @@ laws['5 s between frames'] = async () => {
     throw Error(JSON.stringify(seen));
   return seen;
 };
+
+// The replay a burst or a command causes, for the allocation law check-session.py runs under
+// the heap sampler: a warm predictor on the unwrapped binding re-steps its own ship from the
+// newest image `times` times and returns how many steps each replay took.
+{
+  const view = new Prediction(await load(wasm)), sea = voyage(view, { up: 10, down: 10 });
+  sea.run(5000, 500);
+  globalThis.fleetReplay = times => {
+    for (let i = 0; i < times; i++) {
+      view.replayFrom(view.base);
+      view.raw(view.rawPose);
+    }
+    return view.count - 1;
+  };
+}
 
 const failed = [];
 for (const [name, law] of Object.entries(laws)) {

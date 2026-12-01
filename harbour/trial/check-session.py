@@ -10,7 +10,7 @@ import secrets
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-from browser import Chrome, start
+from browser import Chrome, launched, start
 from room_browser import NEXT_FRAME, closed_port, edge, ocean
 
 
@@ -62,6 +62,38 @@ def render_laws(chrome, origin):
     assert not report["failed"], report["failed"]
 
 
+def cdp(chrome, command, **params):
+    return chrome.call("POST", "/goog/cdp/execute", {"cmd": command, "params": params})
+
+
+# The bug (study 8049 lane C): every replayed step allocated its argument copy, its result
+# bytes and a hull object, so a 22-image burst left work for the collector in the frame it
+# landed in. Replay after warm-up must allocate nothing in the predictor or the sailing
+# binding: V8's sampling heap profiler, counting collected objects too, finds no sample
+# whose allocating frame is in either script.
+def replay_allocates_nothing(chrome):
+    steps = chrome.guest("return fleetReplay(200)")
+    assert steps > 0, steps
+    cdp(chrome, "HeapProfiler.enable")
+    cdp(chrome, "HeapProfiler.startSampling", samplingInterval=64,
+        includeObjectsCollectedByMajorGC=True, includeObjectsCollectedByMinorGC=True)
+    try:
+        chrome.guest("return fleetReplay(5000)")
+    finally:
+        profile = cdp(chrome, "HeapProfiler.stopSampling")["profile"]
+        cdp(chrome, "HeapProfiler.disable")
+    found, pending = {}, [profile["head"]]
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("children", ()))
+        frame = node["callFrame"]
+        if node["selfSize"] and frame["url"].endswith(("/net/prediction.js", "/net/sailing/index.js")):
+            site = f'{frame["url"].rsplit("/", 1)[1]}:{frame["lineNumber"] + 1} {frame["functionName"]}'
+            found[site] = found.get(site, 0) + node["selfSize"]
+    print(f"Replay allocation over 5000 replays of {steps} steps:", found or "none", flush=True)
+    assert not found, found
+
+
 def run_pair(a, b, origin, config):
     first = open_captain(a, origin, "north")
     second = open_captain(b, origin, "south")
@@ -69,6 +101,7 @@ def run_pair(a, b, origin, config):
     print("60 and 120 Hz local prediction and reconciliation:", motion, flush=True)
     laws = a.guest((ROOT / "sim" / "browser-prediction.js").read_text())
     print("Own-ship clock, command lead and replay laws:", laws, flush=True)
+    replay_allocates_nothing(a)
     assert first["ship"] != second["ship"]
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"
@@ -189,8 +222,8 @@ def check(args):
         # Harbour takes the ocean's address at start, and both ocean runs below listen there.
         ocean_port = closed_port()
         wire = f"127.0.0.1:{ocean_port}"
-        port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
-                                          "--origin", origin],
+        port = stack.enter_context(start(launched(args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
+                                                   "--origin", origin),
                                          path / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$"))
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                           r"started successfully on port (\d+)"))

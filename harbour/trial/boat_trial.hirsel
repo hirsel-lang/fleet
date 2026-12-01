@@ -331,13 +331,12 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     let hub = task.spawn(tasks, bytes 8388608, ocean.agents.Hub(ports: take ports,
         credential: runner.credential.shared(credential), requests: take receive),
         ocean.agents.serve)
-    let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
-        channel.new(16)
+    let (media_to, media_inbox): (media.seats.Desk, media.seats.Inbox) = media.seats.desk(16)
     let media_worker = task.spawn(tasks, bytes media.seats.service_bytes(), media.seats.Service(
         tasks, net, clock, random, errors, room: peers.sfu, credential: take credential,
-        calls: take media_calls), media.seats.serve)
+        inbox: take media_inbox), media.seats.serve)
     let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
-    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
+    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: media.seats.another(
         media_to), calls: take boat_calls), serve_boats)
     let (verify, checks): (Sender[BoatVerify], Receiver[BoatVerify]) = channel.new(16)
     let (calls, trial_calls): (Sender[TrialCall], Receiver[TrialCall]) = channel.new(16)
@@ -361,7 +360,7 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
         Harbour(web_files: arc.share(web_files), browser: Some(BrowserSite(private_dir, random,
             requests: channel.sender(requests), origin: clone(origin), guest_origin: clone(origin),
-            media: channel.sender(media_to), boats: channel.sender(boats), accounts: None)),
+            media: media.seats.another(media_to), boats: channel.sender(boats), accounts: None)),
             agent: None)
     }
     let mut listeners: List[Listener] = list.new()

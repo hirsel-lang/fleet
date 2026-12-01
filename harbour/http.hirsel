@@ -13,14 +13,14 @@ fn document_headers(mut reply: std.http.Response) -> Result[(), std.http.Handler
 }
 
 fn asset(req: std.http.Request, files: std.assets.Manifest) -> Result[std.http.Outcome,
-    std.http.HandlerError] {
+    std.http.HandlerError] waits {
     let mut reply = std.assets.respond(req, files)?
     document_headers(mut reply)?
     Ok(Reply(take reply))
 }
 
 fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     asset(req, state.web_files)
 }
 
@@ -104,19 +104,22 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let (port, peers, origin, mock_origin) = listen_port(argv)?
     let mock: Option[(String, Bytes)] = match take mock_origin {
         Some(take mock_at) => {
-            let pem = std.file.read_bounded(private_dir, "boat-mock.pem", 8192) ?=> |_| Exit(
+            let mut pem: Bytes = list.new()
+            std.file.read_bounded(private_dir, mut pem, "boat-mock.pem", 8192) ?=> |_| Exit(
                 status: 2)
             Some((take mock_at, take pem))
         },
         None => None,
     }
     let mock_capture: Option[(String, String)] = if let Some(_) = view mock {
-        match std.file.read_string_bounded(private_dir, "mock-capture-origin", 80) {
-            Ok(take alias) => {
+        let mut alias = string.new()
+        match std.file.read_string_bounded(private_dir, mut alias, "mock-capture-origin", 80) {
+            Ok(_) => {
                 if !string.starts_with(alias, "https://localhost:") {
                     return Error(Exit(status: 2))
                 }
-                let ca = std.file.read_string_bounded(private_dir, "mock-capture-ca",
+                let mut ca = string.new()
+                std.file.read_string_bounded(private_dir, mut ca, "mock-capture-ca",
                     512) ?=> |_| Exit(status: 2)
                 Some((take alias, take ca))
             },
@@ -127,13 +130,17 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     }
     let boat = BoatConfig(vars, client_secret: secret.share(client_secret),
         wrapping_key: secret.share(wrapping_key), mock: take mock, mock_capture: take mock_capture)
-    let helper = match std.file.read_bounded(web, "guest/desktop.py", 65536) {
-        Ok(body) => Some(std.hex.encode(digest_of(body))),
+    let mut helper_body: Bytes = list.new()
+    let helper = match std.file.read_bounded(web, mut helper_body, "guest/desktop.py", 65536) {
+        Ok(_) => {
+            let mut digest = string.new()
+            std.hex.encode(mut digest, digest_of(helper_body))
+            Some(take digest)
+        },
         Error(_) => None,
     }
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port),
-        128))
+    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port), 128))
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[Harbour] = std.router.builder()

@@ -77,9 +77,12 @@ export class HarbourSession {
   // principal: the session's public principal key; SDK durable state is kept per principal.
   // account: the browser session id. The link subscribes to its `accounts.own` view and hands
   // each value to onAccount (a Page, or null once the session is no longer live). A captain's
-  // link is bound to that session and to nothing else, so the Place closes it with 4401 only
-  // when the session is retired, fenced or expired. The link then leaves its Room and
-  // onAccount(null) reports the end, without a request.
+  // link is bound to that session and to nothing else, so the Place closes it with 4402
+  // (BindingRevoked) when the session is retired or fenced, and with 4401 when the session's
+  // own expiry passes or a probe goes unanswered; on 4401 the SDK binds again with a fresh
+  // credential, which the gateway refuses once the session has ended. On 4402 the SDK asks for
+  // no credential, the link leaves its Room and onAccount(null) reports the end, without a
+  // request.
   constructor({ name = null, credential, principal = 'guest', csrf = () => '', account = null,
     onAccount, onQueue, onError, onFrame } = {}, prediction) {
     Object.assign(this, { name, credential, principal, csrf, account, onAccount, onQueue, onError,
@@ -144,22 +147,20 @@ export class HarbourSession {
         // Each Hello and refresh mints a fresh short-lived credential; it is never stored.
         credential: async () => {
           if (this.link !== link) throw new Refused(409, 'Identity changed');
-          if (link.place?.lastCloseCode === 4401) {
-            // The Place closed this link because its session is no longer live. Leave the Room
-            // and say so; no credential is minted for a dead session.
-            this.ended(link);
-            throw new Refused(401, 'Session ended');
+          try {
+            return encoder.encode(await this.credential());
+          } catch (error) {
+            // The gateway mints nothing for a session that has ended; the SDK is then unbound.
+            this.refuse(link, new Refused(undefined, 'Unbound'));
+            throw error;
           }
-          return encoder.encode(await this.credential());
         },
-        socket: (address, protocol) => new WebSocket(address, protocol),
-        onState: (state, closeCode) => {
-          if (state === 'Backoff') {
-            this.refuse(link, new Refused(undefined,
-              closeCode === undefined ? 'Connection lost' : `WebSocket close ${closeCode}`));
-          } else if (['ConnectDenied', 'Fenced', 'Unbound', 'Incompatible', 'StorageUnavailable'].includes(state)) {
-            this.refuse(link, new Refused(undefined, state));
-          }
+        // The generated Place has no connection-state listener at this pin, so the link reads
+        // each socket's Close code itself, by the SDK's own rule for it.
+        socket: (address, protocol) => {
+          const socket = new WebSocket(address, protocol);
+          socket.addEventListener('close', event => this.closed(link, event.code));
+          return socket;
         },
         onPublication: unit => {
           if (link.account && unit.handle === link.account.id) return this.readAccount(link);
@@ -227,6 +228,18 @@ export class HarbourSession {
       if (this.link === link) await this.detach();
       throw link.refusal ?? error;
     }
+  }
+
+  // A socket of `link` closed with `code`. 4402: the Place revoked the binding and the SDK
+  // stays down. 4401, and 1008 before Welcome: the SDK asks for a fresh credential and binds
+  // again by itself. Anything else ends this link, and the page opens another.
+  closed(link, code) {
+    if (code === 4402) return this.ended(link);
+    if (code === 4401 || code === 1008 && link.opening) return;
+    const reason = code === 4403 ? 'ConnectDenied' :
+      [1007, 1008, 1009, 4404].includes(code) ? 'Incompatible' :
+      [0, 1005, 1006, 1015].includes(code) ? 'Connection lost' : `WebSocket close ${code}`;
+    this.refuse(link, new Refused(undefined, reason));
   }
 
   ended(link) {

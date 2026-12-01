@@ -24,7 +24,8 @@ pub fn main(argv: Args, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Cloc
         let Some(path) = args.get(argv, 1) else {
             fail("decode needs a file")
         }
-        let records = result.unwrap(std.file.read(files, path))
+        let mut records: Bytes = list.new()
+        result.unwrap(std.file.read(files, mut records, path))
         decode_all(records, mut text)
     } else if mode == "measure" {
         measure(number(argv, 1), vars, files, n, tasks, clock, out, mut text)
@@ -96,7 +97,7 @@ fn script(argv: Args, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Clock,
     string.push(mut text, ", \"drawn\": ")
     rects(drawn, mut text)
     string.push(mut text, ", \"image\": \"")
-    string.push(mut text, std.hex.encode(pixels))
+    std.hex.encode(mut text, pixels)
     string.push(mut text, "\", \"cursor\": ")
     cursor_json(cursor, mut text)
     string.push(mut text, ", \"pointer\": [\(px), \(py)]}\n")
@@ -135,7 +136,8 @@ fn measure(ms: u64, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Clock, o
             let t0 = host.mono_ns(clock)
             check(x11.read(mut d, r, mut pixels))
             let t1 = host.mono_ns(clock)
-            let packed = std.flate.encode(Raw, pixels, 1)
+            let mut packed: Bytes = list.new()
+            std.flate.encode(mut packed, Raw, pixels, 1)
             let t2 = host.mono_ns(clock)
             let rw: u64 = int.widen(r.width)
             let rh: u64 = int.widen(r.height)
@@ -157,7 +159,8 @@ fn measure(ms: u64, vars: Env, files: Dir, n: Net, tasks: Tasks, clock: Clock, o
     let t0 = host.mono_ns(clock)
     check(x11.read(mut d, x11.wire.Rect(x: 0, y: 0, width: w, height: h), mut pixels))
     let t1 = host.mono_ns(clock)
-    let packed = std.flate.encode(Raw, pixels, 1)
+    let mut packed: Bytes = list.new()
+    std.flate.encode(mut packed, Raw, pixels, 1)
     let t2 = host.mono_ns(clock)
     string.push(mut text,
         "], \"screen\": [\(list.len(pixels)), \(t1 - t0), \(list.len(packed)), \(t2 - t1)]}\n")
@@ -311,7 +314,7 @@ fn decode_one(tag: String, p: Bytes, mut setup: Option[x11.wire.Setup], mut text
             None => fail("GetImage before setup"),
         }
         string.push(mut text, "\"")
-        string.push(mut text, std.hex.encode(pixels))
+        std.hex.encode(mut text, pixels)
         string.push(mut text, "\"")
     } else {
         fail("unknown record \(tag)")

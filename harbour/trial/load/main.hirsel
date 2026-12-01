@@ -48,7 +48,8 @@ fn token(seed: String, index: u64) -> Bytes {
     for byte in digest {
         list.push(mut raw_digest, byte)
     }
-    let hex = std.hex.encode(raw_digest)
+    let mut hex = string.new()
+    std.hex.encode(mut hex, raw_digest)
     let raw = string.as_bytes(hex)
     let mut b: Bytes = list.with_capacity(list.len(raw))
     list.append(mut b, raw)

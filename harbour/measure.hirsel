@@ -25,12 +25,12 @@ fn mount_measure(mut routes: std.router.Builder[Harbour]) {
 // The signed name comes from the captain attached to the media request.
 fn set_measure_cookie(mut reply: std.http.Response, site: BrowserSite, captain: String) -> Result[
     (), std.http.HandlerError] waits {
-    let Ok(key) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
+    let Ok(key) = read_file(site.private_dir, "measure.key", 32) else {
         return Ok(())
     }
-    let mut value = std.hex.encode(string.as_bytes(captain))
+    let mut value = hex_of(string.as_bytes(captain))
     string.push_char(mut value, '.')
-    string.push(mut value, std.hex.encode(mac_bytes(key, string.as_bytes(captain))))
+    string.push(mut value, hex_of(mac_bytes(key, string.as_bytes(captain))))
     let mut cookie: Bytes = list.new()
     let _ = std.http_cookie.write_set_cookie(mut cookie, b"fleet-receiver", string.as_bytes(value),
         None, Some(b"/"), None, None, string.starts_with(site.origin, "https://"), true, Some(
@@ -43,7 +43,7 @@ fn measured_captain(req: std.http.Request, site: BrowserSite) -> Option[String] 
         return None
     }
     let mut pairs: List[std.http_cookie.Pair] = list.new()
-    if let Error(_) = std.http_cookie.parse_cookie(raw, 32, mut pairs) {
+    if let Error(_) = std.http_cookie.parse_cookie(mut pairs, raw, 32) {
         return None
     }
     for pair in pairs {
@@ -55,13 +55,13 @@ fn measured_captain(req: std.http.Request, site: BrowserSite) -> Option[String] 
             let Some((name, tag)) = std.string.split_once(text, ".") else {
                 return None
             }
-            let Some(bytes_name) = std.hex.decode(string.as_bytes(name)) else {
+            let Some(bytes_name) = unhex(string.as_bytes(name)) else {
                 return None
             }
-            let Ok(key) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
+            let Ok(key) = read_file(site.private_dir, "measure.key", 32) else {
                 return None
             }
-            if std.hmac.equal(string.as_bytes(tag), string.as_bytes(std.hex.encode(mac_bytes(key,
+            if std.hmac.equal(string.as_bytes(tag), string.as_bytes(hex_of(mac_bytes(key,
                 bytes_name)))) {
                 if let Ok(decoded) = string.from_utf8(take bytes_name) {
                     return Some(decoded)
@@ -95,7 +95,7 @@ fn device_cap(dir: Dir, scope: String, references: List[String]) -> Result[u8, (
     string.push_char(mut prefix, '-')
     while let Some(item) = std.dir.next(mut walk) ?=> |_| () {
         if string.starts_with(item.name, prefix) && string.ends_with(item.name, ".json") {
-            let content = std.file.read_bounded(dir, item.name, 32768) ?=> |_| ()
+            let content = read_file(dir, item.name, 32768) ?=> |_| ()
             let record = std.json.decode_typed(wire, take content, 32768) ?=> |_| ()
             if record.scope == scope && list.contains(references, record.captain) {
                 cap = order.min(cap, record.cap)
@@ -113,7 +113,7 @@ fn join_limit(dir: Dir, device: media.seats.Device) -> Result[u8, u16] waits {
     }
     let wire: std.json.Format[List[String]] = result.unwrap(std.json.typed())
     let mut refs: List[String] = list.new()
-    match std.file.read_bounded(dir, "measure-references.json", 65536) {
+    match read_file(dir, "measure-references.json", 65536) {
         Ok(take raw) => {
             refs = std.json.decode_typed(wire, take raw, 65536) ?=> |_| 503u16
         },
@@ -131,7 +131,7 @@ fn join_limit(dir: Dir, device: media.seats.Device) -> Result[u8, u16] waits {
 
 fn measure_sources(dir: Dir) -> Result[List[u32], u16] waits {
     let fmt: std.json.Format[List[u32]] = result.unwrap(std.json.typed())
-    let raw = std.file.read_bounded(dir, "measure-sources.json", 512) ?=> |_| 503u16
+    let raw = read_file(dir, "measure-sources.json", 512) ?=> |_| 503u16
     let sources = std.json.decode_typed(fmt, take raw, 512) ?=> |_| 503u16
     if list.len(sources) != 8 {
         return Error(503)
@@ -152,11 +152,11 @@ fn measure_get(req: std.http.Request, _scratch: Region, mut _out: std.http.Respo
         let mut nonce: Bytes = list.with_capacity(16)
         list.fill(mut nonce, 16, 0)
         host.random(site.random, mut nonce)
-        let run = std.hex.encode(nonce)
-        let Ok(root) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
+        let run = hex_of(nonce)
+        let Ok(root) = read_file(site.private_dir, "measure.key", 32) else {
             return Ok(Reply(std.http.response(503, b"", false)?))
         }
-        let key = std.hex.encode(mac_bytes(root, string.as_bytes(run)))
+        let key = hex_of(mac_bytes(root, string.as_bytes(run)))
         let sources = match measure_sources(site.private_dir) {
             Ok(take ids) => take ids,
             Error(status) => return bare(status),
@@ -164,7 +164,9 @@ fn measure_get(req: std.http.Request, _scratch: Region, mut _out: std.http.Respo
         let setup = MeasureSetup(captain: take captain, run: take run, key: take key,
             sources: take sources)
         let format: std.json.Format[MeasureSetup] = result.unwrap(std.json.typed())
-        let data = result.unwrap(std.json.to_string(format, setup))
+        let mut data = string.new()
+        let mut scratch: Bytes = list.new()
+        result.unwrap(std.json.push_typed(mut data, format, setup, mut scratch))
         return measure_body(200, clone(string.as_bytes(data)), b"application/json")
     }
     let (file, mime) = if path == b"/measure" {
@@ -172,7 +174,7 @@ fn measure_get(req: std.http.Request, _scratch: Region, mut _out: std.http.Respo
     } else {
         ("measure.js", b"text/javascript; charset=utf-8")
     }
-    match std.file.read_bounded(site.private_dir, file, 65536) {
+    match read_file(site.private_dir, file, 65536) {
         Ok(take body) => measure_body(200, take body, mime),
         Error(_) => Ok(Reply(std.http.response(503, b"", false)?)),
     }
@@ -195,18 +197,19 @@ fn measure_post(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
     let Some(mac) = std.http.field(req, b"x-measure-signature") else {
         return Ok(Reply(std.http.response(403, b"", false)?))
     }
-    if list.len(run) != 32 || std.hex.decode(run) == None {
+    if list.len(run) != 32 || unhex(run) == None {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
-    let Ok(root) = std.file.read_bounded(site.private_dir, "measure.key", 32) else {
+    let Ok(root) = read_file(site.private_dir, "measure.key", 32) else {
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
     let key = mac_bytes(root, run)
-    let body = match std.http.read_body(mut out) {
-        Ok(take b) => take b,
-        Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
+    let mut body: Bytes = list.new()
+    if let Error(problem) = std.http.read_body(mut out, mut body) {
+        return Ok(Reply(std.http.response(problem.status, b"", true)?))
     }
-    let signature = std.hex.encode(mac_bytes(key, body))
+    let mut signature = string.new()
+    std.hex.encode(mut signature, mac_bytes(key, body))
     if !std.hmac.equal(mac, string.as_bytes(signature)) {
         return Ok(Reply(std.http.response(403, b"", false)?))
     }

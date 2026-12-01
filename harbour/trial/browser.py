@@ -28,6 +28,11 @@ def wait_listener(process, port):
     raise RuntimeError(f"Service exited before listening on {port} ({process.returncode})")
 
 
+def launched(executable, *arguments):
+    """A built executable under the launcher: Harbour's Net Resolve grant needs its resolver."""
+    return [os.environ.get("HIRSEL", "hirsel"), "launcher", "run", str(executable), "--", *arguments]
+
+
 @contextmanager
 def start(command, log, ready, *, cwd=ROOT):
     with log.open("wb") as out, subprocess.Popen(

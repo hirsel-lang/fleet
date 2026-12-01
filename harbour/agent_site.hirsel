@@ -28,7 +28,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     list.push(mut origins, clone(origin))
     let server = arc.new(mcp.server.Server(identity: mcp.rpc.Identity(name: "Fleet Harbour",
         version: "1"), origins: take origins, tools: Fixed(ocean.agents.tools),
-        resources: list.new(), event_max: 32768, producer_bytes: 1048576, producer_steps: 1000000))
+        resources: list.new(), event_max: 32768, producer_bytes: 1048576, producer_steps: 1000000,
+        challenge: string.from("Bearer")))
     let (take registry, take sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 32,
         3600000))
     let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
@@ -36,13 +37,13 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let ports = ocean.bridge.Ports(address: peers.ocean, keys: result.unwrap(
         runner.client.entry_keys(code.describe(ocean.main.register))), net, clock, tasks, random,
         errors)
-    let (media_to, media_calls): (Sender[media.seats.Call], Receiver[media.seats.Call]) =
-        channel.new(16)
+    let (media_to, media_inbox): (media.seats.Desk, media.seats.Inbox) = media.seats.desk(16)
     let (boats, boat_calls): (Sender[BoatCall], Receiver[BoatCall]) = channel.new(16)
-    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: channel.sender(
+    let guests = task.spawn(tasks, bytes 16777216, BoatService(clock, media: media.seats.another(
         media_to), calls: take boat_calls), serve_boats)
-    let gateway = match std.file.read_bounded(private_dir, "gateway.token", 32) {
-        Ok(take token) => {
+    let mut token: Bytes = list.new()
+    let gateway = match std.file.read_bounded(private_dir, mut token, "gateway.token", 32) {
+        Ok(_) => {
             let gateway_seed: Bytes = clone(token)
             let watch_seed: Bytes = clone(token)
             let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
@@ -55,7 +56,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 ocean.agents.serve)
             let media = task.spawn(tasks, bytes media.seats.service_bytes(), media.seats.Service(
                 tasks, net, clock, random, errors, room: peers.sfu, credential: take credential,
-                calls: take media_calls), media.seats.serve)
+                inbox: take media_inbox), media.seats.serve)
             let (ledger_to, ledger_calls): (Sender[LedgerCall], Receiver[LedgerCall]) = channel.new(
                 32)
             let ledger_task = task.spawn(tasks, bytes 16777216, LedgerTask(
@@ -90,8 +91,9 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 wakes: take wakes), watch_steps))
             let worker_task = task.spawn(tasks, bytes 33554432, Desk(worker: take worker,
                 calls: take worker_calls), serve_worker)
-            let place_key = match std.file.read_bounded(private_dir, "place.key", 128) {
-                Ok(take der) => match secret.seal(take der, "sign(ed25519)") {
+            let mut der: Bytes = list.new()
+            let place_key = match std.file.read_bounded(private_dir, mut der, "place.key", 128) {
+                Ok(_) => match secret.seal(take der, "sign(ed25519)") {
                     Ok(take k) => Some(take k),
                     Error(_) => None,
                 },
@@ -111,7 +113,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         if let Some((_, _, _, _, _, _, _, site)) = view gateway {
             state.browser = Some(BrowserSite(private_dir, random, requests: channel.sender(
                 requests), origin: clone(origin), guest_origin: clone(guest_origin),
-                media: channel.sender(media_to), boats: channel.sender(boats), accounts: Some(
+                media: media.seats.another(media_to), boats: channel.sender(boats), accounts: Some(
                 share_site(site))))
             let params = ocean.agents.Params(requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =

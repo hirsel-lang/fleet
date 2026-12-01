@@ -85,25 +85,29 @@ fn pump(take peer: Peer) waits {
     }
     if let Ok(take joined) = take room {
         let mut r = take joined
+        // The peer wakes a fixed phase after each world tick edge (one grid for both), so an
+        // image leaves the same time after the tick that made it, every time.
+        runner.room_client.tick_at(mut r, world.PUBLISH_PHASE_NS, world.TICK_NS)
         let mut messages: List[runner.room_client.RoomIn[world.Snapshot, world.Intent]] = list.new()
         let mut last_tick: Option[u64] = None
         let mut recipient: Option[u32] = None
         let mut shown = false
         let commands: std.codec.Codec[world.Intent] = std.codec.of()
         while latest.read(alive) {
-            let start = host.mono_ns(clock)
+            // The captain may send at most 8 commands, 8 KiB in all, per world tick.
+            let mut count = 0u32
+            let mut remaining = 8192u64
             let mut left = false
             let mut gap = false
-            let mut remaining = 8192u64
-            let mut count = 0u32
-            for _ in 0u64 .. 8u64 {
+            loop {
                 list.clear(mut messages)
-                if let Ok(true) = runner.room_client.try_next(mut r, mut messages) {} else {
-                    left = true
-                    break
-                }
-                if list.len(messages) == 0 {
-                    break
+                match runner.room_client.try_next(mut r, mut messages) {
+                    Ok(None) => break,
+                    Ok(Some(true)) => {},
+                    _ => {
+                        left = true
+                        break
+                    },
                 }
                 for event in messages {
                     match event {
@@ -152,7 +156,7 @@ fn pump(take peer: Peer) waits {
                 }
                 last_tick = Some(current.tick)
             }
-            host.sleep_until(clock, start + 33333333)
+            let _ = runner.room_client.wait_tick(mut r)
         }
         let _ = runner.room_client.leave(take r)
     }
@@ -362,7 +366,7 @@ pub fn run(take job: Job) waits {
                     if let Some(ship) = prior {
                         retire(mut peers, mut leaving, ship)
                     }
-                    let answer: Result[Opened, berths.Refusal] = match take opened {
+                    let answer = match take opened {
                         Ok(take session) => {
                             let (ship, generation) = (session.ship, session.generation)
                             list.push(mut peers, seat_peer(env, caller, take session))

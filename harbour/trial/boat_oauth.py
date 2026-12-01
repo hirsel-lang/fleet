@@ -564,8 +564,7 @@ class Processes:
             if status == 78 and attempt == 0:
                 log.write(b"Ocean mock fixture starting one standalone install\n")
                 log.flush()
-                subprocess.run([str(self.root / "bin/ocean"), "--listen", "127.0.0.1:0", "--origin",
-                                self.origin, "--hirsel-install"], cwd=self.root,
+                subprocess.run([str(self.root / "bin/ocean"), "--hirsel-install"], cwd=self.root,
                                env=self.env, check=True, stdout=log, stderr=log)
                 continue
             raise Fail(f"ocean did not listen (status {status})")

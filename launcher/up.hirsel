@@ -84,7 +84,8 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
         return Error(Invalid("Set FLY_API_TOKEN for the Fly Exec grant"))
     }
     let prefix = env_or(env, "FLEET_HIRSEL_PREFIX", "")
-    let pin = std.file.read_string_bounded(repo, "HIRSEL-PIN", 128) ?=> |_| Io("HIRSEL-PIN")
+    let mut pin = string.new()
+    std.file.read_string_bounded(repo, mut pin, "HIRSEL-PIN", 128) ?=> |_| Io("HIRSEL-PIN")
     let revision = git_revision(ctx, cfg, None)?
     let mut image = string.from("hirsel-fleet:")
     string.push(mut image, revision)
@@ -103,7 +104,8 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
     run(ctx, take tar)?
     host.remove(scratch, "source.tar") ?=> |_| Io("source.tar")
     let source_dir = host.open_dir(scratch, "source") ?=> |_| Io("source")
-    let committed_pin = std.file.read_string_bounded(source_dir, "HIRSEL-PIN", 128) ?=> |_| Io(
+    let mut committed_pin = string.new()
+    std.file.read_string_bounded(source_dir, mut committed_pin, "HIRSEL-PIN", 128) ?=> |_| Io(
         "committed HIRSEL-PIN")
     if std.string.trim_ascii(pin) != std.string.trim_ascii(committed_pin) {
         return Error(Invalid("Commit HIRSEL-PIN before deploying"))
@@ -149,7 +151,8 @@ fn addresses_path(member: String) -> String {
 
 // The member's public address from its live dev session's address record.
 fn dev_address(repo: Dir, member: String) -> Option[String] waits {
-    let Ok(text) = std.file.read_string_bounded(repo, addresses_path(member), 4096) else {
+    let mut text = string.new()
+    if let Error(_) = std.file.read_string_bounded(repo, mut text, addresses_path(member), 4096) {
         return None
     }
     let Some(at) = string.find(text, 0, "\"public\":\"") else {
@@ -172,12 +175,17 @@ fn clear_address(repo: Dir, member: String) -> Result[(), Error] waits {
 
 fn nginx_config(repo: Dir, work: Dir, port: u16, site: String, ocean: String) -> Result[(),
     Error] waits {
-    let template = std.file.read_string_bounded(repo, "launcher/nginx.conf", 16384) ?=> |_| Io(
+    let mut template = string.new()
+    std.file.read_string_bounded(repo, mut template, "launcher/nginx.conf", 16384) ?=> |_| Io(
         "launcher/nginx.conf")
     let mut listen = string.from("127.0.0.1:")
     string.push_u64(mut listen, int.widen(port))
-    let text = string.replace(string.replace(string.replace(template, "@LISTEN@", listen),
-        "@SITE@", site), "@OCEAN@", ocean)
+    let mut listening = string.new()
+    std.string.push_replaced(mut listening, template, "@LISTEN@", listen)
+    let mut sited = string.new()
+    std.string.push_replaced(mut sited, listening, "@SITE@", site)
+    let mut text = string.new()
+    std.string.push_replaced(mut text, sited, "@OCEAN@", ocean)
     std.file.write(work, "nginx.conf", processes.copy_bytes(text)) ?=> |_| Io("nginx.conf")
     Ok(())
 }
@@ -197,11 +205,11 @@ fn wait_addresses(ctx: processes.Context, mut running: processes.Group, repo: Di
     }
 }
 
-fn serve(ctx: processes.Context, cfg: Config, repo: Dir, work: Dir, port: u16, mut running:
-    processes.Group) -> Result[(), Error] waits {
+fn serve(ctx: processes.Context, cfg: Config, repo: Dir, work: Dir, port: u16,
+    mut running: processes.Group) -> Result[(), Error] waits {
     let absolute = policy.path(cfg.root, LOCAL_STATE)
-    processes.add(ctx, mut running, processes.command("dev", "work", "dev\n.", cfg.hirsel)) ?=>
-        Process
+    processes.add(ctx, mut running, processes.command("dev", "work", "dev\n.",
+        cfg.hirsel)) ?=> Process
     let (site, ocean) = wait_addresses(ctx, mut running, repo)?
     nginx_config(repo, work, port, site, ocean)?
     let mut nginx = processes.command("nginx", "work", "-p", list.new())
@@ -238,8 +246,7 @@ fn local(ctx: processes.Context, cfg: Config, repo: Dir, work: Dir) -> Result[()
     Ok(stopped ?=> Process)
 }
 
-fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env) -> Result[(), Error]
-    waits {
+fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env) -> Result[(), Error] waits {
     let Some(root) = args.get(argv, 0) else {
         return Error(Invalid("Fleet checkout required"))
     }
@@ -254,7 +261,8 @@ fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env) -> Result[(), 
     if hirsel_source == "" {
         return Error(Invalid("Set FLEET_HIRSEL_SOURCE to the pinned checkout"))
     }
-    let pin = std.file.read_string_bounded(repo, "HIRSEL-PIN", 128) ?=> |_| Io("HIRSEL-PIN")
+    let mut pin = string.new()
+    std.file.read_string_bounded(repo, mut pin, "HIRSEL-PIN", 128) ?=> |_| Io("HIRSEL-PIN")
     if std.string.trim_ascii(pin) != git_revision(ctx, cfg, Some(hirsel_source))? {
         return Error(Invalid("Hirsel checkout must match HIRSEL-PIN"))
     }

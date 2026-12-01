@@ -1,7 +1,7 @@
 // Private Boat account authority. Only the gateway's service subject can run
 // these recovered transactions. Arguments hold digests and wrapped token bytes,
 // never a cookie, CSRF token, verifier or provider token in clear.
-const SESSION_MS: u64 = 86400000
+pub const SESSION_MS: u64 = 86400000
 
 const CEREMONY_MS: u64 = 300000
 
@@ -204,8 +204,9 @@ fn now(mut tx: store.Tx) -> u64 {
 
 // The Place's bind reader asks this at each release of a captain's
 // connection, on the newest committed Snapshot.
+// The binding carries the session's expiry, so the Place ends the wire at that time itself.
 pub fn session_live(reader: store.Reader, snap: store.Snapshot, tables: berths.Tables, id: String,
-    subject: Bytes, at: u64) -> bool waits {
+    subject: Bytes) -> bool waits {
     let t = view tables.account
     let Ok(Some(row)) = store.get(reader, snap, t.sessions, id) else {
         return false
@@ -216,7 +217,7 @@ pub fn session_live(reader: store.Reader, snap: store.Snapshot, tables: berths.T
     let Ok(Some(grant)) = store.get(reader, snap, t.grants, user) else {
         return false
     }
-    row.subject == subject && at < row.expires_at && grant.fence == row.epoch
+    row.subject == subject && row.expires_at != 0 && grant.fence == row.epoch
 }
 
 pub fn captain_subject(user: String) -> Bytes {
@@ -227,8 +228,10 @@ pub fn captain_subject(user: String) -> Bytes {
     for byte in digest {
         list.push(mut fingerprint, byte)
     }
+    let mut text = string.new()
+    std.base64.encode(mut text, fingerprint)
     let mut subject = std.http.copy_bytes(b"boat/")
-    std.base64.encode(fingerprint, mut subject)
+    list.append(mut subject, string.as_bytes(text))
     take subject
 }
 
@@ -264,13 +267,13 @@ fn fresh_session(mut tx: store.Tx, t: berths.Private, f: Fresh, subject: Bytes, 
     Ok(row)
 }
 
-// A session row that is not retired and, when signed in, whose grant keeps the
-// same fence. Expiry needs the clock, so the caller checks `expires_at`.
+// A session row that is not retired, not past its expiry and, when signed in, whose grant
+// keeps the same fence. A subscription that read a live row reruns when the expiry passes.
 fn live_row(tx: store.Tx, t: berths.Private, id: String) -> Result[berths.Session, Fault] {
     let Some(row) = store.fetch(tx, t.sessions, id) ?=> |_| Storage else {
         return Error(Unauthorized)
     }
-    if row.expires_at == 0 {
+    if row.expires_at == 0 || store.is_due(tx, row.expires_at) ?=> |_| Storage {
         return Error(Unauthorized)
     }
     if let Some(user) = view row.user {
@@ -287,15 +290,6 @@ fn live_row(tx: store.Tx, t: berths.Private, id: String) -> Result[berths.Sessio
 fn cookie_row(tx: store.Tx, t: berths.Private, c: Credential) -> Result[berths.Session, Fault] {
     let row = live_row(tx, t, c.id)?
     if list.len(c.digest) != 32 || !std.hmac.equal(row.digest, c.digest) {
-        return Error(Unauthorized)
-    }
-    Ok(row)
-}
-
-fn session(tx: store.Tx, t: berths.Private, c: Credential, at: u64) -> Result[berths.Session,
-    Fault] {
-    let row = cookie_row(tx, t, c)?
-    if at >= row.expires_at {
         return Error(Unauthorized)
     }
     Ok(row)
@@ -692,8 +686,7 @@ fn current_publication(tx: store.Tx, tables: berths.Tables, ship: u32, row: bert
     Ok(Paired(ship, captain: clone(account.captain), publication: clone(row)))
 }
 
-// Gateway reads. A query commits nothing; the gateway compares `expires_at`
-// with its own clock.
+// Gateway reads. A query commits nothing.
 pub fn look(tx: store.Tx, tables: berths.Tables, caller: runner.Caller, take q: Lookup) -> Result[
     runner.Answer[Result[View, Fault]], Capacity] {
     Ok(runner.Answer(value: looked(tx, tables, caller, take q), covers: runner.covers()))
@@ -800,7 +793,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Viewed(view_of(tx, tables, row)?))
         },
         ClaimDevice(take c, take subject) => {
-            let mut row = session(tx, t, c, at)?
+            let mut row = cookie_row(tx, t, c)?
             if row.user != None || !list.starts_with(subject, b"device/") {
                 return Error(Forbidden)
             }
@@ -815,7 +808,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Viewed(view_of(tx, tables, row)?))
         },
         Touch(take c) => {
-            let row = session(tx, t, c, at)?
+            let row = cookie_row(tx, t, c)?
             if let Some(user) = view row.user {
                 if let Some(take found) = store.fetch(tx, t.grants, user) ?=> |_| Storage {
                     let mut grant = take found
@@ -826,7 +819,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Done)
         },
         Begin(take c, take state, take verifier, take redirect, take endpoints) => {
-            let _ = session(tx, t, c, at)?
+            let _ = cookie_row(tx, t, c)?
             if list.len(state) != 32 || list.len(verifier) == 0 {
                 return Error(Invalid)
             }
@@ -842,7 +835,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
         Consume(take c, take state, take issuer) => {
             // The ceremony is spent by any attempt, valid or not.
             let mut row = ceremony(tx, t, state)?
-            let browser = session(tx, t, c, at)
+            let browser = cookie_row(tx, t, c)
             let open = cphase(row.phase) == 0
             if open {
                 row.phase = Refused
@@ -950,7 +943,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Viewed(view_of(tx, tables, session_row)?))
         },
         Disconnect(take c, take f) => {
-            let row = session(tx, t, c, at)?
+            let row = cookie_row(tx, t, c)?
             retire(mut tx, t, c.id)?
             let mut cleanup: Option[berths.CleanupWatch] = clone(row.cleanup)
             if let Some(user) = view row.user {
@@ -972,7 +965,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Viewed(view_of(tx, tables, next)?))
         },
         Attach(take c, take org, take id, epoch) => {
-            let row = session(tx, t, c, at)?
+            let row = cookie_row(tx, t, c)?
             let Some(user) = view row.user else {
                 return Error(Unauthorized)
             }
@@ -1003,7 +996,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             Ok(Viewed(view_of(tx, tables, row)?))
         },
         Create(take c, take org, take environment, take intent, take key, take body, epoch) => {
-            let row = session(tx, t, c, at)?
+            let row = cookie_row(tx, t, c)?
             let Some(user) = view row.user else {
                 return Error(Unauthorized)
             }
@@ -1371,7 +1364,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                     continue
                 }
                 let c = Credential(id: clone(id), digest: clone(row.digest))
-                if let Ok(live) = session(tx, t, c, at) {
+                if let Ok(live) = cookie_row(tx, t, c) {
                     if let Some(_) = view found {
                         return Error(Conflict)
                     }

@@ -135,17 +135,6 @@ fn card16(b: Bytes, at: u64, what: String) -> Result[u16, Malformed] {
     }
 }
 
-/// The signed 16-bit word at `at`; the caller has checked the length.
-fn i16_at(b: Bytes, at: u64) -> i16 {
-    let w: u16 = list.word_le(b, at)
-    int.truncate(w)
-}
-
-fn put_i16(mut out: Bytes, v: i16) {
-    let w: u16 = int.truncate(v)
-    list.put_word_le(mut out, w)
-}
-
 fn card32(b: Bytes, at: u64, what: String) -> Result[u32, Malformed] {
     if at + 4 <= list.len(b) {
         Ok(list.word_le(b, at))
@@ -205,8 +194,8 @@ pub fn event(p: Bytes, damage_event: u8, fixes_event: u8) -> Result[Event, Malfo
     }
     let code = p[0] & 0x7f
     if code == damage_event {
-        Ok(Damage(area: Rect(x: i16_at(p, 16), y: i16_at(p, 18), width: list.word_le(p, 20),
-            height: list.word_le(p, 22))))
+        Ok(Damage(area: Rect(x: list.word_le(p, 16), y: list.word_le(p, 18), width: list.word_le(p,
+            20), height: list.word_le(p, 22))))
     } else if code == fixes_event + 1 {
         Ok(CursorShape(serial: list.word_le(p, 8)))
     } else if code == 22 {
@@ -456,8 +445,8 @@ pub fn select_input(window: u32, mask: u32, mut out: Bytes) {
 pub fn get_image(drawable: u32, r: Rect, mut out: Bytes) {
     head(mut out, 73, 2, 5)
     list.put_word_le(mut out, drawable)
-    put_i16(mut out, r.x)
-    put_i16(mut out, r.y)
+    list.put_word_le(mut out, r.x)
+    list.put_word_le(mut out, r.y)
     list.put_word_le(mut out, r.width)
     list.put_word_le(mut out, r.height)
     list.put_word_le(mut out, (0xffffffff : u32))
@@ -541,8 +530,8 @@ pub fn test_fake_input(major: u8, input: u8, detail: u8, root: u32, x: i16, y: i
     list.put_word_le(mut out, (0 : u32))
     list.put_word_le(mut out, root)
     list.put_word_le(mut out, (0 : u64))
-    put_i16(mut out, x)
-    put_i16(mut out, y)
+    list.put_word_le(mut out, x)
+    list.put_word_le(mut out, y)
     list.put_word_le(mut out, (0 : u64))
 }
 
@@ -581,14 +570,14 @@ pub fn test_version_reply(p: Bytes) -> Result[(u32, u32), Malformed] {
 
 pub fn geometry_reply(p: Bytes) -> Result[Geometry, Malformed] {
     reply(p, "GetGeometry")?
-    Ok(Geometry(root: list.word_le(p, 8), depth: p[1], x: i16_at(p, 12), y: i16_at(p, 14),
-        width: list.word_le(p, 16), height: list.word_le(p, 18)))
+    Ok(Geometry(root: list.word_le(p, 8), depth: p[1], x: list.word_le(p, 12), y: list.word_le(p,
+        14), width: list.word_le(p, 16), height: list.word_le(p, 18)))
 }
 
 pub fn pointer_reply(p: Bytes) -> Result[Pointer, Malformed] {
     reply(p, "QueryPointer")?
-    Ok(Pointer(same_screen: p[1] != 0, child: list.word_le(p, 12), x: i16_at(p, 16), y: i16_at(p,
-        18), mask: list.word_le(p, 24)))
+    Ok(Pointer(same_screen: p[1] != 0, child: list.word_le(p, 12), x: list.word_le(p, 16),
+        y: list.word_le(p, 18), mask: list.word_le(p, 24)))
 }
 
 pub fn region_reply(p: Bytes, mut out: List[Rect]) -> Result[(), Malformed] {
@@ -599,8 +588,8 @@ pub fn region_reply(p: Bytes, mut out: List[Rect]) -> Result[(), Malformed] {
     }
     let mut at: u64 = 32
     while at < list.len(p) {
-        list.push(mut out, Rect(x: i16_at(p, at), y: i16_at(p, at + 2), width: list.word_le(p, at +
-            4), height: list.word_le(p, at + 6)))
+        list.push(mut out, Rect(x: list.word_le(p, at), y: list.word_le(p, at + 2),
+            width: list.word_le(p, at + 4), height: list.word_le(p, at + 6)))
         at += 8
     }
     Ok(())
@@ -620,8 +609,8 @@ pub fn cursor_reply(p: Bytes) -> Result[Cursor, Malformed] {
     for i in 0u64 .. count {
         list.push(mut argb, list.word_le(p, 32 + 4 * i))
     }
-    Ok(Cursor(x: i16_at(p, 8), y: i16_at(p, 10), width, height, xhot: list.word_le(p, 16),
-        yhot: list.word_le(p, 18), serial: list.word_le(p, 20), argb))
+    Ok(Cursor(x: list.word_le(p, 8), y: list.word_le(p, 10), width, height, xhot: list.word_le(p,
+        16), yhot: list.word_le(p, 18), serial: list.word_le(p, 20), argb))
 }
 
 /// Straight-alpha RGBA of a premultiplied ARGB cursor, as a browser wants it.

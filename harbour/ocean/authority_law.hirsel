@@ -557,3 +557,111 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
     result.unwrap(store.close(take db))
     Ok(())
 }
+
+type Turning: send {
+    sea: Ocean,
+    clock: Clock,
+    until: u64,
+    started: Sender[(u64, u64)],
+}
+
+// The world task of `run`: sleep to the next tick, then turn. It reports the time and tick
+// of its first turn, where its tick grid starts.
+fn turning(take t: Turning) waits {
+    let Turning(sea: take waters, clock, until, started: take started) = take t
+    let mut sea = take waters
+    let (writer, writes): (Sender[Write], Receiver[Write]) = channel.new(64)
+    let (answers, written): (Sender[Wrote], Receiver[Wrote]) = channel.new(64)
+    let mut first = true
+    while host.mono_ns(clock) < until {
+        host.sleep_until(clock, due(sea, 0))
+        let now = host.mono_ns(clock)
+        let _ = turn(mut sea, now, now + 1, written, writer)
+        if first {
+            first = false
+            let _ = channel.try_send(started, (now, sea.tick))
+        }
+    }
+    let _ = (take writes, take answers)
+}
+
+fn p95(mut xs: List[u64]) -> u64 {
+    list.sort(mut xs, fn(a: u64, b: u64) -> Order {
+        order.compare(a, b)
+    })
+    xs[(list.len(xs) * 95 + 99) / 100 - 1]
+}
+
+// The bug (study 12-01, lane K): each captain's Room peer slept 33 ms from its own start
+// between passes, so it picked an image up anywhere from 0 to 33 ms after the tick that
+// made it, and the snapshots a client received jittered by up to a tick. The peer declares
+// the world's grid shifted by PUBLISH_PHASE_NS (`pump`: `tick_at`, then `wait_tick`, whose
+// deadline this law computes with the same `tick_after`). Every image must be seen within
+// 2 ms of PUBLISH_PHASE_NS after the grid edge of the tick that made it at p95, and
+// successive images their tick distance apart within 2 ms at p95.
+@test
+fn images_reach_the_room_peer_on_the_tick_edge(parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks) -> Result[(), u64] waits {
+    let (take opened, _) = fresh(parent, clock, random, tasks)
+    let mut d = take opened
+    let mut sea = ocean(8055, ocean_route.CAPACITY)
+    let session = provision(mut d, store.Caller(issuer: 2, subject: b"north"), mut sea)
+    sea.due = None
+    let until = host.mono_ns(clock) + 3200000000
+    let (started_to, started): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(1)
+    let world = task.spawn(tasks, bytes 16777216, Turning(sea: take sea, clock, until,
+        started: take started_to), turning)
+    let Ok((t0, tick0)) = channel.receive(started) else {
+        return Error(1)
+    }
+    // The first turn runs at once; the next tick falls on the grid edge after it.
+    let grid0 = t0 - t0 % TICK_NS
+    let mut last = latest.read(session.snapshots).tick
+    let mut waited: Option[u64] = None
+    let mut seen = 0u64
+    let mut edge_lag: List[u64] = list.new()
+    let mut spacing: List[u64] = list.new()
+    while host.mono_ns(clock) < until {
+        let n = runner.room_client.tick_after(PUBLISH_PHASE_NS, TICK_NS, host.mono_ns(clock),
+            waited)
+        waited = Some(n)
+        host.sleep_until(clock, PUBLISH_PHASE_NS + n * TICK_NS)
+        let now = host.mono_ns(clock)
+        let current = latest.read(session.snapshots)
+        if current.tick == last || current.tick <= tick0 {
+            continue
+        }
+        let edge = grid0 + (current.tick - tick0) * TICK_NS + PUBLISH_PHASE_NS
+        list.push(mut edge_lag, if now > edge {
+            now - edge
+        } else {
+            edge - now
+        })
+        if seen != 0 {
+            let want = (current.tick - last) * TICK_NS
+            let gap = now - seen
+            list.push(mut spacing, if gap > want {
+                gap - want
+            } else {
+                want - gap
+            })
+        }
+        seen = now
+        last = current.tick
+    }
+    let _ = task.join(take world)
+    let Disk(db: take db, ..) = take d
+    result.unwrap(store.close(take db))
+    if list.len(spacing) < 20 {
+        return Error(2)
+    }
+    let lag = p95(mut edge_lag)
+    let jitter = p95(mut spacing)
+    if lag > 2000000 {
+        return Error(1000 + lag / 1000)
+    }
+    if jitter > 2000000 {
+        return Error(100000 + jitter / 1000)
+    }
+    Ok(())
+}

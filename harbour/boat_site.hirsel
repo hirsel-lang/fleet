@@ -107,7 +107,7 @@ type BoatCall: send = Pair(BoatPair, Sender[Result[(), u16]]) | Retire(BoatBindi
 
 type BoatService: send {
     clock: Clock,
-    media: Sender[media.seats.Call],
+    media: media.seats.Desk,
     calls: Receiver[BoatCall],
 }
 
@@ -190,7 +190,11 @@ fn boat_digest(text: String) -> Option[Bytes] {
     if string.byte_len(text) != 64 {
         return None
     }
-    std.hex.decode(string.as_bytes(text))
+    let mut digest: Bytes = list.new()
+    if !std.hex.decode(mut digest, string.as_bytes(text)) {
+        return None
+    }
+    Some(take digest)
 }
 
 fn boat_pair(to: Sender[BoatCall], take pair: BoatPair) -> Result[(), u16] waits {
@@ -619,7 +623,8 @@ fn mount_boats(mut routes: std.router.Builder[Harbour]) {
 }
 
 fn boat_control_body[T: codec](mut out: std.http.Responder) -> Result[T, u16] waits {
-    let data = std.http.read_body(mut out) ?=> |problem| problem.status
+    let mut data: Bytes = list.new()
+    std.http.read_body(mut out, mut data) ?=> |problem| problem.status
     let wire: std.json.Format[T] = result.unwrap(std.json.typed())
     Ok(std.json.decode_typed(wire, take data, 4096) ?=> |_| 400u16)
 }
@@ -725,9 +730,9 @@ fn guest_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     for i in 0u64 .. 32u64 {
         list.push(mut digest, hash[i])
     }
-    let data = match std.http.read_body(mut out) {
-        Ok(take d) => take d,
-        Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
+    let mut data: Bytes = list.new()
+    if let Error(problem) = std.http.read_body(mut out, mut data) {
+        return Ok(Reply(std.http.response(problem.status, b"", true)?))
     }
     let wire: std.json.Format[BoatGuest] = result.unwrap(std.json.typed())
     let Ok(take packet) = std.json.decode_typed(wire, take data, OFFER_DECODE_BYTES) else {

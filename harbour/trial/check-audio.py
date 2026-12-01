@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-from browser import Chrome, start
+from browser import Chrome, launched, start
 from room_browser import NEXT_FRAME, closed_port, edge, ocean
 
 
@@ -79,8 +79,8 @@ def check(args):
             ocean_port = stack.enter_context(ocean(args.ocean, args.ocean_dir,
                                                    args.evidence / "ocean.log", origin))
             wire = f"127.0.0.1:{ocean_port}"
-            port = stack.enter_context(start([args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
-                                              "--origin", origin],
+            port = stack.enter_context(start(launched(args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
+                                                       "--origin", origin),
                                              args.evidence / "harbour.log",
                                              r"^LISTEN 127\.0\.0\.1:(\d+)$"))
             stack.enter_context(edge(port, wire, site_port))

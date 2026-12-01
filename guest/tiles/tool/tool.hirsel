@@ -198,7 +198,8 @@ fn small_cursor() -> Bytes {
             0
         })
     }
-    tiles.cursor_message(tiles.Cursor(xhot: 1, yhot: 1, w: 12, h: 20, serial: 7, rgba))
+    let mut e = tiles.deflater()
+    tiles.cursor_message(mut e, tiles.Cursor(xhot: 1, yhot: 1, w: 12, h: 20, serial: 7, rgba))
 }
 
 fn fixtures(files: Dir) -> Result[(), String] waits {

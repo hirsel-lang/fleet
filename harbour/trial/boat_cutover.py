@@ -473,8 +473,7 @@ def install_inner(root, site_port, harbour_port):
                           name: frame.captains.find(row => row.ship === frame.ship).name };
                     """)
                     assert berthed == {"ship": opened["ship"], "berth": 3, "name": name}, berthed
-                    refusal = subprocess.run([root / "bin/ocean", "--listen", "127.0.0.1:0", "--origin", origin,
-                                              "--hirsel-install"], cwd=root,
+                    refusal = subprocess.run([root / "bin/ocean", "--hirsel-install"], cwd=root,
                                              capture_output=True, text=True, timeout=30)
                     (evidence / "install-refused.log").write_text(refusal.stderr)
                     assert refusal.returncode != 0 and re.search(r"lock|busy|writer", refusal.stderr, re.I), (
@@ -632,23 +631,27 @@ def install_inner(root, site_port, harbour_port):
         revocation_error = None
 
         def check_revocation():
-            # Oracle: std.stream_watch's bound. An open guarded wire is re-probed at most 100 ms
-            # apart, so the Place closes it with 4401 within seconds of the commit and not before;
-            # the tab then holds no ocean wire and asks for no credential. A fresh bind with the
-            # same session is refused at its first probe.
+            # Oracle: std.stream_watch's bound and the runner's close codes. An open guarded wire
+            # is re-probed at most 100 ms apart, and a bind-reader denial closes it with 4402
+            # (BindingRevoked; 4401 is an unanswered probe or a lapsed expiry), within seconds of
+            # the commit and not before. The tab then opens no ocean wire again and asks for no
+            # credential. A fresh bind with the same session is refused at its first probe.
             nonlocal revocation_error
             if not armed:
                 return
             seen = owner.guest(ROOM_CLOSED)
             mark = seen["revoking"]
             live = [w for w in seen["wires"] if not w["close"] or w["close"]["at"] >= mark]
+            code = (live[0]["close"] or {}).get("code") if live else None
+            reconnects = sum(w["made"] >= mark for w in live)
+            seen["closeCode"], seen["reconnects"] = code, reconnects
             problems = []
             if not live or live[0]["made"] >= mark:
                 problems.append("the tab's wire closed while its session was live")
-            elif (live[0]["close"] or {}).get("code") != 4401:
-                problems.append("the Place did not close the held wire with 4401")
-            if any(w["made"] >= mark for w in live):
-                problems.append("the tab opened another ocean wire for the ended session")
+            elif code != 4402:
+                problems.append(f"the Place closed the held wire with {code}, not 4402")
+            if reconnects:
+                problems.append(f"the tab opened {reconnects} more ocean wires for the ended session")
             if any(path == "/auth/place-credential" for _, _, path in seen["held"]):
                 problems.append("the tab asked for a Place credential for the ended session")
             if not seen["status"].startswith("Your boat sign-in ended"):
@@ -657,7 +660,8 @@ def install_inner(root, site_port, harbour_port):
                 revocation_error = AssertionError(f"revoked session kept its open Room: {problems} {seen}")
                 print(f"FAIL {revocation_error}", flush=True)
                 return
-            print("PASS revoked session closed its open Room " + json.dumps(seen), flush=True)
+            print(f"PASS revoked session closed its open Room with {code} after "
+                  f"{reconnects} reconnect attempts " + json.dumps(seen), flush=True)
             fresh = owner.guest(FRESH_BIND)
             if fresh["outcome"] == "Ready":
                 revocation_error = AssertionError(f"revoked credential bound again: {fresh}")

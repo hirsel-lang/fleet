@@ -58,8 +58,7 @@ def start_ocean(start, remove, stopping, origin):
 
     remove(ocean)
     print("Ocean release changed. Running bin/ocean --hirsel-install.", flush=True)
-    installer = start(["bin/ocean", "--listen", OCEAN, "--origin", origin, "--hirsel-install"],
-                      native_user=True)
+    installer = start(["bin/ocean", "--hirsel-install"], native_user=True)
     status = installer.wait()
     remove(installer)
     if stopping():

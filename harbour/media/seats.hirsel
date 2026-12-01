@@ -40,7 +40,40 @@ pub type Service: send {
     errors: Stderr,
     room: Addr,
     credential: runner.credential.Handle,
+    inbox: Inbox,
+}
+
+// The media service's mailbox. A caller queues a Call, then notes the service's one inbox
+// (CONC-12), where the service also hears every seat's Room reader.
+pub type Desk: send {
+    calls: Sender[Call],
+    notes: Sender[u64],
+}
+
+pub type Inbox: send {
     calls: Receiver[Call],
+    notes: Receiver[u64],
+    noting: Sender[u64],
+}
+
+pub fn desk(capacity: u64) -> (Desk, Inbox) {
+    let (calls_to, calls): (Sender[Call], Receiver[Call]) = channel.new(capacity)
+    let (noting, notes): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    (Desk(calls: take calls_to, notes: channel.sender(noting)), Inbox(calls: take calls,
+        notes: take notes, noting: take noting))
+}
+
+pub fn another(d: Desk) -> Desk {
+    Desk(calls: channel.sender(d.calls), notes: channel.sender(d.notes))
+}
+
+// Queues `call` without waiting: false when the queue is full or the service has ended.
+pub fn post(d: Desk, take call: Call) -> bool {
+    if let Error(_) = channel.try_send(d.calls, take call) {
+        return false
+    }
+    let _ = channel.try_send(d.notes, 0u64)
+    true
 }
 
 type Subscription {
@@ -88,21 +121,14 @@ fn signal(mut seat: Seat, take message: webrtc_sfu.signal.Signal) -> Result[(), 
     }
     let mut raw: Bytes = list.new()
     let codec: std.codec.Codec[webrtc_sfu.signal.Signal] = std.codec.of()
-    std.codec.encode(codec, message, mut raw) ?=> |_| 422u16
+    std.codec.encode(codec, mut raw, message) ?=> |_| 422u16
     runner.room_client.send(mut seat.room, ToPeer(peer, take raw)) ?=> |_| 503u16
     Ok(())
 }
 
+// A seat is a Spoke: only the SFU, the Room's one Join member, can send to it, so every
+// message is the SFU's. Its Servers message names the SFU's member id.
 fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) -> bool {
-    let mut trusted = false
-    for peer in runner.room_client.peers(seat.room) {
-        if peer.id == from && room.sfu(peer.caller) {
-            trusted = true
-        }
-    }
-    if !trusted {
-        return true
-    }
     match take message {
         Servers(take url, take user, take pass) => {
             if seat.service != None && seat.service != Some(from) {
@@ -178,17 +204,17 @@ fn consume(mut seat: Seat, from: u32, take message: webrtc_sfu.signal.Signal) ->
     true
 }
 
+// Takes every frame the seat's Room has queued; false when the seat must end.
 fn drain(mut seat: Seat, errors: Stderr) -> bool waits {
-    for _ in 0u8 .. 16u8 {
+    loop {
         let mut events: List[runner.room_client.RoomIn[Bytes, Bytes]] = list.new()
-        if let Ok(true) = runner.room_client.try_next(mut seat.room, mut events) {} else {
-            return false
+        match runner.room_client.try_next(mut seat.room, mut events) {
+            Ok(None) => break,
+            Ok(Some(true)) => {},
+            _ => return false,
         }
         if !runner.room_client.member(seat.room).full {
             seat.room_full = None
-        }
-        if list.len(events) == 0 {
-            break
         }
         for ev in events {
             match ev {
@@ -474,12 +500,12 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
                 }
             }
         }
-        if list.len(seats) >= int.widen(room.PEERS - 1) {
+        if list.len(seats) >= int.widen(room.CONNECTIONS) {
             return Error(SlotsFull)
         }
         let dial = room.dial(service.tasks, service.net, service.clock, service.random,
             service.room, runner.credential.shared(service.credential))
-        let room: runner.room_client.Room[Bytes] = runner.room_client.join(
+        let mut room: runner.room_client.Room[Bytes] = runner.room_client.join(
             take dial) ?=> |problem| match problem {
             Connect(Protocol(1013)) => Close1013,
             Connect(Http(503)) => ConnectUnavailable,
@@ -489,6 +515,7 @@ fn handle(mut seats: List[Seat], service: Service, request: Request, image: Poli
             },
             _ => Status(503),
         }
+        let _ = runner.room_client.notify(mut room, service.inbox.noting, 0u64)
         let measure: Option[List[u32]] = match view request.action {
             Join(false, Measurement) => Some(list.new()),
             _ => None,
@@ -551,14 +578,15 @@ fn demand(seats: List[Seat], sea: Policy, live: List[ocean.world.Sail], sail: oc
     }
 }
 
-pub fn retire_guest(to: Sender[Call], ship: u32, generation: u64, admission: u64) -> Result[(),
+pub fn retire_guest(to: Desk, ship: u32, generation: u64, admission: u64) -> Result[(),
     Failure] waits {
     let (reply, from): (Sender[Result[State, Failure]], Receiver[Result[State, Failure]]) =
         channel.new(1)
     let image = Policy(ship, generation, tick: 0, fleet: list.new(), captains: list.new())
     let request = Request(generation, admission, action: Retire, measure: None)
-    channel.send(to, Call(image: take image, request, limit: 0, boat: true,
+    channel.send(to.calls, Call(image: take image, request, limit: 0, boat: true,
         reply: take reply)) ?=> |_| Status(503)
+    let _ = channel.try_send(to.notes, 0u64)
     match channel.receive(from) {
         Ok(Error(Status(204))) => Ok(()),
         _ => Error(Status(503)),
@@ -572,7 +600,11 @@ pub fn serve(take service: Service) waits {
     let mut fresh = 0u64
     loop {
         let now = host.mono_ns(service.clock)
-        let call = channel.try_receive(service.calls)
+        let call = channel.try_receive(service.inbox.calls)
+        let took = match view call {
+            Ok(_) => true,
+            Error(_) => false,
+        }
         if let Ok(c) = view call {
             if let Retire = c.request.action {
                 if c.boat {
@@ -631,6 +663,25 @@ pub fn serve(take service: Service) waits {
                 continue
             }
         }
-        host.sleep_until(service.clock, now + 10000000)
+        if took {
+            continue
+        }
+        // Every call and every seat's Room frame notes the inbox; time ends only these.
+        let mut wake = ~0u64
+        if let Some(_) = view ocean {
+            wake = fresh
+        }
+        for seat in seats {
+            wake = order.min(wake, seat.deadline)
+            if seat.boat {
+                wake = order.min(wake, seat.expiry)
+            }
+        }
+        let until = if wake == ~0u64 {
+            Never
+        } else {
+            At(service.clock, wake)
+        }
+        let _ = channel.receive_until(service.inbox.notes, until)
     }
 }

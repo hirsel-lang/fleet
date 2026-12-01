@@ -25,18 +25,13 @@ fn act(mut db: store.Db, tables: berths.Tables, take op: accounts.Op) -> Result[
     }
 }
 
-// The gateway's read: the `look` query plus the gateway's own expiry check.
+// The gateway's read: the `look` query.
 fn gateway_look(mut tx: store.Tx, input: (berths.Tables, accounts.Credential)) -> Result[
     accounts.Reply, accounts.Fault] {
-    let at = store.info(mut tx).at
     let caller = store.Caller(issuer: 2, subject: b"fleet.gateway")
     let answer = accounts.look(tx, input.0, caller, Cookie(clone(input.1))) ?=> |_| Storage
     let value: Result[accounts.View, accounts.Fault] = clone(answer.value)
-    let v = value?
-    if at >= v.expires_at {
-        return Error(Unauthorized)
-    }
-    Ok(Viewed(take v))
+    Ok(Viewed(value?))
 }
 
 fn look(mut db: store.Db, tables: berths.Tables, take c: accounts.Credential) -> Result[
@@ -65,7 +60,8 @@ fn session_fresh(seed: Bytes) -> accounts.Fresh {
     for i in 0u64 .. 16u64 {
         list.push(mut half, digest[i])
     }
-    let id = std.base64.encode_url(half, false)
+    let mut id = string.new()
+    std.base64.encode_url(mut id, half, false)
     let mut csrf_seed = std.http.copy_bytes(b"csrf/")
     list.append(mut csrf_seed, seed)
     accounts.Fresh(id: take id, digest: take digest, csrf: bytes32(csrf_seed))
@@ -626,68 +622,71 @@ fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, ran
     Ok(())
 }
 
-// Runs one trigger. A step trigger is the `wake` transaction; a `main.leave` trigger is
-// finished and returns the seat it tells the world to drop.
-fn wake_due(mut tx: store.Tx, input: (berths.Tables, runner.triggers.Id)) -> Result[Option[
-    berths.Attachment], accounts.Fault] {
+// Finishes one granted `main.leave` trigger and returns the seat it tells the world to drop.
+// The Place runs these in a head's attempt task, which a law has not got.
+fn leave_due(mut tx: store.Tx, input: (berths.Tables, runner.triggers.Id)) -> Result[
+    berths.Attachment, accounts.Fault] {
     let Some(pending) = runner.triggers.fetch_pending(tx, input.0 .triggers,
         input.1) ?=> |_| Storage else {
         return Error(Missing)
     }
-    if runner.triggers.is_granted(pending) {
-        let seats: std.codec.Codec[berths.Attachment] = std.codec.of()
-        let Ok(take seat) = std.codec.decode(seats, runner.triggers.argument(pending)) else {
-            return Error(Invalid)
-        }
-        let Ok(Body(attempt)) = runner.triggers.start(mut tx, input.0 .triggers, pending,
-            list.new()) else {
-            return Error(Invalid)
-        }
-        runner.triggers.finish(mut tx, input.0 .triggers, attempt, Returned(
-            list.new())) ?=> |_| Storage
-        return Ok(Some(take seat))
-    }
-    let codec: std.codec.Codec[accounts.Wake] = std.codec.of()
-    let Ok(take w) = std.codec.decode(codec, runner.triggers.argument(pending)) else {
+    let seats: std.codec.Codec[berths.Attachment] = std.codec.of()
+    let Ok(take seat) = std.codec.decode(seats, runner.triggers.argument(pending)) else {
         return Error(Invalid)
     }
-    accounts.wake(mut tx, input.0, accounts.steps_caller(), take w)?
-    runner.triggers.finish_transact(mut tx, input.0 .triggers, pending, Returned(
-        list.new())) ?=> |_| Storage
-    Ok(None)
+    let Ok(Body(attempt)) = runner.triggers.start(mut tx, input.0 .triggers, pending,
+        list.new()) else {
+        return Error(Invalid)
+    }
+    runner.triggers.finish(mut tx, input.0 .triggers, attempt, Returned(list.new())) ?=> |_| Storage
+    Ok(take seat)
 }
 
-// Runs every pending trigger that is due by `at`, as the Place does, and hands the world each
-// seat a commit ended. Unlike `fire`, it runs nothing when no trigger was written.
+// The ocean's step trigger target, registered as the Place registers it.
+fn steps_registry() -> runner.Registry[(), berths.Tables] {
+    let mut r: runner.Registry[(), berths.Tables] = runner.registry()
+    runner.use_trigger_tables(mut r, fn(tables: berths.Tables) -> runner.triggers.Tables {
+        clone(tables.triggers)
+    })
+    result.unwrap(runner.transact_recovered(mut r, code.describe(accounts.wake), 65536,
+        runner.DEFAULT_STEPS))
+    take r
+}
+
+// Runs every pending trigger that is due by `at` (the Store's clock), as the Place does, and
+// hands the world each seat a commit ended. Step triggers go through the Runner's own trigger
+// transaction; it refuses a granted row, so each due `main.leave` is finished first by hand.
+// Unlike `fire`, it runs nothing when no trigger was written.
 fn run_due(mut db: store.Db, tables: berths.Tables, mut sea: Ocean, at: u64) -> Result[(),
     u64] waits {
+    let registry = steps_registry()
     loop {
-        let mut ripe: List[runner.triggers.Id] = list.new()
+        let mut leaving: List[runner.triggers.Id] = list.new()
         {
             let reader = store.reader(db, store.READER_PIN_MIN) ?=> |_| 200u64
             let mut rows = runner.triggers.scan_pending(reader, store.snapshot(db),
                 tables.triggers) ?=> |_| 201u64
             while let Some(pending) = runner.triggers.next_scanned(reader,
                 mut rows) ?=> |_| 202u64 {
-                if runner.triggers.due_time(pending) <= at {
-                    list.push(mut ripe, runner.triggers.pending_id(pending))
+                if runner.triggers.is_granted(pending) && runner.triggers.due_time(pending) <= at {
+                    list.push(mut leaving, runner.triggers.pending_id(pending))
                 }
             }
         }
-        if list.len(ripe) == 0 {
-            return Ok(())
-        }
-        for id in ripe {
+        for id in leaving {
             let context: (berths.Tables, runner.triggers.Id) = (store.copy_env(tables), id)
-            match store.run(mut db, None, context, wake_due) {
+            match store.run(mut db, None, context, leave_due) {
                 Ok(Committed(done)) => {
                     store.durable(mut db, done.ticket) ?=> |_| 203u64
-                    if let Some(seat) = view done.value {
-                        let _ = leave(mut sea, seat.captain, seat.generation)
-                    }
+                    let _ = leave(mut sea, done.value.captain, done.value.generation)
                 },
                 _ => return Error(204u64),
             }
+        }
+        let settled = runner.run_due_triggers(mut db, registry, tables, runner.TriggerConfig(
+            entries: accounts.step_entries(), author: accounts.steps_caller())) ?=> |_| 205u64
+        if list.len(leaving) == 0 && settled == 0 {
+            return Ok(())
         }
     }
 }

@@ -11,6 +11,9 @@ pub fn key(name: String) -> Option[Bytes] {
     if count == 0 {
         return None
     }
-    let normalized = std.string.normalize(name, NFKC)
-    Some(clone(string.as_bytes(std.string.case_fold(normalized))))
+    let mut normalized = string.new()
+    std.string.push_normalized(mut normalized, name, NFKC)
+    let mut folded = string.new()
+    std.string.push_case_fold(mut folded, normalized)
+    Some(clone(string.as_bytes(folded)))
 }

@@ -6,10 +6,12 @@ type Case: codec {
 fn record[A: codec](mut trace: List[Case], name: String, input: A) {
     let coding: std.codec.Codec[A] = std.codec.of()
     let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode(coding, input, mut raw))
+    result.unwrap(std.codec.encode(coding, mut raw, input))
     let mut entry = string.from("hirsel.ai/fleet/sailing@1/sailing/")
     string.push(mut entry, name)
-    list.push(mut trace, Case(export: take entry, input: std.hex.encode(raw)))
+    let mut input_hex = string.new()
+    std.hex.encode(mut input_hex, raw)
+    list.push(mut trace, Case(export: take entry, input: take input_hex))
 }
 
 pub fn main(out: Stdout) -> Result[(), Exit] waits {
@@ -73,6 +75,9 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
     let passing = sailing.Hull(id: 2, x: 21250, z: 4000, heading: 0, speed: 0)
     record(mut trace, "step", (seed, 180u64, inbound, auto,[passing]))
     let format: std.json.Format[List[Case]] = result.unwrap(std.json.interop())
-    result.unwrap(stdout.write(out, result.unwrap(std.json.to_string(format, trace))))
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    result.unwrap(std.json.push_typed(mut text, format, trace, mut scratch))
+    result.unwrap(stdout.write(out, text))
     Ok(())
 }

@@ -28,13 +28,28 @@ export async function loadPrediction() {
 
 // sailing.step's argument frame in its codec order: seed u64, tick u64, hull, helm, contacts.
 // Every integer is little-endian; a hull is u32 id then i32 x, z, heading, speed; a helm is
-// i32 turn, i32 sheet, bool anchored; a list is a u32 count then its items. The contacts change
-// only with a snapshot, so they are encoded once per snapshot and each step rewrites the prefix.
+// i32 turn, i32 sheet, bool anchored; a list is a u32 count then its items. The seed and the
+// contacts change only with a snapshot, so they are encoded once per snapshot and each step
+// rewrites the tick, hull and helm. The encoded result, one hull, lands in a buffer kept for
+// it, so a step allocates nothing.
 const hullBytes = 20, prefixBytes = 8 + 8 + hullBytes + 9;
 
+const newHull = () => ({ id: 0, x: 0, z: 0, heading: 0, speed: 0 });
+
+function copyHull(to, from) {
+  to.id = from.id;
+  to.x = from.x;
+  to.z = from.z;
+  to.heading = from.heading;
+  to.speed = from.speed;
+  return to;
+}
+
 class StepFrame {
-  constructor(raw) {
-    this.raw = raw;
+  constructor(rawInto) {
+    this.rawInto = rawInto;
+    this.result = new Uint8Array(hullBytes);
+    this.out = new DataView(this.result.buffer);
     this.resize(prefixBytes + 4 + hullBytes * 16);
   }
 
@@ -43,12 +58,13 @@ class StepFrame {
     this.view = new DataView(this.bytes.buffer);
   }
 
-  contacts(fleet) {
+  contacts(seed, fleet) {
     const size = prefixBytes + 4 + hullBytes * fleet.length;
     if (size > this.bytes.length) this.resize(size * 2);
     this.frame = this.bytes.subarray(0, size);
     this.view.setUint32(prefixBytes, fleet.length, true);
     for (let i = 0; i < fleet.length; i++) this.hull(prefixBytes + 4 + hullBytes * i, fleet[i].hull);
+    this.view.setBigUint64(0, seed, true);
   }
 
   hull(at, hull) {
@@ -60,19 +76,24 @@ class StepFrame {
     view.setInt32(at + 16, hull.speed, true);
   }
 
-  step(seed, tick, hull, helm) {
+  // Steps `hull` under `helm` from world tick `tick` (a number) and writes the hull into `next`.
+  step(tick, hull, helm, next) {
     const view = this.view;
-    view.setBigUint64(0, seed, true);
-    view.setBigUint64(8, tick, true);
+    view.setUint32(8, tick >>> 0, true);
+    view.setUint32(12, Math.floor(tick / 4294967296), true);
     this.hull(16, hull);
     view.setInt32(36, helm.turn, true);
     view.setInt32(40, helm.sheet, true);
     view.setUint8(44, helm.anchored ? 1 : 0);
-    const bytes = value(this.raw.sailing.step(this.frame, limits));
-    if (bytes.length !== hullBytes) throw new Error('Sailing step returned ' + bytes.length + ' bytes');
-    const out = new DataView(bytes.buffer, bytes.byteOffset, hullBytes);
-    return { id: out.getUint32(0, true), x: out.getInt32(4, true), z: out.getInt32(8, true),
-      heading: out.getInt32(12, true), speed: out.getInt32(16, true) };
+    const n = this.rawInto.sailing.step(this.result, this.frame, limits);
+    if (n !== hullBytes) throw new Error('Sailing step returned ' + (typeof n === 'number' ? n + ' bytes' : n.tag));
+    const out = this.out;
+    next.id = out.getUint32(0, true);
+    next.x = out.getInt32(4, true);
+    next.z = out.getInt32(8, true);
+    next.heading = out.getInt32(12, true);
+    next.speed = out.getInt32(16, true);
+    return next;
   }
 }
 
@@ -158,7 +179,7 @@ const velocityZ = hull => hull.speed * Math.sin(hull.heading * radians) / 30;
 export class Prediction {
   constructor(binding) {
     this.compute = binding.call;
-    this.args = new StepFrame(binding.raw);
+    this.args = new StepFrame(binding.rawInto);
     // The render loop's frame and ship objects are rewritten in place on every timed read.
     this.out = { tick: 0, timeOfDay: 0, wind: { dir: 0, speed: 0 }, ships: [] };
     this.shown = pose();
@@ -173,10 +194,14 @@ export class Prediction {
     this.pending = [];
     // The lead each sent sequence was aimed with, until the world has processed it.
     this.stamps = new Map();
-    // steps[i] is the own hull at world tick base + i, from the image the frame last took.
+    // steps[i] is the own hull at world tick base + i, from the image the frame last took, for
+    // i below `count`. The hull objects past `count` are kept for the next replay to rewrite.
     this.base = 0;
     this.steps = [];
+    this.count = 0;
     this.helms = [];
+    // A berthed ship's helm, anchored, by the helm it came from.
+    this.anchoredHelms = new Map();
     // The newest image has not reached the steps yet; it arrived at `arrived`.
     this.fresh = false;
     this.arrived = 0;
@@ -214,10 +239,12 @@ export class Prediction {
 
   // Starts the steps again from the newest image.
   rebase() {
-    this.args.contacts(this.current.fleet);
+    this.args.contacts(this.seed, this.current.fleet);
     this.base = this.tickNumber;
-    this.steps = [this.self.hull];
-    this.helms = [];
+    copyHull(this.steps[0] ??= newHull(), this.self.hull);
+    this.count = 1;
+    this.helms.length = 0;
+    this.anchoredHelms.clear();
     this.fresh = false;
     this.stale = null;
   }
@@ -271,7 +298,7 @@ export class Prediction {
   // Steps before the input's tick keep their poses; later ones are replayed.
   replayFrom(tick) {
     const keep = Math.max(0, Number(tick) - this.base);
-    if (this.steps.length > keep + 1) this.steps.length = keep + 1;
+    if (this.count > keep + 1) this.count = keep + 1;
     if (this.helms.length > keep) this.helms.length = keep;
   }
 
@@ -309,8 +336,15 @@ export class Prediction {
     this.replayFrom(input.tick);
   }
 
+  // The helm for the step from world tick `tick` (a number).
   controls(pose, tick) {
-    const input = this.pending.findLast(command => command.tick <= tick);
+    let input = null;
+    for (let i = this.pending.length - 1; i >= 0; i--) {
+      if (this.pending[i].tick <= tick) {
+        input = this.pending[i];
+        break;
+      }
+    }
     let helm = input?.helm ?? this.self.helm;
     const following = this.self.following;
     if (!input && following) {
@@ -320,17 +354,21 @@ export class Prediction {
         helm = value(this.compute.sailing.steer_to(pose, slot, helm.sheet, limits));
       }
     }
-    return this.self.berth == null ? helm : { ...helm, anchored: true };
+    if (this.self.berth == null) return helm;
+    let anchored = this.anchoredHelms.get(helm);
+    if (!anchored) this.anchoredHelms.set(helm, anchored = { ...helm, anchored: true });
+    return anchored;
   }
 
   // The predicted pose at the clock's time.
   raw(out) {
     const clock = this.clock, steps = this.steps, helms = this.helms;
     const delta = clock.own - this.base, n = Math.floor(delta);
-    while (steps.length <= n + 1) {
-      const i = steps.length - 1, tick = BigInt(this.base + i);
+    while (this.count <= n + 1) {
+      const i = this.count - 1, tick = this.base + i;
       const helm = helms[i] = this.controls(steps[i], tick);
-      steps.push(this.args.step(this.seed, tick, steps[i], helm));
+      this.args.step(tick, steps[i], helm, steps[i + 1] ??= newHull());
+      this.count++;
     }
     const a = steps[n], b = steps[n + 1], fraction = delta - n;
     const turn = turnBetween(a.heading, b.heading), rate = clock.rate / tickMs;
@@ -345,8 +383,10 @@ export class Prediction {
     // With the world silent nothing rebases the steps, so the oldest are dropped.
     if (n > replayLimit + historyTicks) {
       const cut = n - historyTicks;
-      steps.splice(0, cut);
-      helms.splice(0, cut);
+      for (let i = cut; i < this.count; i++) copyHull(steps[i - cut], steps[i]);
+      this.count -= cut;
+      helms.copyWithin(0, cut);
+      helms.length -= cut;
       this.base += cut;
     }
     return out;
@@ -389,10 +429,10 @@ export class Prediction {
   }
 
   // A remote hull between two buffered images follows the cubic Hermite curve through both
-  // positions and their velocities, on a media clock that never runs backwards. Past the
-  // newest image it keeps its course for up to extrapolateMs, then holds. When the Room's
-  // cursor falls behind that clock, the clock runs 10% slow until they meet; a course error
-  // revealed by the next image closes over rejoinMs.
+  // positions and their velocities, at the Room's media time (which never runs backwards).
+  // Past the newest image, by the sample's pastUs, it keeps its course until the sample is
+  // stale (extrapolateMs), then holds; a course error revealed by the next image closes over
+  // rejoinMs.
   place(id, sample, at, out, fallback) {
     if (!sample) {
       // An untimed read shows the newest image and leaves the playout track alone.
@@ -402,18 +442,12 @@ export class Prediction {
       return out;
     }
     let track = this.remote.get(id);
-    if (!track) this.remote.set(id, track = { media: 0, at: 0, dry: null, ox: 0, oz: 0, oh: 0, offsetAt: 0 });
+    if (!track) this.remote.set(id, track = { dry: null, dryTick: 0, ox: 0, oz: 0, oh: 0, offsetAt: 0 });
     const before = this.index(sample.before), after = this.index(sample.after);
     const left = before?.hulls.get(id), right = after?.hulls.get(id);
     const span = left && right && left !== right ? after.tick - before.tick : 0;
-    const room = before ? before.tick + (span > 0 ? sample.fraction * span : 0) : 0;
-    let media = room;
-    if (track.at && at > track.at) {
-      const ran = track.media + (at - track.at) / tickMs * (track.media > room ? 0.9 : 1);
-      if (ran > room) media = ran;
-    }
-    track.media = media;
-    track.at = at;
+    const past = (sample.stale ? extrapolateMs * 1000 : sample.pastUs) / 1000 / tickMs;
+    const media = (before ? before.tick + (span > 0 ? sample.fraction * span : 0) : 0) + past;
     let x, z, heading, dry = null;
     if (span > 0 && media <= after.tick) {
       const s = Math.max(0, media - before.tick) / span, h = span, a = left.hull, b = right.hull;

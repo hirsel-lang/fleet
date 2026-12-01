@@ -1,6 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/fleet/sfu",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("pool.hirsel", "main"), ("room_host.hirsel", "main"), ("endpoint.hirsel", "media_endpoint")],
     build: Some(Build(root_limit: Some(1610612736))),
@@ -20,10 +21,10 @@ pkg_v1.Package(
         ("webrtc_sfu", Published(
             package: "hirsel.ai/webrtc_sfu",
             major: 1,
-            root: "sha256:d652af6e43928a38ea2f08fa9d6aa2c718d6da95efcd531119f9aee54d2aa58c",
+            root: "sha256:af06d39abd5195b8fb9c4cf9aadac91d9ac2ff40d3ff662f05c2f7f6c93c39b3",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "1e0a43f224ab096b9bb09f62ef739472e4c1a13a",
+                rev: "a05bf6f4e704c1ab10c25c3cab8590de06fd0149",
                 reference: None,
                 dir: Some("webrtc_sfu"),
             ),
@@ -32,10 +33,10 @@ pkg_v1.Package(
         ("turn", Published(
             package: "hirsel.ai/turn",
             major: 1,
-            root: "sha256:aa13ea1982af9cca77ee5fc3cc3ac910636ba6949dc9bcc1de4b8099815ad20e",
+            root: "sha256:72df97238df393cd49acf3b0bb7de24aec143b39318f072c84c7f68747c0c691",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "1e0a43f224ab096b9bb09f62ef739472e4c1a13a",
+                rev: "a05bf6f4e704c1ab10c25c3cab8590de06fd0149",
                 reference: None,
                 dir: Some("turn"),
             ),

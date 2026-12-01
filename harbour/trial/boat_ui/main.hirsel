@@ -5,7 +5,7 @@ type Site: send {
 }
 
 fn asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder, state: Site) ->
-    Result[std.http.Outcome, std.http.HandlerError] {
+    Result[std.http.Outcome, std.http.HandlerError] waits {
     let mut reply = std.assets.respond(req, state.files)?
     std.http.header(mut reply, b"X-Content-Type-Options", b"nosniff")?
     Ok(Reply(take reply))

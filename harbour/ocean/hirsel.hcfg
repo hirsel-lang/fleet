@@ -1,6 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/fleet/ocean",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("route.hirsel", "ocean_route"), ("store.hirsel", "berths"), ("accounts.hirsel", "accounts"), ("world.hirsel", "world"), ("names.hirsel", "names"), ("runtime.hirsel", "peers"), ("bridge.hirsel", "bridge"), ("agents.hirsel", "agents"), ("place.hirsel", "main")],
     dependencies: [

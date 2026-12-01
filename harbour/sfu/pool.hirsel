@@ -22,7 +22,8 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     // The baked grant covers the host address selected at deployment.
     let relay_slots = 16u16
     let net = media_endpoint.narrow(parent_net, endpoint, relay_slots)?
-    let token = std.file.read_bounded(config, "sfu.token", 32) ?=> |_| Exit(status: 2)
+    let mut token: Bytes = list.new()
+    std.file.read_bounded(config, mut token, "sfu.token", 32) ?=> |_| Exit(status: 2)
     let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
     let (take host_task, room_at) = start_room(config, net, clock, tasks, random, errors,
         endpoint.listen, take policy, take stop)?
@@ -104,7 +105,7 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     let embed = webrtc_sfu.signal.Embed(wrap: fn(take s: webrtc_sfu.signal.Signal) -> Bytes {
         let mut raw: Bytes = list.new()
         let codec: std.codec.Codec[webrtc_sfu.signal.Signal] = std.codec.of()
-        result.unwrap(std.codec.encode(codec, s, mut raw))
+        result.unwrap(std.codec.encode(codec, mut raw, s))
         take raw
     }, unwrap: fn(take raw: Bytes) -> Option[webrtc_sfu.signal.Signal] {
         let codec: std.codec.Codec[webrtc_sfu.signal.Signal] = std.codec.of()

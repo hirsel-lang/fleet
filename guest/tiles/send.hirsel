@@ -68,7 +68,8 @@ pub opaque type Sender {
     sweep_next: u64,
     refreshed_at: Option[u64],
     cursor_owed: bool,
-    scratch: Bytes
+    scratch: Bytes,
+    deflater: std.flate.Encoder
 }
 
 /// A sender for tier `t` of a `rw` × `rh` root, with `budget` bytes per
@@ -79,7 +80,8 @@ pub fn sender(rw: u64, rh: u64, t: u8, rate: u64) -> Sender {
         height: 0, rgba: list.new()), pending: list.new(), owed: list.new(), queued: list.new(),
         queue: list.new(), head: 0, staged: list.new(), staged_head: 0, staged_tiles: 0,
         tokens: BURST * NS, at_ns: None, frame: 0, next_frame: 0, index: 0, sweep_at: None,
-        sweep_next: 0, refreshed_at: None, cursor_owed: false, scratch: list.new())
+        sweep_next: 0, refreshed_at: None, cursor_owed: false, scratch: list.new(),
+        deflater: deflater())
     reset_image(mut s)
     take s
 }
@@ -341,7 +343,7 @@ fn encode_run(mut s: Sender, p: u64, n: u64) {
     let raw = rect.w * rect.h * 4
     list.clear(mut s.scratch)
     gather(s.shadow.rgba, s.g.w, rect, mut s.scratch)
-    match deflate_within(s.scratch, raw / 3) {
+    match deflate_within(mut s.deflater, s.scratch, raw / 3) {
         Some(payload) => {
             if list.len(payload) <= PAYLOAD_MAX {
                 list.push(mut s.staged, Encoded(rect, tiles: n, codec: CODEC_DEFLATE, payload))

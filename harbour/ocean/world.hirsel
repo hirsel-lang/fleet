@@ -136,8 +136,8 @@ pub type Ocean: send {
     opens: List[Opening],
     writes: List[Write],
     ticket: u64,
-    // Monotonic time of the next tick; None before the first turn.
-    due: Option[u64],
+    // The tick grid and its next deadline; None before the first turn.
+    due: Option[Beat],
     // The tick of the last published image, and whether a settled change waits to be shown.
     shown: u64,
     changed: bool,
@@ -147,9 +147,20 @@ pub type Ocean: send {
 
 pub const TICK_NS: u64 = 33333333
 
-// A stalled world replays at most this many ticks in one turn (one second). Time lost
-// beyond it is dropped and the ocean's clock slips by that much.
+// A stalled world replays at most this many ticks in one turn (one second). Ticks lost
+// beyond it are dropped; the grid keeps its phase.
 pub const CATCH_UP: u64 = 30
+
+// Ticks fall on one monotonic grid, the multiples of TICK_NS on the monotonic clock, so
+// each seat's Room peer can wake on the same grid without being told where it starts.
+pub type Beat: send {
+    grid: std.time.Ticker,
+    next: u64,
+}
+
+// Each seat's Room peer wakes this long after every tick edge to publish the image the turn
+// on that edge made. A turn takes well under it at the ship cap.
+pub const PUBLISH_PHASE_NS: u64 = 8000000
 
 // A command may aim at most this many ticks ahead of the world.
 const HORIZON: u64 = 60
@@ -826,7 +837,7 @@ fn advance(mut sea: Ocean) {
 // When the next tick is due, for the task that sleeps between turns.
 pub fn due(sea: Ocean, now: u64) -> u64 {
     match sea.due {
-        Some(at) => at,
+        Some(pulse) => pulse.next,
         None => now,
     }
 }
@@ -845,17 +856,18 @@ pub fn turn(mut sea: Ocean, now: u64, release: u64, answers: Receiver[Wrote], wr
         }
         list.push(mut outcomes, settle(mut sea, take wrote, release))
     }
-    let mut next = due(sea, now)
-    let mut steps = 0u64
-    while next <= now && steps < CATCH_UP {
+    // The first tick is due at once and the next on the grid; the grid then hands back at
+    // most CATCH_UP - 1 more overdue ticks after a stall.
+    let mut pulse = match replace(mut sea.due, None) {
+        Some(kept) => kept,
+        None => Beat(grid: option.unwrap(std.time.ticker(now - now % TICK_NS, TICK_NS, CATCH_UP -
+            1)), next: now),
+    }
+    while pulse.next <= now {
         advance(mut sea)
-        next += TICK_NS
-        steps += 1
+        pulse.next = std.time.next_tick(mut pulse.grid, now).deadline
     }
-    if next <= now {
-        next = now + TICK_NS
-    }
-    sea.due = Some(next)
+    sea.due = Some(pulse)
     vacate(mut sea, now)
     let writes = replace(mut sea.writes, list.new())
     for write in writes {

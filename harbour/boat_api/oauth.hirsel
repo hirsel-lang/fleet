@@ -98,7 +98,7 @@ pkg fn request(p: Provider, method: String, url: String, take headers: List[std.
     let mut response: Bytes = list.new()
     let req = std.http_client.Fetch(method: string.from(method), url: string.from(url),
         headers: take headers, body: take body)
-    let head = std.http_client.fetch_all(std.http_client.handle(p.pool), take req, mut response,
+    let head = std.http_client.fetch_all(std.http_client.handle(p.pool), mut response, take req,
         std.clock.deadline_after_ms(host.mono_ns(p.clock), deadline_ms)) ?=> Transport
     let status = std.http_client.status(head)
     if status >= 300 && status < 400 {
@@ -590,8 +590,10 @@ type Command: codec {
 pub fn capture_digest(p: Provider, token: Bytes, org: String, id: String, command: String,
     artifact: String) -> Result[String, Error] waits {
     let fmt: std.json.Format[Command] = result.unwrap(std.json.interop())
-    let text = std.json.to_string(fmt, Command(command: clone(command),
-        timeoutSeconds: 30)) ?=> |_| Response
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    std.json.push_typed(mut text, fmt, Command(command: clone(command), timeoutSeconds: 30),
+        mut scratch) ?=> |_| Response
     let path = join(join("/sandboxes/", path_id(id)?), "/commands")
     let (status, take body) = api(p, token, "POST", org_url(p, path, org)?, string.as_bytes(text),
         list.new())?

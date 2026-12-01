@@ -6,7 +6,8 @@ pub fn main(argv: Args, vars: Env, net: Net, clock: Clock, tasks: Tasks, fixture
     let Some(mode) = args.get(argv, 1) else {
         return Error("probe argument is required")
     }
-    let pem = std.file.read_bounded(fixture, "cert.pem", 8192) ?=> |_| "fixture certificate"
+    let mut pem: Bytes = list.new()
+    std.file.read_bounded(fixture, mut pem, "cert.pem", 8192) ?=> |_| "fixture certificate"
     let p = boat.oauth.connect(net, clock, tasks, vars, secret.share(client_secret), secret.share(
         wrapping_key), Some((string.from(mock), take pem))) ?=> |_| "provider configuration"
     let attempt = boat.oauth.discover(p)
@@ -17,7 +18,6 @@ pub fn main(argv: Args, vars: Env, net: Net, clock: Clock, tasks: Tasks, fixture
         return Error("accepted invalid metadata")
     }
     let endpoints = attempt ?=> |problem| match problem {
-        Transport(Resolve(NeedsHirselLauncher)) => "discovery needs the Hirsel launcher",
         Transport(Resolve(_)) => "discovery could not resolve localhost",
         Transport(Http(Connect(Denied))) => "discovery connection denied",
         Transport(Http(Connect(Tls(Certificate(_))))) => "discovery TLS certificate failed",

@@ -71,9 +71,9 @@ pub fn cookie(d: Dir, path: String, display: String) -> Result[Bytes, Error] wai
     let Some(number) = wire.display_number(display) else {
         return Error(Display(string.from(display)))
     }
-    let file = match std.file.read_bounded(d, path, 1048576) {
-        Ok(take b) => take b,
-        Error(_) => return Error(AuthFile(string.from(path))),
+    let mut file: Bytes = list.new()
+    if let Error(_) = std.file.read_bounded(d, mut file, path, 1048576) {
+        return Error(AuthFile(string.from(path)))
     }
     match wire.cookie(file, number) {
         Some(take c) => Ok(take c),

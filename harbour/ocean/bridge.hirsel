@@ -17,6 +17,8 @@ pub type Membership {
     next: u64,
     source: Task[()],
     errors: Stderr,
+    // Noted by the Room reader whenever it queues a frame (`runner.room_client.notify`).
+    notes: Receiver[u64],
 }
 
 pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membership,
@@ -28,9 +30,13 @@ pub fn connect(ports: Ports, token: Bytes, name: Option[String]) -> Result[Membe
     }))
     let captain_name: Option[String] = clone(name)
     match join(ports, captain_name, credential) {
-        Ok((take room, take principal, take ticket)) => Ok(Membership(room: take room,
-            principal: take principal, ticket: take ticket, next: 1, source: take source,
-            errors: ports.errors)),
+        Ok((take joined, take principal, take ticket)) => {
+            let mut room = take joined
+            let (noting, notes): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+            let _ = runner.room_client.notify(mut room, noting, 0u64)
+            Ok(Membership(room: take room, principal: take principal, ticket: take ticket, next: 1,
+                source: take source, errors: ports.errors, notes: take notes))
+        },
         Error(problem) => {
             let _ = std.task.cancel_join(take source)
             Error(problem)
@@ -106,11 +112,14 @@ fn service_peer(joined: Membership) -> Option[u32] {
     None
 }
 
+// One queued frame if the Room has one: false when nothing has come yet.
 pub fn poll(mut joined: Membership) -> Result[bool, berths.Refusal] waits {
     let peer = service_peer(joined)
     let mut events: List[runner.room_client.RoomIn[world.Snapshot, world.Intent]] = list.new()
-    let Ok(true) = runner.room_client.try_next(mut joined.room, mut events) else {
-        return Error(Stale)
+    match runner.room_client.try_next(mut joined.room, mut events) {
+        Ok(None) => return Ok(false),
+        Ok(Some(true)) => {},
+        _ => return Error(Stale),
     }
     for event in events {
         if let Full(reason) = event {
@@ -121,7 +130,13 @@ pub fn poll(mut joined: Membership) -> Result[bool, berths.Refusal] waits {
     if peer != None && peer != service_peer(joined) {
         return Error(Stale)
     }
-    Ok(list.len(events) > 0)
+    Ok(true)
+}
+
+// Parks until the Room reader notes a frame or the monotonic deadline passes. Drain with
+// `poll` until it says false before parking again.
+pub fn wait(joined: Membership, clock: Clock, deadline: u64) waits {
+    let _ = channel.receive_until(joined.notes, At(clock, deadline))
 }
 
 pub fn image(joined: Membership) -> Option[world.Snapshot] {

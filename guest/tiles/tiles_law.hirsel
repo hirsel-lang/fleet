@@ -304,7 +304,8 @@ fn cursor_shape(mut rng: std.rand.Pcg, serial: u32) -> Bytes {
     for _ in 0u64 .. n {
         list.push(mut rgba, int.truncate(std.rand.next(mut rng)))
     }
-    tiles.cursor_message(tiles.Cursor(xhot: int.narrow(std.rand.below(mut rng, wide)),
+    let mut e = tiles.deflater()
+    tiles.cursor_message(mut e, tiles.Cursor(xhot: int.narrow(std.rand.below(mut rng, wide)),
         yhot: int.narrow(std.rand.below(mut rng, tall)), w, h, serial, rgba))
 }
 

@@ -286,7 +286,8 @@ pub fn device(token: Bytes) -> Option[runner.Caller] {
     if list.len(token) != 64 {
         return None
     }
-    let Some(raw) = std.hex.decode(token) else {
+    let mut raw: Bytes = list.new()
+    if !std.hex.decode(mut raw, token) {
         return None
     }
     let digest = std.sha256.hash(raw)
@@ -295,7 +296,9 @@ pub fn device(token: Bytes) -> Option[runner.Caller] {
     for byte in digest {
         list.push(mut fingerprint, byte)
     }
-    std.base64.encode(fingerprint, mut subject)
+    let mut text = string.new()
+    std.base64.encode(mut text, fingerprint)
+    list.append(mut subject, string.as_bytes(text))
     Some(store.Caller(issuer: 2, subject: take subject))
 }
 
@@ -414,7 +417,7 @@ pub type Attachment: codec + send {
 pub fn room_key(owner: Bytes, generation: u64) -> Bytes {
     let codec: std.codec.Codec[Attachment] = std.codec.of()
     let mut arg: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, Attachment(captain: clone(owner), generation), mut arg))
+    result.unwrap(std.codec.encode(codec, mut arg, Attachment(captain: clone(owner), generation)))
     take arg
 }
 

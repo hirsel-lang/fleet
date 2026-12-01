@@ -4,7 +4,7 @@ type BrowserSite: send {
     requests: Sender[ocean.agents.Call],
     origin: String,
     guest_origin: String,
-    media: Sender[media.seats.Call],
+    media: media.seats.Desk,
     boats: Sender[BoatCall],
     accounts: Option[AccountSite],
 }
@@ -56,9 +56,9 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let Some(site) = view state.browser else {
         return Ok(Reply(std.http.response(503, b"", false)?))
     }
-    let data = match std.http.read_body(mut out) {
-        Ok(take d) => take d,
-        Error(problem) => return Ok(Reply(std.http.response(problem.status, b"", true)?)),
+    let mut data: Bytes = list.new()
+    if let Error(problem) = std.http.read_body(mut out, mut data) {
+        return Ok(Reply(std.http.response(problem.status, b"", true)?))
     }
     let format: std.json.Format[media.seats.Request] = result.unwrap(std.json.typed())
     let Ok(take request) = std.json.decode_typed(format, take data, OFFER_DECODE_BYTES) else {
@@ -142,12 +142,12 @@ fn media_refusal(problem: media.seats.Failure) -> Result[std.http.Outcome, std.h
     Ok(Reply(take reply))
 }
 
-fn exchange_media(to: Sender[media.seats.Call], image: ocean.world.Snapshot,
+fn exchange_media(to: media.seats.Desk, image: ocean.world.Snapshot,
     take request: media.seats.Request, limit: u8, boat: bool) -> Result[media.seats.State,
     media.seats.Failure] waits {
     let (reply, response_from): (Sender[Result[media.seats.State, media.seats.Failure]], Receiver[
         Result[media.seats.State, media.seats.Failure]]) = channel.new(1)
-    if let Error(_) = channel.try_send(to, media.seats.Call(image: media.seats.policy(image),
+    if !media.seats.post(to, media.seats.Call(image: media.seats.policy(image),
         request: take request, limit, boat, reply: take reply)) {
         return Error(Status(503))
     }

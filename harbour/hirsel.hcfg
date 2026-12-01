@@ -1,6 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/fleet/harbour",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("http.hirsel", "main"), ("agent_site.hirsel", "main"), ("media_site.hirsel", "main"),
         ("measure.hirsel", "main"), ("boat_site.hirsel", "main"), ("account.hirsel", "main"), (

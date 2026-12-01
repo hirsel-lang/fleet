@@ -3,14 +3,19 @@ pub type Keys: shareable + send {
     sfu: Bytes,
 }
 
-// Only service principals join this Room. Its listener has its own Runner call-credit pool.
-// One publication per seated ship.
+// Only service principals enter this Room. The SFU takes its one public seat (`Join`); each
+// gateway media seat is a `Spoke`, told of the SFU alone, whose sends reach the SFU alone.
+// Its listener has its own Runner call-credit pool. One publication per seated ship.
 pub const SHIPS: u32 = int.narrow(ocean.ocean_route.CAPACITY)
 
 // Each seated ship can have a browser viewer and a separate Boat publisher.
 pub const CONNECTIONS: u32 = 2 * SHIPS
 
-pub const PEERS: u32 = CONNECTIONS + 1
+// The SFU's one seat.
+pub const SERVICE_SEATS: u32 = 1
+
+// Every member: the SFU and the gateway's seats.
+pub const PEERS: u32 = CONNECTIONS + SERVICE_SEATS
 
 pub fn gateway(caller: runner.Caller) -> bool {
     caller.issuer == 3 && caller.subject == b"fleet.gateway"
@@ -22,8 +27,12 @@ pub fn sfu(caller: runner.Caller) -> bool {
 
 fn admit(tx: store.Tx, tables: (), caller: runner.Caller, take room: u32) -> Result[runner.Answer[
     runner.Grant], Capacity] {
-    Ok(runner.Answer(value: if room == 0 && (gateway(caller) || sfu(caller)) {
+    Ok(runner.Answer(value: if room != 0 {
+        Denied
+    } else if sfu(caller) {
         Join
+    } else if gateway(caller) {
+        Spoke
     } else {
         Denied
     }, covers: runner.covers()))
@@ -31,8 +40,8 @@ fn admit(tx: store.Tx, tables: (), caller: runner.Caller, take room: u32) -> Res
 
 pub fn register(mut reg: runner.Registry[Arc[Keys], ()]) -> Result[(), runner.RegisterError] {
     runner.room(mut reg, code.describe(admit), runner.slots(), std.codec.of_bytes(),
-        std.codec.of_bytes(), runner.RoomBounds(peers: PEERS, state: 8192, message: 32768), 65536,
-        4, runner.DEFAULT_STEPS)
+        std.codec.of_bytes(), runner.RoomBounds(peers: SERVICE_SEATS, spokes: CONNECTIONS,
+        state: 8192, message: 32768), 65536, 4, runner.DEFAULT_STEPS)
 }
 
 pub fn bind(keys: Arc[Keys], token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
@@ -54,7 +63,7 @@ pub fn mint(seed: Arc[Keys], tables: (), env: ()) -> Result[Arc[Keys], Capacity]
 pub fn dial(tasks: Tasks, net: Net, clock: Clock, random: Random, address: Addr,
     take credential: runner.credential.Credential) -> runner.room_client.Dial {
     let mut arg: Bytes = list.new()
-    std.codec.put_u32(0, mut arg)
+    std.codec.put_u32(mut arg, 0)
     runner.room_client.Dial(tasks, budget: runner.client.worker_cost(SocketWorkers), net, address,
         clock, random, keys: result.unwrap(runner.client.entry_keys(code.describe(register))),
         credential: take credential, socket: std.wsock.defaults(std.http_origin.native_origin()),

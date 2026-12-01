@@ -16,7 +16,7 @@ pub type Call: send {
     reply: Sender[Result[world.Snapshot, berths.Refusal]],
 }
 
-pub fn verify(token: Option[String], app: Params) -> Option[Principal] {
+pub fn verify(token: Option[String], app: Params) -> Option[mcp.server.Admitted[Principal]] {
     let Some(text) = view token else {
         return None
     }
@@ -24,8 +24,9 @@ pub fn verify(token: Option[String], app: Params) -> Option[Principal] {
     let Some(who) = berths.device(credential) else {
         return None
     }
-    Some(Principal(token: clone(credential), captain: clone(who.subject), requests: channel.sender(
-        app.requests)))
+    // A session answers only the captain that opened it.
+    Some(mcp.server.Admitted(principal: clone(who.subject), value: Principal(token: clone(
+        credential), captain: clone(who.subject), requests: channel.sender(app.requests))))
 }
 
 type ObserveArgs: codec + send {}
@@ -76,7 +77,10 @@ fn answer(take value: Result[world.Snapshot, berths.Refusal]) -> mcp.server.Step
         return ToolError("Harbour refused the operation")
     }
     let format: std.json.Format[world.Snapshot] = result.unwrap(std.json.interop())
-    Text(result.unwrap(std.json.to_string(format, image)))
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    result.unwrap(std.json.push_typed(mut text, format, image, mut scratch))
+    Text(take text)
 }
 
 fn observe(_input: ObserveArgs, mut _call: mcp.server.Call, _clock: Clock,

@@ -1,5 +1,8 @@
 // Each dev member serves the page origin of `captain up --local` (launcher/up.hirsel
 // LOCAL_PORT).
+// guest/tiles and guest/tiles/tool are out of the workspace until hirsel-lang/codecs
+// (hirsel.ai/image_core) declares min_hirsel and builds on current std; no Hirsel from
+// 1998a5e5 on can lock them (lane 8055 UPSTREAM item 12).
 pkg_v1.Workspace(
     dev: Some([
         ("harbour", DevPlace(workdir: Some("."), arguments: Some([Literal("0"), Peer(
@@ -14,5 +17,5 @@ pkg_v1.Workspace(
     ]),
     members: ["harbour/trial/boat_ui", "harbour/boat_api", "harbour/boat_api/probe", "harbour",
         "sim", "sim/trace", "harbour/ocean", "harbour/trial", "harbour/trial/load", "harbour/media", "harbour/sfu",
-        "launcher", "guest/tiles", "guest/tiles/tool", "guest/x11", "guest/x11/probe"],
+        "launcher", "guest/x11", "guest/x11/probe"],
 )

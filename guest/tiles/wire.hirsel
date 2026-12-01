@@ -147,12 +147,17 @@ pub fn gather(src: Bytes, w: u64, r: Rect, mut out: Bytes) {
     }
 }
 
-/// One raw DEFLATE stream of `data` at level 1, or None once it would exceed
+/// The one level-1 raw DEFLATE encoder a sender reuses for every record.
+pub fn deflater() -> std.flate.Encoder {
+    std.flate.encoder(Raw, 1)
+}
+
+/// One raw DEFLATE stream of `data` at level 1 on `e`, or None once it would exceed
 /// `limit` bytes. Stops encoding as soon as the bound is passed.
-pub fn deflate_within(data: Bytes, limit: u64) -> Option[Bytes] {
-    let mut e = std.flate.encoder(Raw, 1)
-    let mut out: Bytes = list.with_capacity(limit + 1)
+pub fn deflate_within(mut e: std.flate.Encoder, data: Bytes, limit: u64) -> Option[Bytes] {
+    std.flate.reset(mut e, Raw, 1)
     let n = list.len(data)
+    let mut out: Bytes = list.with_capacity(order.min(limit, n + 1024) + 1)
     let mut at: u64 = 0
     while at < n {
         let step = std.flate.encode_step(mut e, data, at, n, mut out)
@@ -317,7 +322,7 @@ fn crop_start(hot: u64, size: u64) -> u64 {
 /// A `Cursor` message (§1.7). A shape over 64 on a side, or one whose message
 /// would exceed `MSG_MAX`, is cropped to the 32 × 32 around its hotspot,
 /// clamped inside the shape; the hotspot moves with the crop.
-pub fn cursor_message(c: Cursor) -> Bytes {
+pub fn cursor_message(mut e: std.flate.Encoder, c: Cursor) -> Bytes {
     let w: u64 = int.widen(c.w)
     let h: u64 = int.widen(c.h)
     if list.len(c.rgba) != w * h * 4 {
@@ -326,8 +331,7 @@ pub fn cursor_message(c: Cursor) -> Bytes {
     let xhot: u64 = int.widen(c.xhot)
     let yhot: u64 = int.widen(c.yhot)
     if w <= CURSOR_MAX && h <= CURSOR_MAX {
-        let payload = std.flate.encode(Raw, c.rgba, 1)
-        if 16 + list.len(payload) <= MSG_MAX {
+        if let Some(payload) = deflate_within(mut e, c.rgba, MSG_MAX - 16) {
             return cursor_bytes(xhot, yhot, w, h, c.serial, payload)
         }
     }
@@ -336,7 +340,7 @@ pub fn cursor_message(c: Cursor) -> Bytes {
     let r = Rect(x, y, w: order.min(w, CURSOR_CROP), h: order.min(h, CURSOR_CROP))
     let mut rgba: Bytes = list.new()
     gather(c.rgba, w, r, mut rgba)
-    let payload = std.flate.encode(Raw, rgba, 1)
+    let payload = option.unwrap(deflate_within(mut e, rgba, ~0u64 - 1))
     cursor_bytes(order.min(xhot - x, r.w - 1), order.min(yhot - y, r.h - 1), r.w, r.h, c.serial,
         payload)
 }
