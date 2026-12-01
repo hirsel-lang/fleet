@@ -98,12 +98,18 @@ fn within(x: i32, z: i32, radius: i32) -> bool {
     dx * dx + dz * dz <= r * r
 }
 
+// The chart is the square within EDGE of the lighthouse on both axes. Its edge is not land: it
+// turns a ship (`edge_turn`) and no hull crosses it.
+const EDGE: i32 = 500000
+
+const MARGIN: i32 = 100000
+
 fn land(x: i32, z: i32) -> bool {
-    int.abs(x) >= 500000 || int.abs(z) >= 500000 || within(x, z, 21500) || within(x + 64000, z -
-        52000, 11000) || within(x - 82000, z + 38000, 14000) || within(x - 40000, z - 122000,
-        10000) || within(x + 135000, z + 84000, 18000) || within(x - 196000, z - 74000, 21000) ||
-        within(x + 250000, z - 262000, 32000) || within(x - 310000, z - 236000, 27000) || within(x +
-        60000, z + 230000, 24000) || within(x - 250000, z + 210000, 28000)
+    within(x, z, 21500) || within(x + 64000, z - 52000, 11000) || within(x - 82000, z + 38000,
+        14000) || within(x - 40000, z - 122000, 10000) || within(x + 135000, z + 84000, 18000) ||
+        within(x - 196000, z - 74000, 21000) || within(x + 250000, z - 262000, 32000) || within(x -
+        310000, z - 236000, 27000) || within(x + 60000, z + 230000, 24000) || within(x - 250000, z +
+        210000, 28000)
 }
 
 // Where a hull at `at` facing `heading` lies after sailing `distance` straight on.
@@ -111,15 +117,16 @@ pub fn ahead(at: Point, heading: i32, distance: i32) -> Point {
     Point(x: at.x + distance * sine(heading + 90) / 1000, z: at.z + distance * sine(heading) / 1000)
 }
 
-// True when no land lies within `beam` either side of the line from `at` running `run` along
-// `heading`. Every island is wider than `beam` for any beam under 10 m, so three lines sampled
+// True when no land and no edge of the chart lies within `beam` either side of the line from
+// `at` running `run` along `heading`. Every island is wider than `beam` for any beam under 10 m, so three lines sampled
 // every half metre cannot pass one.
 pub fn open_water(at: Point, heading: i32, run: i32, beam: i32) -> bool {
     for i in 0i32 .. run / 500 + 1 {
         let on = ahead(at, heading, i * 500)
         let port = ahead(on, heading + 90, beam)
         let starboard = ahead(on, heading - 90, beam)
-        if land(on.x, on.z) || land(port.x, port.z) || land(starboard.x, starboard.z) {
+        if int.abs(on.x) >= EDGE - beam || int.abs(on.z) >= EDGE - beam || land(on.x, on.z) || land(
+            port.x, port.z) || land(starboard.x, starboard.z) {
             return false
         }
     }
@@ -144,6 +151,40 @@ pub fn can_moor(hull: Hull, ring: u32) -> bool {
     hull.speed <= 2000 && within(hull.x - point.x, hull.z - point.z, 4000)
 }
 
+// The eighths of a degree a tick the chart's edge turns `hull` by, 0 when it does not. Inside
+// MARGIN of the edge the bow is pushed the shorter way round from it, by one eighth at the
+// margin growing to three degrees at the edge (more than a helm hard over), until it points
+// some 15 degrees inward, so a ship left alone curves along the edge and sails back in.
+pub fn edge_turn(hull: Hull) -> i32 {
+    let ox = beyond(hull.x)
+    let oz = beyond(hull.z)
+    if ox == 0 && oz == 0 {
+        return 0
+    }
+    let ux = sine(hull.heading + 90)
+    let uz = sine(hull.heading)
+    // The bow's outward component, against a quarter of the depth: sin 15 is 0.26.
+    if ux * ox + uz * oz <= -250 * (int.abs(ox) + int.abs(oz)) {
+        return 0
+    }
+    let depth = if int.abs(ox) > int.abs(oz) {
+        int.abs(ox)
+    } else {
+        int.abs(oz)
+    }
+    let rate = 1 + depth * 23 / MARGIN
+    if ux * oz - uz * ox > 0 {
+        -rate
+    } else {
+        rate
+    }
+}
+
+// How far `v` lies into the margin on its axis, signed outward, at most MARGIN.
+fn beyond(v: i32) -> i32 {
+    clamp(v - (EDGE - MARGIN), 0, MARGIN) + clamp(v + (EDGE - MARGIN), -MARGIN, 0)
+}
+
 pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]) -> Hull {
     if helm.anchored {
         return Hull(id: hull.id, x: hull.x, z: hull.z, heading: hull.heading, speed: 0)
@@ -153,11 +194,20 @@ pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]
     } else {
         2
     })
-    let heading = degrees(hull.heading + turn)
+    // Eighths of a degree are paid out over the eight ticks of a tick's phase.
+    let push = edge_turn(hull)
+    let phase: i32 = int.narrow(tick % 8)
+    let eighths = int.abs(push)
+    let nudge = eighths * (phase + 1) / 8 - eighths * phase / 8
+    let heading = degrees(hull.heading + turn + (if push < 0 {
+        -nudge
+    } else {
+        nudge
+    }))
     let target = drive(heading, helm.sheet, weather(seed, tick))
     let speed = hull.speed + clamp(target - hull.speed, -200, 100)
-    let x = hull.x + speed * sine(heading + 90) / 30000
-    let z = hull.z + speed * sine(heading) / 30000
+    let x = clamp(hull.x + speed * sine(heading + 90) / 30000, 1 - EDGE, EDGE - 1)
+    let z = clamp(hull.z + speed * sine(heading) / 30000, 1 - EDGE, EDGE - 1)
     if land(x, z) {
         return Hull(id: hull.id, x: hull.x, z: hull.z, heading: heading, speed: 0)
     }
@@ -192,8 +242,10 @@ pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]
             }
         }
     }
-    if (push_x != 0 || push_z != 0) && !land(x + push_x, z + push_z) {
-        return Hull(id: hull.id, x: x + push_x, z: z + push_z, heading: heading, speed: speed)
+    let px = x + push_x
+    let pz = z + push_z
+    if (push_x != 0 || push_z != 0) && int.abs(px) < EDGE && int.abs(pz) < EDGE && !land(px, pz) {
+        return Hull(id: hull.id, x: px, z: pz, heading: heading, speed: speed)
     }
     Hull(id: hull.id, x: x, z: z, heading: heading, speed: speed)
 }

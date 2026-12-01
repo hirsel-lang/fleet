@@ -269,6 +269,7 @@ async function tick() {
   view.setHelm({
     anchored: helm.anchored, moored: own.moored, canMoor: !own.moored && !!hull && mooringRing(hull) != null,
     sheet: helm.sheet, course: course != null, desk, waypoint: waypoint(own),
+    edge: !!hull && session.prediction.compute.sailing.edge_turn(hull, LIMITS).value !== 0,
   });
   fitDeck();
 }

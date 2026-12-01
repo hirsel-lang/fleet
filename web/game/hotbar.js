@@ -241,7 +241,8 @@ export function createHotbar({ root, bindings, hint, press }) {
   function paintState() {
     const st = helmState;
     const key = mode === 'desk' ? 'at-desk' : st.moored ? 'moored' : st.anchored ? 'anchored' : 'under-sail';
-    setText(stateText, STATE_TEXT[key]);
+    // The chart's edge is turning the ship (sailing.edge_turn): say so in place of the state.
+    setText(stateText, key === 'under-sail' && st.edge ? 'Edge of the chart — turning back' : STATE_TEXT[key]);
     state.dataset.state = key;
     card.dataset.state = key;
   }

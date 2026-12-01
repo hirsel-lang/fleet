@@ -88,3 +88,67 @@ fn wind_land_and_ring() -> Result[(), u64] {
     }
     Ok(())
 }
+
+// True when land lies within `reach` of the point: the nearest island's shore, measured from
+// the chart's own circles (centre and radius in millimetres).
+fn by_an_island(x: i32, z: i32, reach: i32) -> bool {
+    within(x, z, 21500 + reach) || within(x + 64000, z - 52000, 11000 + reach) || within(x - 82000,
+        z + 38000, 14000 + reach) || within(x - 40000, z - 122000, 10000 + reach) || within(x +
+        135000, z + 84000, 18000 + reach) || within(x - 196000, z - 74000, 21000 + reach) || within(
+        x + 250000, z - 262000, 32000 + reach) || within(x - 310000, z - 236000, 27000 + reach) ||
+        within(x + 60000, z + 230000, 24000 + reach) || within(x - 250000, z + 210000, 28000 +
+        reach)
+}
+
+// The bug: the chart's edge, 500 m from the lighthouse on either axis, was land, so a ship
+// left alone stopped dead against it with open water drawn ahead. The edge turns a ship
+// instead. From a grid of points over the whole chart, on every heading 15 degrees apart, a
+// ship with no hand on the helm for five minutes (9000 ticks) is never outside the chart and
+// never at rest further than half a metre from an island (a step is under 0.34 m). The push
+// itself, from the rule: nothing outside the 100 m margin or with the bow already 15 degrees
+// or more inward; halfway into the margin 12 eighths of a degree a tick, so 12 degrees in 8
+// ticks; at the edge 3 degrees a tick; and always the shorter way round from the edge.
+@test
+fn the_edge_turns_a_ship_and_never_stops_it() -> Result[(), u64] {
+    let auto = Helm(turn: 0, sheet: -1, anchored: false)
+    let inside = Hull(id: 1, x: 399999, z: 0, heading: 0, speed: 5000)
+    let half = Hull(id: 1, x: 450000, z: 0, heading: 0, speed: 5000)
+    let inward = Hull(id: 1, x: 450000, z: 0, heading: 105, speed: 5000)
+    let along = Hull(id: 1, x: 450000, z: 0, heading: 90, speed: 5000)
+    let north = Hull(id: 1, x: 0, z: -500000, heading: 280, speed: 5000)
+    if edge_turn(inside) != 0 || edge_turn(inward) != 0 || edge_turn(half) != 12 || edge_turn(
+        along) != 12 || edge_turn(Hull(id: 1, x: 450000, z: 0, heading: 350, speed: 5000)) != -12 ||
+        edge_turn(Hull(id: 1, x: 450000, z: 0, heading: 10, speed: 5000)) != 12 || edge_turn(
+        north) != 24 || edge_turn(Hull(id: 1, x: 0, z: -500000, heading: 260, speed: 5000)) != -24 {
+        return Error(1)
+    }
+    let mut hull = half
+    for tick in 16u64 .. 24u64 {
+        hull = step(8068, tick, hull, auto, list.new())
+    }
+    if hull.heading != 12 || hull.speed == 0 {
+        return Error(2)
+    }
+    for gx in 0i32 .. 9 {
+        for gz in 0i32 .. 9 {
+            let x = (gx - 4) * 124000
+            let z = (gz - 4) * 124000
+            if by_an_island(x, z, 0) {
+                continue
+            }
+            for turn in 0i32 .. 24 {
+                let mut ship = Hull(id: 1, x, z, heading: turn * 15, speed: 0)
+                for tick in 0u64 .. 9000u64 {
+                    ship = step(8068, tick, ship, auto, list.new())
+                    if int.abs(ship.x) >= 500000 || int.abs(ship.z) >= 500000 {
+                        return Error(3)
+                    }
+                    if ship.speed == 0 && !by_an_island(ship.x, ship.z, 500) {
+                        return Error(4)
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
