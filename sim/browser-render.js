@@ -57,7 +57,7 @@ function stage(width = 640, height = 360) {
   return { hud, canvas };
 }
 const ship = (id, owner, x, z, heading, extra = {}) => ({ id, x, z, heading, heel: 0, trim: 0.5, anchored: false,
-  moored: false, isSelf: false, isAgent: false, owner, lod: 'mid', ...extra });
+  moored: false, isSelf: false, isAgent: false, owner, ...extra });
 
 const failed = {};
 async function law(name, body) {
@@ -74,10 +74,10 @@ try {
     let t = 0;
     const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
       tick: t, timeOfDay: 0.2, wind: { dir: 2.2, speed: 6 }, ships: [
-        ship(1, 'Marlinspike', 30 + t * .002, -20, 0.4, { isSelf: true, lod: 'near' }),
+        ship(1, 'Marlinspike', 30 + t * .002, -20, 0.4, { isSelf: true }),
         ship(2, 'Bram', 40, 10 + t * .003, 1.9), ship(3, 'Tove', 20, 15, -2.4, { anchored: true }),
         ship(4, 'Ines', 60 - t * .002, 0, 0.3, { isAgent: true }), ship(5, 'Odd', 10, 30, 2.8, { moored: true }),
-        ship(6, 'Pia', 45, 25, -1, { lod: 'far' })] }) });
+        ship(6, 'Pia', 45, 25, -1)] }) });
     const still = Object.assign(document.createElement('canvas'), { width: 480, height: 270 });
     view.setSailSource(3, still, { stale: true, ageMs: 4000 });
     for (let i = 0; i < 30; i++) { t += frameMs; pump(t); await sleep(4); }
@@ -114,7 +114,7 @@ try {
   await law('sailAlloc', async () => {
     const { hud, canvas } = stage();
     let t = 0;
-    const fleet = [ship(1, 'Self', 0, 0, 0, { isSelf: true, lod: 'near' })];
+    const fleet = [ship(1, 'Self', 0, 0, 0, { isSelf: true })];
     for (let i = 2; i <= 9; i++) fleet.push(ship(i, 'S' + i, Math.cos(i) * 30, Math.sin(i) * 30, i));
     const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true,
       sampleFrame: () => ({ tick: t, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: fleet }) });
@@ -139,7 +139,7 @@ try {
     let t = performance.now();
     const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
       tick: 0, timeOfDay: 0, wind: { dir: 1, speed: 6 },
-      ships: [ship(1, 'Self', 0, 0, 0, { isSelf: true, lod: 'near' }), ship(5, 'Desk', 0, 20, 0, { lod: 'near' })] }) });
+      ships: [ship(1, 'Self', 0, 0, 0, { isSelf: true }), ship(5, 'Desk', 0, 20, 0)] }) });
     const desk = Object.assign(document.createElement('canvas'), { width: 480, height: 270 });
     const dctx = desk.getContext('2d');
     const track = desk.captureStream(30).getVideoTracks()[0];
@@ -243,17 +243,17 @@ void main(){
   });
 
   // 6. A level-of-detail change cross-fades. Two runs of the renderer see the same frames at the
-  //    same times; in the second the ship ahead drops from the near to the far level at frame 60.
-  //    The picture difference between the runs one frame after the change is under half of the
-  //    settled difference (a switch puts all of it in that one frame).
+  //    same times; in the second the ship ahead moves 4 cm at frame 60, across the 160 m line
+  //    from the mid to the far level. The picture difference between the runs one frame after the
+  //    change is under half of the settled difference (a switch puts all of it in that one frame).
   await law('lodFade', async () => {
     const run = async change => {
       const { hud, canvas } = stage(320, 240);
       let t = 0, i = 0;
       const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
         tick: i, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: [
-          ship(1, 'Self', -100, -20, 0, { isSelf: true, lod: 'near', anchored: true }),
-          ship(2, 'Ahead', -100, 4, 0.6, { anchored: true, lod: change && i >= 60 ? 'far' : 'mid' })] }) });
+          ship(1, 'Self', -100, -20, 0, { isSelf: true, anchored: true }),
+          ship(2, 'Ahead', -100, -20 + (change && i >= 60 ? 160.02 : 159.98), 0.6, { anchored: true })] }) });
       const gl = canvas.getContext('webgl2');
       const shots = [];
       for (i = 0; i < 110; i++) {
@@ -272,6 +272,62 @@ void main(){
     if (diff(59) !== 0) throw Error('the two runs differ before the change: ' + diff(59));
     if (!settled) throw Error('the far level looks the same as the near level');
     if (first > settled / 2) throw Error(`level change drew ${Math.round(100 * first / settled)}% of its difference in one frame`);
+  });
+
+  // 7. Name tags follow the ship, not its media. Two guests, neither with a desktop: the media
+  //    client marks every ship it does not watch 'pennant' (web/net/media.js). The other guest,
+  //    40 m ahead at anchor, gets a tag with its captain's name and "at anchor"; a third ship
+  //    300 m ahead, beyond the 280 m tag range (sailtiles.js detailTier), gets none.
+  await law('guestTags', async () => {
+    const { hud, canvas } = stage();
+    const asked = [];
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (m, ...rest) { if (m?.card != null) asked.push(m.lines.map(l => l[0])); return post.call(this, m, ...rest); };
+    let t = 0;
+    try {
+      const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
+        tick: t, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: [
+          ship(1, 'north', -100, -20, 0, { isSelf: true, lod: 'near' }),
+          ship(2, 'south', -100, 20, 0.3, { anchored: true, lod: 'pennant' }),
+          ship(3, 'yonder', -100, 280, 0, { lod: 'pennant' })] }) });
+      for (let i = 0; i < 40; i++) { t += frameMs; pump(t); await sleep(4); }
+      view.dispose();
+    } finally { Worker.prototype.postMessage = post; }
+    report.guestTags = asked;
+    if (!asked.some(l => l[0] === 'south' && l[1] === 'at anchor')) throw Error('no name tag "south · at anchor" over the guest 40 m ahead: ' + JSON.stringify(asked));
+    if (asked.some(l => l[0] === 'yonder')) throw Error('a name tag over a ship beyond tag range');
+  });
+
+  // 8. The spyglass never shows the own ship. Raised with the yard eased out abeam, it names no
+  //    ship while the own ship is alone; with another ship 60 m ahead (both sailing at 6 m/s) it
+  //    names that ship. A view from inside the rig has the own sail under its reticle.
+  await law('spyglass', async () => {
+    const named = async (others, heading) => {
+      const { hud, canvas } = stage();
+      let t = 0;
+      const fx = Math.sin(heading), fz = Math.cos(heading), at = d => [-100 + fx * d, -20 + fz * d];
+      const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => {
+        const run = t / 1000 * 6, [x, z] = at(run), [ox, oz] = at(run + 60);
+        return { tick: t, timeOfDay: 0, wind: { dir: heading + Math.PI / 2, speed: 7 }, ships: [
+          ship(1, 'north', x, z, heading, { isSelf: true, trim: 1 }),
+          ...(others ? [ship(2, 'south', ox, oz, heading, { trim: 1 })] : [])] };
+      } });
+      const seen = [];
+      view.onIntent(it => { if (it.kind === 'spyglass') seen.push(it.shipId); });
+      for (let i = 0; i < 10; i++) { t += frameMs; pump(t); await sleep(1); }
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyZ', key: 'z' }));
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyZ', key: 'z' }));
+      for (let i = 0; i < 120; i++) { t += frameMs; pump(t); await sleep(1); }
+      view.dispose();
+      return seen;
+    };
+    report.spyglass = {};
+    for (const heading of [0, 2.3]) {
+      const alone = await named(false, heading), ahead = await named(true, heading);
+      report.spyglass[heading] = { alone, ahead };
+      if (alone.includes(1)) throw Error(`at heading ${heading} the raised spyglass names the own ship`);
+      if (ahead.at(-1) !== 2) throw Error(`at heading ${heading} the spyglass names ${ahead.at(-1)}, not the ship ahead`);
+    }
   });
 } finally {
   window.requestAnimationFrame = realRaf;

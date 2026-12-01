@@ -238,10 +238,7 @@ function waypoint(own) {
 function sampleFrame(at) {
   const frame = session?.snapshot(at);
   if (frame && helm) driveHelm(frame, at);
-  if (frame) {
-    if (media) media.frame(frame);
-    else for (const s of frame.ships) s.lod = s.isSelf ? 'near' : 'pennant';
-  }
+  if (frame && media) media.frame(frame);
   return frame;
 }
 

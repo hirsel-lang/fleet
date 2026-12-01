@@ -36,8 +36,7 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, sailFps: 15, on
 ```js
 { tick, timeOfDay,             // 0 day, 0.5 golden hour, 1 dusk (continuous)
   wind: { dir, speed },        // dir: radians the wind blows toward, same convention as heading
-  ships: [{ id, x, z, heading, heel, trim, anchored, moored, isSelf, isAgent, owner,
-            lod }] }           // lod: 'near' | 'mid' | 'far' | 'pennant'
+  ships: [{ id, x, z, heading, heel, trim, anchored, moored, isSelf, isAgent, owner }] }
 ```
 
 World units are metres, y up. `heading` 0 points along +z and increases toward +x.
@@ -45,11 +44,18 @@ Chart east maps to +x and chart north to −z. A positive sailing helm turns to 
 `trim` is 0 (sheeted in) to 1 (eased). Luff, billow, pennant and scarf follow the apparent
 wind against the optimal trim.
 
-LOD tiers: `near` full-detail ship (shrouds, rails) with the live sail at full resolution;
-`mid` the same ship with the sail sampled one mip down; `far` the simplified ship with the sail
-drawn as a 4×3 lantern grid from mip 6; `pennant` the simplified ship under authored sailcloth
-(stripes, dot, chevron or check, chosen per owner) instead of the live texture, and no label.
-A focused or spyglassed ship is always drawn `near`.
+LOD tiers follow only a ship's distance from the viewer (the own ship, or the camera when there
+is none), in the stream-tier bands of `sailtiles.js` (`detailTier`): `near` (≤ 70 m) full-detail
+ship (shrouds, rails) with the live sail at full resolution; `mid` (≤ 160 m) the same ship with
+the sail softened; `far` (< 280 m) the simplified ship with the sail drawn as a 4×3 lantern grid;
+`pennant` (beyond) the simplified ship under authored sailcloth (stripes, dot, chevron or check,
+chosen per owner) and no name tag. Every ship nearer than `pennant` has a name tag, with or
+without a desktop on either side; a sail with no desktop flies its sailcloth at any tier. The own,
+a focused and a spyglassed ship are always drawn `near`.
+
+The spyglass looks from the edge of the own ship's reach (`SHIP_REACH`: its farthest point under
+any yard swing, heel or billow) out along the look direction, so the own ship is never in it, and
+names the other ship under its reticle.
 
 ### Intents
 

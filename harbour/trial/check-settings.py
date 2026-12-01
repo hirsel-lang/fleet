@@ -67,7 +67,7 @@ SCENE = """
     window.sea = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true });
     window.moor = moored => sea.applyFrame({ tick: Date.now(), timeOfDay: 0, wind: { dir: 0.4, speed: 6 },
       ships: [{ id: 7, x: 30, z: -20, heading: 0.4, heel: 0, trim: 0.5, anchored: moored, moored,
-        isSelf: true, isAgent: false, owner: 'Marlinspike', lod: 'near' }] });
+        isSelf: true, isAgent: false, owner: 'Marlinspike' }] });
     moor(false);
     await new Promise(r => setTimeout(r, 300));
     return { settings: __fleetAudio.settings, quality: __fleetSettings.quality };
@@ -142,7 +142,7 @@ MAP_SCENE = """
       onFrame: ms => __ft.push([performance.now(), ms, !document.querySelector('.mm-root').hidden]) });
     const self = { x: 30, z: -20, h: 0.4 };
     const ship = (id, owner, x, z, heading, isSelf) => ({ id, x, z, heading, heel: 0, trim: 0.5,
-      anchored: false, moored: false, isSelf, isAgent: false, owner, lod: isSelf ? 'near' : 'mid' });
+      anchored: false, moored: false, isSelf, isAgent: false, owner });
     window.place = mode => {
       const f = Math.sin(self.h), g = Math.cos(self.h);
       const [bram, tove] = mode === 'heading'

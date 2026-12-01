@@ -3,7 +3,7 @@ import {
   clamp, lerp, smooth, perspective, lookAt, mul, invert, transformPoint,
   rotY, add, sub, normalize, cross, dot, hexRgb, hashString, rng,
 } from './math.js';
-import { program, celVao, instanceAttrs, dynamicBuffer } from './gl.js';
+import { program, celVao, instanceAttrs, dynamicBuffer, CEL_STRIDE } from './gl.js';
 import * as S from './shaders.js';
 import { buildShip, buildHarbour, buildCloud, sailGrid, ribbonStrip, beamCone } from './meshes.js';
 import { paletteAt } from './palette.js';
@@ -11,7 +11,7 @@ import { createControls } from './controls.js';
 import { createAudio } from './audio.js';
 import { createSettings } from './settings.js';
 import { createMinimap } from './minimap.js';
-import { createTileUploader, UPLOAD_BUDGET } from './sailtiles.js';
+import { createTileUploader, UPLOAD_BUDGET, detailTier } from './sailtiles.js';
 import { waterMesh, waterLevels, drawWater } from './water.js';
 import { createLabelLayout, createLabelPass } from './labels.js';
 
@@ -30,7 +30,6 @@ const LAYER_W = 960, LAYER_H = 540;
 // MAX_WATCHES) and the viewer's own.
 const SAIL_LAYERS = 9;
 const INST = 20; // floats per instance (5 vec4)
-const TIERS = { near: 0, mid: 1, far: 2, pennant: 3 };
 // Tiers per second a ship's level of detail moves toward its tier: one step cross-fades in a third
 // of a second rather than switching between frames.
 const LOD_RATE = 3;
@@ -87,7 +86,8 @@ export function createHarbourView(canvas, opts = {}) {
   const shipNearFadeBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
   const shipFarFadeBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
   const sailBuf = dynamicBuffer(gl, MAX_SHIPS * INST);
-  const shipNear = celVao(gl, buildShip(true), shipNearBuf);
+  const nearShip = buildShip(true);
+  const shipNear = celVao(gl, nearShip, shipNearBuf);
   const shipFar = celVao(gl, buildShip(false), shipFarBuf);
   // Ships in a level-of-detail cross-fade, drawn with the screen-door cel program.
   const shipNearFade = celVao(gl, null, shipNearFadeBuf, shipNear);
@@ -409,7 +409,18 @@ export function createHarbourView(canvas, opts = {}) {
 
   // ---- camera ----
   const cam = { eye: [60, 30, -60], at: [0, 8, 0], fov: 0.87, vp: null, inv: null, aspect: 1 };
-  let spyTarget = null;
+  let spyTarget = null, camBase = null;
+  // How far any part of a ship reaches from its origin under any yard swing, heel or pitch: each
+  // hull and rig point at its farthest about the mast, and the sail's corners at full billow.
+  const SHIP_REACH = (() => {
+    const { sailW, sailH, sailY0, sailZ, mastZ } = S.RIG;
+    const about = (x, y, z) => Math.hypot(Math.hypot(x, z - mastZ) + Math.abs(mastZ), y);
+    let r = 0;
+    for (let o = 0; o < nearShip.length; o += CEL_STRIDE) r = Math.max(r, about(nearShip[o], nearShip[o + 1], nearShip[o + 2]));
+    for (const x of [-sailW / 2, sailW / 2]) for (const y of [sailY0, sailY0 + sailH])
+      for (const z of [sailZ - 0.08 * sailW, sailZ + 0.08 * sailW]) r = Math.max(r, about(x, y, z));
+    return r + 0.5;
+  })();
 
   function sailFrame(st) {
     const { sailW, sailH, sailY0, sailZ, mastZ } = S.RIG;
@@ -434,9 +445,11 @@ export function createHarbourView(canvas, opts = {}) {
   function chasePose(self, now) {
     const yaw = self.heading + controls.orbitYaw;
     if (controls.spyglass) {
-      const eye = [self.x, self.y + 4.6, self.z];
-      eye[0] += Math.sin(self.heading) * -1.5; eye[2] += Math.cos(self.heading) * -1.5;
-      const fwd = [Math.sin(yaw), 0.02 - controls.orbitPitch * 0.3, Math.cos(yaw)];
+      // The glass looks from the edge of the own ship's reach, out along the look direction: every
+      // part of the own ship is behind the eye, so none of it is in the view.
+      const ux = Math.sin(yaw), uz = Math.cos(yaw);
+      const eye = [self.x + ux * SHIP_REACH, self.y + 4.6, self.z + uz * SHIP_REACH];
+      const fwd = [ux, 0.02 - controls.orbitPitch * 0.3, uz];
       return { eye, at: add(eye, fwd.map((v) => v * 100)), fov: 0.22 };
     }
     const dist = 21, height = 9.5 + controls.orbitPitch * 14;
@@ -473,10 +486,17 @@ export function createHarbourView(canvas, opts = {}) {
     } else if (F.mode === 'focused') {
       cam.eye = want.eye; cam.at = want.at; cam.fov = want.fov;
     } else {
+      // Under the glass the camera first moves with the ship, so the ship's own speed never eases
+      // the eye back into its rig.
+      if (controls.spyglass && self && camBase) {
+        const d = [self.x - camBase[0], self.y - camBase[1], self.z - camBase[2]];
+        cam.eye = add(cam.eye, d); cam.at = add(cam.at, d);
+      }
       cam.eye = cam.eye.map((v, i) => lerp(v, want.eye[i], k));
       cam.at = cam.at.map((v, i) => lerp(v, want.at[i], k));
       cam.fov = lerp(cam.fov, want.fov, controls.spyglass ? 1 - Math.exp(-dt * 8) : k);
     }
+    camBase = self ? [self.x, self.y, self.z] : null;
     controls.relaxOrbit(Math.exp(-dt * 0.4));
   }
 
@@ -488,11 +508,12 @@ export function createHarbourView(canvas, opts = {}) {
     const p0 = [a[0] / a[3], a[1] / a[3], a[2] / a[3]], p1 = [b[0] / b[3], b[1] / b[3], b[2] / b[3]];
     return { o: p0, d: normalize(sub(p1, p0)) };
   }
-  function pick(x, y) {
+  function pick(x, y, others = false) {
     if (!cam.inv) return null;
     const r = ray(x, y);
     let best = null, bestT = 1e9;
     for (const st of ships.values()) {
+      if (others && st.data.isSelf) continue;
       const f = sailFrame(st);
       const n = f.nAft;
       const den = dot(r.d, n);
@@ -546,9 +567,11 @@ export function createHarbourView(canvas, opts = {}) {
   // ---- per-frame ship dynamics ----
   function stepShips(dt, now, dirs) {
     const wv = [Math.sin(wind.dir) * wind.speed, Math.cos(wind.dir) * wind.speed];
+    const self = selfShip();
+    const vx = self ? self.x : cam.eye[0], vz = self ? self.z : cam.eye[2];
     for (const st of ships.values()) {
       const s = st.data;
-      const tier = tierOf(st);
+      const tier = st.tier = tierOf(st, vx, vz);
       st.lod = st.lod == null ? tier : st.lod + clamp(tier - st.lod, -LOD_RATE * dt, LOD_RATE * dt);
       // Apparent wind in the hull frame (direction it blows toward).
       const ax = wv[0] - st.vx, az = wv[1] - st.vz;
@@ -582,10 +605,13 @@ export function createHarbourView(canvas, opts = {}) {
     }
   }
 
-  function tierOf(st) {
-    if (F.id === st.id || (F.mode === 'leaving' && F.leftId === st.id)) return 0;
+  // A ship's level of detail, and with it whether it has a name tag, follows only its distance
+  // from the viewer (the own ship, or the camera with none); a focused, spyglassed or own ship is
+  // near. Whether a sail carries a desktop decides only what the sail shows.
+  function tierOf(st, vx, vz) {
+    if (st.data.isSelf || F.id === st.id || (F.mode === 'leaving' && F.leftId === st.id)) return 0;
     if (spyTarget === st.id) return 0;
-    return TIERS[st.data.lod] ?? 1;
+    return detailTier(Math.hypot(st.x - vx, st.z - vz));
   }
 
   const nearArr = new Float32Array(MAX_SHIPS * INST), farArr = new Float32Array(MAX_SHIPS * INST), sailArr = new Float32Array(MAX_SHIPS * INST);
@@ -658,7 +684,7 @@ export function createHarbourView(canvas, opts = {}) {
 
     // Spyglass names the ship nearest the reticle so the world can raise its layer.
     if (controls.spyglass) {
-      const id = pick(0.5, 0.5);
+      const id = pick(0.5, 0.5, true);
       if (id !== spyTarget) { spyTarget = id; emit({ kind: 'spyglass', shipId: id }); }
     } else spyTarget = null;
 
@@ -833,7 +859,7 @@ export function createHarbourView(canvas, opts = {}) {
   function drawLabels(list, now, dpr, dt, W, H) {
     tagItems.length = 0;
     if (F.mode === 'helm') for (const st of list) {
-      if (tierOf(st) >= 3 || st.data.isSelf) continue;
+      if (st.tier >= 3 || st.data.isSelf) continue;
       const p = transformPoint(cam.vp, [st.x, st.y + 9.2, st.z]);
       if (p[3] <= 0) continue;
       const x = ((p[0] / p[3]) * 0.5 + 0.5) * W, y = (1 - ((p[1] / p[3]) * 0.5 + 0.5)) * H;

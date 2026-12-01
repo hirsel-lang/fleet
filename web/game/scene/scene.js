@@ -90,14 +90,11 @@ const SHIPS = [
   circ('s7', 'pell', 78, 4.3, 6.0, { trim: 0.5 }),
   circ('s8', 'quin', 95, 0.2, 7.0, { trim: 0.5 }),
 ];
-function lod(d) { return d < 45 ? 'near' : d < 95 ? 'mid' : d < 170 ? 'far' : 'pennant'; }
 
 let tick = 0;
 const t0 = performance.now();
 function frameAt(t) {
   const ships = SHIPS.map((f) => f(t));
-  const self = ships.find((s) => s.isSelf);
-  for (const s of ships) s.lod = s.isSelf ? 'near' : lod(Math.hypot(s.x - self.x, s.z - self.z));
   const tod = todParam === 'cycle' ? (Math.sin(t * 0.05) * 0.5 + 0.5) : (TOD[todParam] ?? 0);
   return { tick: tick++, timeOfDay: tod, wind: WIND, ships };
 }

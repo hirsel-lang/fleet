@@ -33,6 +33,10 @@ export const TIER = { Full: 0, Half: 1, Quarter: 2 };
 const ENTER_M = 250, LEAVE_M = 280, FULL_M = 70, HALF_M = 160, HYST_M = 10, HOLD_MS = 2000;
 const promoteTier = (d) => (d <= FULL_M ? 0 : d <= HALF_M ? 1 : 2);
 const demoteTier = (d) => (d > HALF_M + HYST_M ? 2 : d > FULL_M + HYST_M ? 1 : 0);
+// The renderer's level of detail for a ship `d` metres from the viewer, in the same bands as the
+// stream tiers: 0 near, 1 mid, 2 far, and 3 (sailcloth, no name tag) from where a sail leaves
+// stream range.
+export const detailTier = (d) => (d >= LEAVE_M ? 3 : promoteTier(d));
 
 // update(distanceM, nowMs, own) → tier 0..2, or -1 while the sail is out of range.
 export function createTierChooser() {
