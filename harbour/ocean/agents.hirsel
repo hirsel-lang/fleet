@@ -157,7 +157,8 @@ pub fn serve(take hub: Hub) waits {
                 let ready = runner.client.client_at(ports.tasks, runner.client.worker_cost(
                     SocketWorkers), ports.net, ports.clock, ports.random, ports.keys,
                     std.wsock.defaults(std.http_origin.native_origin()), ports.address,
-                    ocean_route.authority(ports.address), runner.credential.shared(source), None, 3000)
+                    ocean_route.authority(ports.address), runner.credential.shared(source), None,
+                    3000)
                 match take ready {
                     Ok(take client) => take client,
                     Error(ConnectUnavailable(_)) => {
