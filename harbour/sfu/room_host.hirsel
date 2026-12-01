@@ -33,12 +33,12 @@ fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random,
         media.room.PEERS) : u64) + 2u64, 1, media.room.PEERS, 4))
     let mut sizes = store.default_settings()
     sizes.resident_limit = Some(1048576)
-    let place = runner.PlaceConfig(startup: None, backing: runner.memory_backing(), sizes: take sizes,
-        selection: Current(0), place: code.describe(media.room.register), n_place: 1048576,
-        on_migrate: None, schema: code.describe(schema), session: take wire,
+    let place = runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
+        sizes: take sizes, selection: Current(0), place: code.describe(media.room.register),
+        n_place: 1048576, on_migrate: None, schema: code.describe(schema), session: take wire,
         max_sessions: (int.widen(media.room.PEERS) : u64) + 2u64, proxies: list.new(),
-        publisher_bytes: Some(4194304), listen: Tcp(listen), net, tasks, clock,
-        random, stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(code.describe(
+        publisher_bytes: Some(4194304), listen: Tcp(listen), net, tasks, clock, random,
+        stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(code.describe(
         media.room.bind), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None,
         idle: None)
     let grant = runner.operate_task_bytes(place) ?=> |_| Exit(status: 3)

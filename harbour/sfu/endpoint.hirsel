@@ -22,8 +22,8 @@ pub fn resolve(argv: Args, parent: Net) -> Result[Resolved, Exit] waits {
         return Error(Exit(status: 2))
     }
     let listen = std.net.parse_addr(string.from(listen_text)) ?=> |_| Exit(status: 2)
-    let (Some(bind), Some(advertise), Some(tcp)) = (ip_arg(argv, 1), ip_arg(argv, 2), ip_arg(
-        argv, 3)) else {
+    let (Some(bind), Some(advertise), Some(tcp)) = (ip_arg(argv, 1), ip_arg(argv, 2), ip_arg(argv,
+        3)) else {
         return Error(Exit(status: 2))
     }
     let (V4(..), V4(..), V4(..)) = (bind, advertise, tcp) else {
@@ -34,10 +34,9 @@ pub fn resolve(argv: Args, parent: Net) -> Result[Resolved, Exit] waits {
     }
     let media_port = free_port(parent, bind, port_arg(argv, 4)?)?
     let turn_port = free_port(parent, bind, port_arg(argv, 5)?)?
-    Ok(Resolved(listen, media: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind,
-        port: media_port), advertise: Some(advertise)), turn: webrtc_sfu.signal.Endpoint(
-        bind: Addr(ip: bind, port: turn_port), advertise: Some(advertise)), tcp,
-        origin: string.from(origin)))
+    Ok(Resolved(listen, media: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind, port: media_port),
+        advertise: Some(advertise)), turn: webrtc_sfu.signal.Endpoint(bind: Addr(ip: bind,
+        port: turn_port), advertise: Some(advertise)), tcp, origin: string.from(origin)))
 }
 
 fn ip_arg(argv: Args, i: u64) -> Option[Ip] {
