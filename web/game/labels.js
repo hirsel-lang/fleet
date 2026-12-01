@@ -3,7 +3,8 @@
 // Layout. Nearest ships claim their spot first; a farther tag climbs above any tag it overlaps.
 // A tag never jumps to its new spot: its height above the ship eases there at a capped speed, so
 // two ships crossing (which swaps who is nearer) slide their tags past each other. A tag fades in
-// when its ship gains one and fades out where it was when the ship loses it.
+// when its ship gains one and fades out where it was when the ship loses it. A tag stays whole
+// inside the safe rect: one whose ship is near an edge is pushed in from it.
 //
 // Drawing. The HUD worker (hud-worker.js) draws each distinct card (its lines at a pixel ratio)
 // once into an ImageBitmap; the card goes into a slot of one atlas texture allocated at load, and
@@ -19,13 +20,16 @@ export function createLabelLayout() {
   let stamp = 0;
   return {
     // items: { key, card, x, y, w, h, depth } (any pixel unit; `scale` is pixels per CSS px);
+    // safe: { left, top, right, bottom } in the same unit, the rect every tag stays inside;
     // returns { key, card, x, top, w, h, alpha } per tag still visible.
-    place(items, dt, gap = 2, scale = 1) {
+    place(items, dt, gap = 2, scale = 1, safe = null) {
+      const inX = (x, w) => safe ? Math.max(safe.left + w / 2, Math.min(safe.right - w / 2, x)) : x;
+      const inY = (top, h) => safe ? Math.max(safe.top, Math.min(safe.bottom - h, top)) : top;
       stamp++;
       const placed = [], out = [];
       for (const it of items.slice().sort((a, b) => a.depth - b.depth)) {
-        const { x, w, h } = it;
-        let top = it.y - h / 2;
+        const { w, h } = it, x = inX(it.x, w);
+        let top = inY(it.y - h / 2, h);
         for (let guard = 0; guard < 12; guard++) {
           const hit = placed.find(r => x - w / 2 < r.x + r.w / 2 && x + w / 2 > r.x - r.w / 2 && top < r.top + r.h && top + h > r.top);
           if (!hit) break;
@@ -38,7 +42,7 @@ export function createLabelLayout() {
         const step = SPEED * scale * dt;
         t.off += Math.max(-step, Math.min(step, (want - t.off) * (1 - Math.exp(-EASE * dt))));
         t.alpha = Math.min(1, t.alpha + FADE * dt);
-        Object.assign(t, { x, top: it.y + t.off, w, h, card: it.card, seen: stamp });
+        Object.assign(t, { x, top: inY(it.y + t.off, h), w, h, card: it.card, seen: stamp });
         out.push({ key: it.key, card: it.card, x, top: t.top, w, h, alpha: t.alpha });
       }
       for (const [key, t] of tags) {

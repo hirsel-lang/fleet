@@ -14,6 +14,7 @@ import { createMinimap } from './minimap.js';
 import { createTileUploader, UPLOAD_BUDGET, detailTier } from './sailtiles.js';
 import { waterMesh, waterLevels, drawWater } from './water.js';
 import { createLabelLayout, createLabelPass } from './labels.js';
+import { landField, clearRun } from './land.js';
 
 const MAX_SHIPS = 64;
 const WATER_SHIPS = 48;
@@ -39,7 +40,7 @@ const LAMP = { live: hexRgb('#5CFF8A'), stale: hexRgb('#FFB84A'), agent: hexRgb(
 const WAVES = [[0.0, 0.42, 31], [0.55, 0.3, 17], [-0.6, 0.18, 9]];
 
 // Chart coordinates (+z north). Lighthouse island first; then the basalt islets (x, z, radius, height, lean, seed).
-const ISLES = [
+export const ISLES = [
   { x: 0, z: 0, r: 17.5 },
   { x: -64, z: 52, r: 9, h: 14, lean: 0.8, seed: 11 },
   { x: 82, z: -38, r: 12, h: 21, lean: 2.4, seed: 23 },
@@ -62,6 +63,8 @@ const renderMoorings = MOORINGS.map(([east, north]) => [east, -north]);
 // The lighthouse, quay and islets, built once: the renderer draws it and the minimap bakes its
 // coastlines from it.
 const HARBOUR_MESH = buildHarbour(ISLES);
+// The same land as the chase camera's height field (land.js).
+const LAND = landField(HARBOUR_MESH, renderIsles);
 
 export function createHarbourView(canvas, opts = {}) {
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
@@ -452,6 +455,7 @@ export function createHarbourView(canvas, opts = {}) {
       const fwd = [ux, 0.02 - controls.orbitPitch * 0.3, uz];
       return { eye, at: add(eye, fwd.map((v) => v * 100)), fov: 0.22 };
     }
+    // The free end of the boom; boomEye() keeps the eye on the clear part of it.
     const dist = 21, height = 9.5 + controls.orbitPitch * 14;
     const eye = [self.x - Math.sin(yaw) * dist, self.y + height, self.z - Math.cos(yaw) * dist];
     const at = [self.x + Math.sin(yaw) * 9, self.y + 3.8, self.z + Math.cos(yaw) * 9];
@@ -459,8 +463,51 @@ export function createHarbourView(canvas, opts = {}) {
     return { eye, at, fov: 0.87 };
   }
 
+  // The chase camera. The eye rides a boom from the pivot, the own ship's deck 3 m above its
+  // origin, back along the look yaw to the rig point chasePose() gives (21 m back, 6.5 m above the
+  // pivot, higher as the view tips down), and looks 9 m ahead of the ship. It knows land only as
+  // LAND, the height field of the harbour mesh that the renderer draws and the minimap charts
+  // (land.js). When land lies on the boom the eye comes in along it to the last clear point, so the
+  // eye is never in land and no land stands between it and the ship; when that point is nearer
+  // than BOOM_MIN the boom also tips up (at most to BOOM_TOP) until it is not. Tip and length ease
+  // in, looking along the boom the eye is easing toward as well as the one it is on, and ease back
+  // out when clear; the eye never passes the clear point, so it slides in rather than snaps unless
+  // land appears all at once.
+  const BOOM_MIN = 9, BOOM_TOP = 1.45, TIP_STEP = 0.09, PIVOT = 3, BOOM_RATE = 6;
+  const boom = { frac: 1, tip: 0 };
+  let rigEye = cam.eye;
+  function onBoom(P, eye, tip) {
+    const d = sub(eye, P), h = Math.hypot(d[0], d[2]);
+    const e = Math.min(BOOM_TOP, Math.atan2(d[1], h) + tip);
+    const ux = h > 1e-6 ? d[0] / h : 0, uz = h > 1e-6 ? d[2] / h : 0;
+    const len = Math.hypot(h, d[1]);
+    return { end: add(P, [Math.cos(e) * ux * len, Math.sin(e) * len, Math.cos(e) * uz * len]), len, top: e >= BOOM_TOP };
+  }
+  // The least tip (in TIP_STEP steps) whose boom toward `eye` is clear for BOOM_MIN.
+  function tipFor(P, eye) {
+    for (let tip = 0; ; tip += TIP_STEP) {
+      const b = onBoom(P, eye, tip);
+      if (b.top || clearRun(LAND, P, b.end) >= Math.min(b.len, BOOM_MIN)) return tip;
+    }
+  }
+  function boomEye(self, rig, want, dt) {
+    const P = [self.x, self.y + PIVOT, self.z];
+    const k = 1 - Math.exp(-dt * BOOM_RATE);
+    boom.tip += (Math.max(tipFor(P, rig), tipFor(P, want)) - boom.tip) * k;
+    const b = onBoom(P, rig, boom.tip), w = onBoom(P, want, boom.tip);
+    if (!b.len) return rig;
+    const reach = clearRun(LAND, P, b.end) / b.len;
+    const ahead = w.len ? clearRun(LAND, P, w.end) / w.len : 1;
+    boom.frac = Math.min(reach, boom.frac + (Math.min(reach, ahead) - boom.frac) * k);
+    if (boom.frac > 0.999 && reach === 1 && ahead === 1) boom.frac = 1;
+    return P.map((v, i) => lerp(v, b.end[i], boom.frac));
+  }
+
   function updateCamera(dt, now) {
     const self = selfShip();
+    const chase = !!self && !controls.spyglass && (F.mode === 'helm' || F.mode === 'leaving');
+    // Off the boom, the eye is where the camera is.
+    if (!chase) { rigEye = cam.eye; boom.frac = 1; boom.tip = 0; }
     let want;
     if (self) want = chasePose(self, now);
     else {
@@ -476,7 +523,7 @@ export function createHarbourView(canvas, opts = {}) {
     if (F.mode === 'entering' || F.mode === 'leaving') {
       F.t = reducedMotion ? 1 : Math.min(1, F.t + dt / 0.65);
       const e = smooth(F.t);
-      cam.eye = F.camFrom.eye.map((v, i) => lerp(v, want.eye[i], e));
+      rigEye = F.camFrom.eye.map((v, i) => lerp(v, want.eye[i], e));
       cam.at = F.camFrom.at.map((v, i) => lerp(v, want.at[i], e));
       cam.fov = lerp(F.camFrom.fov, want.fov, e);
       if (F.t >= 1) {
@@ -484,18 +531,19 @@ export function createHarbourView(canvas, opts = {}) {
         else F.mode = 'helm';
       }
     } else if (F.mode === 'focused') {
-      cam.eye = want.eye; cam.at = want.at; cam.fov = want.fov;
+      rigEye = want.eye; cam.at = want.at; cam.fov = want.fov;
     } else {
       // Under the glass the camera first moves with the ship, so the ship's own speed never eases
       // the eye back into its rig.
       if (controls.spyglass && self && camBase) {
         const d = [self.x - camBase[0], self.y - camBase[1], self.z - camBase[2]];
-        cam.eye = add(cam.eye, d); cam.at = add(cam.at, d);
+        rigEye = add(rigEye, d); cam.at = add(cam.at, d);
       }
-      cam.eye = cam.eye.map((v, i) => lerp(v, want.eye[i], k));
+      rigEye = rigEye.map((v, i) => lerp(v, want.eye[i], k));
       cam.at = cam.at.map((v, i) => lerp(v, want.at[i], k));
       cam.fov = lerp(cam.fov, want.fov, controls.spyglass ? 1 - Math.exp(-dt * 8) : k);
     }
+    cam.eye = chase ? boomEye(self, rigEye, want.eye, dt) : rigEye;
     camBase = self ? [self.x, self.y, self.z] : null;
     controls.relaxOrbit(Math.exp(-dt * 0.4));
   }
@@ -655,7 +703,16 @@ export function createHarbourView(canvas, opts = {}) {
   // The canvas's CSS size, kept by an observer: reading clientWidth in render() would force a
   // layout of the whole page (HUD included) every frame.
   let cssW = canvas.clientWidth, cssH = canvas.clientHeight;
-  const sized = new ResizeObserver(([e]) => { cssW = e.contentRect.width; cssH = e.contentRect.height; });
+  // The device's safe-area insets (CSS px), read with the size: a notch or rounded corner never
+  // hides a name tag.
+  const insetProbe = document.createElement('div');
+  insetProbe.style.cssText = 'position:absolute;inset:0;visibility:hidden;pointer-events:none;' +
+    'padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
+  root.append(insetProbe);
+  const inset = { top: 0, right: 0, bottom: 0, left: 0 };
+  const readInset = () => { const cs = getComputedStyle(insetProbe); for (const k in inset) inset[k] = parseFloat(cs['padding-' + k]) || 0; };
+  readInset();
+  const sized = new ResizeObserver(([e]) => { cssW = e.contentRect.width; cssH = e.contentRect.height; readInset(); });
   sized.observe(canvas);
   function render(now) {
     raf = requestAnimationFrame(render);
@@ -855,7 +912,9 @@ export function createHarbourView(canvas, opts = {}) {
   }
 
   const labelLayout = createLabelLayout();
-  const tagItems = [], shownCard = new Map();
+  const tagItems = [], shownCard = new Map(), tagSafe = { left: 0, top: 0, right: 0, bottom: 0 };
+  // CSS px between a tag and the edge of the safe area.
+  const TAG_MARGIN = 6;
   function drawLabels(list, now, dpr, dt, W, H) {
     tagItems.length = 0;
     if (F.mode === 'helm') for (const st of list) {
@@ -863,7 +922,8 @@ export function createHarbourView(canvas, opts = {}) {
       const p = transformPoint(cam.vp, [st.x, st.y + 9.2, st.z]);
       if (p[3] <= 0) continue;
       const x = ((p[0] / p[3]) * 0.5 + 0.5) * W, y = (1 - ((p[1] / p[3]) * 0.5 + 0.5)) * H;
-      if (x < -50 || x > W + 50 || y < -20 || y > H + 20) continue;
+      // A ship has a tag while the point over its mast is on screen; the layout keeps the tag whole.
+      if (x < 0 || x > W || y < -20 * dpr || y > H) continue;
       const s = st.data;
       const lines = [];
       lines.push([`${s.owner ?? s.id}${s.isAgent ? ' · agent' : ''}`, '#2A2440']);
@@ -879,7 +939,10 @@ export function createHarbourView(canvas, opts = {}) {
       tagItems.push({ key: st.id, card: key, x, y, w: c.w, h: c.h, depth: p[3] });
     }
     for (const id of shownCard.keys()) if (!ships.has(id)) shownCard.delete(id);
-    tagPass.draw(labelLayout.place(tagItems, dt, 2 * dpr, dpr), W, H);
+    const m = TAG_MARGIN * dpr;
+    tagSafe.left = (inset.left * dpr) + m; tagSafe.top = (inset.top * dpr) + m;
+    tagSafe.right = W - inset.right * dpr - m; tagSafe.bottom = H - inset.bottom * dpr - m;
+    tagPass.draw(labelLayout.place(tagItems, dt, 2 * dpr, dpr, tagSafe), W, H);
   }
 
   // Every pipeline draws once offscreen at load, so none is first built mid-game (the dusk beam
@@ -923,6 +986,8 @@ export function createHarbourView(canvas, opts = {}) {
     setSailSource,
     setSailTiles,
     setSailAccess(shipId, value) { if (value) access.set(shipId, value); else access.delete(shipId); },
+    // Where the camera's eye is, in world metres.
+    eye: () => cam.eye.slice(),
     get focused() { return F.mode === 'focused' || F.mode === 'entering' ? F.id : null; },
     focusExtra: controls.focusExtra,
     // The hotbar's overflow menu: the page adds its own rows (the charted route).
@@ -949,6 +1014,7 @@ export function createHarbourView(canvas, opts = {}) {
       disposed = true;
       cancelAnimationFrame(raf);
       sized.disconnect();
+      insetProbe.remove();
       controls.dispose();
       settings.dispose();
       minimap.dispose();

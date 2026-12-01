@@ -2,7 +2,9 @@
 // Render-frame laws: what the main thread does inside a frame, and what the picture does across
 // a frame. The law owns the frame clock: requestAnimationFrame callbacks run only when `pump(now)`
 // is called, so two runs of the renderer see the same frame times.
-const { createHarbourView } = await import('/game/harbour.js');
+const { createHarbourView, ISLES } = await import('/game/harbour.js');
+const { buildHarbour } = await import('/game/meshes.js');
+const { CEL_STRIDE } = await import('/game/gl.js');
 const { SailMedia } = await import('/net/media.js');
 const { createLabelLayout } = await import('/game/labels.js');
 const { WATER_VS } = await import('/game/shaders.js');
@@ -296,6 +298,42 @@ void main(){
     report.guestTags = asked;
     if (!asked.some(l => l[0] === 'south' && l[1] === 'at anchor')) throw Error('no name tag "south · at anchor" over the guest 40 m ahead: ' + JSON.stringify(asked));
     if (asked.some(l => l[0] === 'yonder')) throw Error('a name tag over a ship beyond tag range');
+
+    // On a 390 px wide screen a guest 40 m ahead slides sideways out past each edge (1 m in 0.1 s).
+    // Every tag drawn is whole, inside the canvas.
+    const tagRects = [];
+    const sub = G.bufferSubData;
+    // The tag pass uploads [left, top, width, height, …] per tag from its 512-float instance array.
+    G.bufferSubData = function (...a) {
+      if (a[2] instanceof Float32Array && a[2].length === 512 && a.length === 5)
+        for (let i = 0; i < a[4] / 8; i++) tagRects.push(Array.from(a[2].subarray(i * 8, i * 8 + 4)));
+      return sub.apply(this, a);
+    };
+    try {
+      for (const side of [1, -1]) {
+        const { hud, canvas } = stage(390, 844);
+        let off = 0;
+        t = 0;
+        const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
+          tick: t, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: [
+            ship(1, 'north', -100, -20, 0, { isSelf: true }),
+            ship(2, 'edge', -100 + side * off, 20, 0, { anchored: true })] }) });
+        // 3 s for the camera to settle behind the own ship.
+        for (let i = 0; i < 30; i++) { t += 100; pump(t); await sleep(4); }
+        const W = canvas.width;
+        let edgeMost = 0;
+        for (off = 0; off <= 14; off += 0.1) {
+          tagRects.length = 0;
+          t += 100; pump(t); await sleep(2);
+          for (const [left, , w] of tagRects) {
+            if (left < 0 || left + w > W) throw Error(`a name tag runs off the ${W} px screen: ${left}..${left + w} (guest ${(side * off).toFixed(1)} m aside)`);
+          }
+          if (tagRects.length) edgeMost = Math.max(edgeMost, off);
+        }
+        view.dispose();
+        report.guestTagEdge = { ...report.guestTagEdge, [side]: +edgeMost.toFixed(1) };
+      }
+    } finally { G.bufferSubData = sub; }
   });
 
   // 8. The spyglass never shows the own ship. Raised with the yard eased out abeam, it names no
@@ -328,6 +366,62 @@ void main(){
       if (alone.includes(1)) throw Error(`at heading ${heading} the raised spyglass names the own ship`);
       if (ahead.at(-1) !== 2) throw Error(`at heading ${heading} the spyglass names ${ahead.at(-1)}, not the ship ahead`);
     }
+  });
+  // 9. The chase camera never looks through land. The own ship rides at anchor just outside each
+  //    island's hull exclusion (sim/sailing.hirsel `land`: the radius + 2 m, the lighthouse
+  //    21.5 m) at six bearings, once with its stern to the island (the boom points into it) and
+  //    once beam-on, from 1.2 s of frames each (the eye still easing in from the case before).
+  //    Every frame, the straight line from the eye to the ship's deck and to its mid-sail crosses no
+  //    triangle of the harbour mesh, and once the eye settles it is at least 6 m from the ship.
+  await law('cameraLand', async () => {
+    const { hud, canvas } = stage(160, 90);
+    const mesh = buildHarbour(ISLES);
+    const tris = [];
+    for (let v = 0; v + 2 < mesh.length / CEL_STRIDE; v += 3) {
+      const p = k => [mesh[(v + k) * CEL_STRIDE], mesh[(v + k) * CEL_STRIDE + 1], mesh[(v + k) * CEL_STRIDE + 2]];
+      tris.push([p(0), p(1), p(2)]);
+    }
+    const S = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const X = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const D = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Möller–Trumbore on the segment a→b.
+    const crosses = (a, b) => tris.some(([p0, p1, p2]) => {
+      const d = S(b, a), e1 = S(p1, p0), e2 = S(p2, p0), h = X(d, e2), det = D(e1, h);
+      if (Math.abs(det) < 1e-12) return false;
+      const s = S(a, p0), u = D(s, h) / det; if (u < 0 || u > 1) return false;
+      const q = X(s, e1), w = D(d, q) / det; if (w < 0 || u + w > 1) return false;
+      const t = D(e2, q) / det; return t > 0 && t < 1;
+    });
+    let at = { x: 0, z: 30, heading: 0 }, t = 0;
+    const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
+      tick: t, timeOfDay: 0, wind: { dir: 1, speed: 6 },
+      ships: [ship(1, 'north', at.x, at.z, at.heading, { isSelf: true, anchored: true })] }) });
+    const bad = [];
+    let cases = 0, nearest = Infinity;
+    for (const isle of ISLES) {
+      const out = (isle.h ? isle.r + 2 : 21.5) + 1;
+      for (let b = 0; b < 6; b++) {
+        const bearing = b * Math.PI / 3 + 0.2;
+        const bx = Math.sin(bearing), bz = Math.cos(bearing);
+        for (const [kind, heading] of [['stern-to', bearing], ['beam-on', bearing + Math.PI / 2]]) {
+          // Ship frame: +x east, z = -chart north; heading h faces (sin h, cos h).
+          at = { x: isle.x + bx * out, z: -isle.z + bz * out, heading };
+          cases++;
+          for (let i = 0; i < 12; i++) {
+            t += 100; pump(t);
+            const eye = view.eye();
+            for (const y of [1.5, 5]) if (crosses(eye, [at.x, y, at.z]))
+              bad.push(`isle (${isle.x}, ${isle.z}) bearing ${b} ${kind} frame ${i}: eye ${eye.map(v => v.toFixed(1))} sees land before the ship at ${y} m`);
+            if (i === 11) nearest = Math.min(nearest, Math.hypot(eye[0] - at.x, eye[1] - 3, eye[2] - at.z));
+          }
+          await sleep(1);
+        }
+      }
+    }
+    view.dispose();
+    report.cameraLand = { cases, blocked: bad.length, nearestSettledM: +nearest.toFixed(1) };
+    if (bad.length) throw Error(`${bad.length} frames look through land, first: ${bad[0]}`);
+    if (nearest < 6) throw Error(`the eye settled ${nearest.toFixed(1)} m from the ship`);
   });
 } finally {
   window.requestAnimationFrame = realRaf;
