@@ -1,6 +1,6 @@
 # Sailing coordinates
 
-The world and the browser call `sailing.step(seed, tick, hull, helm, neighbours)` once per 30 Hz tick. Pass the previous tick's hulls to every call. Positions are millimetres, speed is millimetres per second, and heading is degrees from east toward positive z. A helm supplies a turn of -1, 0 or 1, a sheet of -1 for automatic trim or 0–100 for manual trim, and the anchor state. The world assigns formation slots and decides whether to grant a ring.
+The world and the browser call `sailing.step(seed, tick, hull, helm, neighbours)` once per 30 Hz tick. Pass the previous tick's hulls to every call. Positions are millimetres, speed is millimetres per second, and heading is degrees from east toward positive z. A helm supplies a turn of -1, 0 or 1, a sheet of -1 for automatic trim or 0–100 for manual trim, and the anchor state. The world assigns formation slots and decides whether to grant a ring. The chart is the square within 500 m of the lighthouse on both axes. Its edge is not land: inside the last 100 m `step` turns the bow away from it, by `sailing.edge_turn(hull)` eighths of a degree a tick (up to three degrees at the edge), until it points some 15 degrees inward, and no hull crosses it. The page shows "Edge of the chart — turning back" while that is not zero.
 
 Run `sim/build-browser` with the pinned Hirsel installation on PATH. It generates the freestanding module, ES binding and `package.json` under `web/net/sailing/`. Use the extracted Hirsel host bundle, which supplies `PREFIX/compute`.
 
