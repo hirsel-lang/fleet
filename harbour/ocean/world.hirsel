@@ -129,6 +129,8 @@ pub type Session: send {
 
 pub type Ocean: send {
     seed: u64,
+    // Ships this ocean seats (`ocean_route.CAPACITY` in the shipped ocean).
+    capacity: u64,
     tick: u64,
     seats: List[Seat],
     opens: List[Opening],
@@ -166,9 +168,9 @@ const SPAWN_ROWS: u64 = 5
 // The grid ends before the western edge of the ocean.
 const SPAWN_SLOTS: u64 = 195
 
-pub fn ocean(seed: u64) -> Ocean {
-    Ocean(seed: seed, tick: 0, seats: list.new(), opens: list.new(), writes: list.new(), ticket: 0,
-        due: None, shown: 0, changed: false, waiting: list.new())
+pub fn ocean(seed: u64, capacity: u64) -> Ocean {
+    Ocean(seed: seed, capacity, tick: 0, seats: list.new(), opens: list.new(), writes: list.new(),
+        ticket: 0, due: None, shown: 0, changed: false, waiting: list.new())
 }
 
 fn image(sea: Ocean) -> List[Ship] {
@@ -324,7 +326,7 @@ pub fn admit(mut sea: Ocean, caller: runner.Caller, name: Option[String], now: u
                 break
             }
         }
-        if place != 0 || crew(sea) >= ocean_route.CAPACITY {
+        if place != 0 || crew(sea) >= sea.capacity {
             if place == list.len(sea.waiting) {
                 list.push(mut sea.waiting, Waiting(owner: clone(caller.subject), expires: now +
                     15000000000))
@@ -810,6 +812,7 @@ pub fn due(sea: Ocean, now: u64) -> u64 {
 // tick due by `now` (a stall is caught up, at most CATCH_UP ticks), hands new durable
 // changes to the writer and publishes an image every third tick or after a settled change.
 // A change the writer has no room for is refused as Storage; it never reached the Store.
+// The writer is gone only if its task ended, and the world cannot work without it.
 pub fn turn(mut sea: Ocean, now: u64, release: u64, answers: Receiver[Wrote], writer: Sender[
     Write]) -> List[Outcome] {
     let mut outcomes: List[Outcome] = list.new()
@@ -833,7 +836,10 @@ pub fn turn(mut sea: Ocean, now: u64, release: u64, answers: Receiver[Wrote], wr
     vacate(mut sea, now)
     let writes = replace(mut sea.writes, list.new())
     for write in writes {
-        if let Error(_) = channel.try_send(writer, clone(write)) {
+        if let Error(refused) = channel.try_send(writer, clone(write)) {
+            if let Closed(_) = refused {
+                fail(string.from("the Store writer task ended"))
+            }
             list.push(mut outcomes, settle(mut sea, Wrote(ticket: write.ticket, outcome: Error(
                 Settled(Storage))), release))
         }

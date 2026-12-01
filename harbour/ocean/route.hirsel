@@ -51,8 +51,10 @@ pub fn authority(address: Addr) -> Bytes {
 pub const CAPACITY: u64 = 6
 
 // Each seated ship has one private Room. The spare three cover Rooms still closing while
-// their ships' replacements open.
-pub const ROOMS: u64 = CAPACITY + 3
+// their ships' replacements open. The world task's allowance holds a Room peer for each.
+pub const SPARE_ROOMS: u64 = 3
+
+pub const ROOMS: u64 = CAPACITY + SPARE_ROOMS
 
 // Each seated ship holds two wire sessions, the captain's and its Room peer's. The spare
 // fifteen cover captains asking from the waiting line and the service peers.

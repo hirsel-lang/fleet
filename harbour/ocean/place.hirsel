@@ -263,20 +263,79 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
             errors, status, watch: take watch), run_host)
         let keys = result.unwrap(runner.client.entry_keys(code.describe(register)))
         let world = match channel.receive(listened) {
-            Ok(address) => Some(task.spawn(tasks, bytes 134217728, peers.Job(env: peers.Environment(
-                address, keys: take keys, credential: take credential, net, clock, random, tasks,
-                errors), requests: take requests, stop: take stop, drained: take drain, seed: 8004),
-                peers.run)),
+            Ok(address) => {
+                let (writes, work): (Sender[world.Write], Receiver[world.Write]) = channel.new(64)
+                let (answers, written): (Sender[world.Wrote], Receiver[world.Wrote]) = channel.new(
+                    64)
+                let scribe = task.spawn(tasks, bytes peers.SCRIBE_BYTES, peers.Scribe(address,
+                    keys: clone(keys), credential: runner.credential.shared(credential), net, clock,
+                    random, tasks, work: take work, answers: take answers), peers.scribe)
+                let running = task.spawn(tasks, bytes peers.world_bytes(ocean_route.CAPACITY),
+                    peers.Job(env: peers.Environment(address, keys: take keys,
+                    credential: take credential, net, clock, random, tasks, errors),
+                    capacity: ocean_route.CAPACITY, requests: take requests, writes: take writes,
+                    written: take written, stop: take stop, drained: take drain, seed: 8004),
+                    peers.run)
+                Some((take running, take scribe))
+            },
             Error(_) => None,
         }
+        // The world ends the Place: it drains it at a requested stop, and its end drops the
+        // drain channel whatever the cause. A world or Store writer that failed ends the
+        // process with its cause, so the supervisor restarts it and the log says why.
         let ended = result.unwrap(task.join(take host))
-        if let Some(take running) = take world {
-            let _ = task.cancel_join(take running)
+        let mut died = false
+        if let Some((take running, take scribe)) = take world {
+            died = failed(errors, "world", task.cancel_join(take running))
+            died = failed(errors, "Store writer", task.cancel_join(take scribe)) || died
         }
         let _ = std.task.cancel_join(take source)
         let _ = task.join(take reporter)
+        if died {
+            return Error(Usage(Exit(status: WORLD_FAILED)))
+        }
         Ok(ended ?=> |problem| start_error(errors, take problem))
     })
+}
+
+// The exit status of an ocean whose world or Store writer task failed.
+const WORLD_FAILED: u8 = 70
+
+// Writes a failed task's cause chain to stderr and answers whether it failed. A task that
+// finished or was cancelled at shutdown is not a failure.
+fn failed(errors: Stderr, name: String, take end: Result[(), JoinError]) -> bool waits {
+    let Error(Failed(take causes)) = take end else {
+        return false
+    }
+    let mut line = string.from("ocean: the ")
+    string.push(mut line, name)
+    string.push(mut line, " task failed:")
+    for cause in causes {
+        string.push(mut line, " ")
+        match cause.kind {
+            Fail(text) => string.push(mut line, text),
+            Overflow => string.push(mut line, "Overflow"),
+            Bounds => string.push(mut line, "Bounds"),
+            Division => string.push(mut line, "Division"),
+            Unwrap => string.push(mut line, "Unwrap"),
+            Cancelled => string.push(mut line, "Cancelled"),
+            Capacity(c) => {
+                string.push(mut line, "Capacity(requested ")
+                string.push_u64(mut line, c.requested)
+                string.push(mut line, ", available ")
+                string.push_u64(mut line, c.available)
+                string.push(mut line, ")")
+            },
+            OutOfTime => string.push(mut line, "OutOfTime"),
+            Stack => string.push(mut line, "Stack"),
+        }
+        string.push(mut line, " at site ")
+        string.push_u64(mut line, site_word(cause.site))
+        string.push(mut line, ";")
+    }
+    string.push(mut line, "\n")
+    let _ = stderr.write(errors, line)
+    true
 }
 
 // Each bind names a key the Place's bind reader checks against the newest

@@ -53,8 +53,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
             let hub = task.spawn(tasks, bytes 8388608, ocean.agents.Hub(ports: take ports,
                 credential: runner.credential.shared(credential), requests: take receive),
                 ocean.agents.serve)
-            let media = task.spawn(tasks, bytes 67108864, media.seats.Service(tasks, net, clock,
-                random, errors, room: peers.sfu, credential: take credential,
+            let media = task.spawn(tasks, bytes media.seats.service_bytes(), media.seats.Service(
+                tasks, net, clock, random, errors, room: peers.sfu, credential: take credential,
                 calls: take media_calls), media.seats.serve)
             let (ledger_to, ledger_calls): (Sender[LedgerCall], Receiver[LedgerCall]) = channel.new(
                 32)

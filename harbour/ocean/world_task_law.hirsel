@@ -1,0 +1,148 @@
+// The world task on its real allowance, with a disposable Store as its writer and a listener
+// that never answers as the Place, so every Room peer stays in its join for five seconds.
+fn ledger_change(mut tx: store.Tx, input: (berths.Tables, berths.Change)) -> Result[
+    berths.Ownership, berths.Refusal] {
+    berths.change(mut tx, input.0, store.Caller(issuer: 2, subject: b"fleet.world"), clone(input.1))
+}
+
+// The scribe's part, from the law's own task: commits every change waiting, in order, and
+// answers each.
+fn commit_waiting(mut db: store.Db, tables: berths.Tables, work: Receiver[world.Write],
+    answers: Sender[world.Wrote]) waits {
+    while let Ok(take write) = channel.try_receive(work) {
+        let context: (berths.Tables, berths.Change) = (store.copy_env(tables), clone(write.change))
+        let outcome: Result[(berths.Ownership, u64), world.Unsaved] = match store.run(mut db, None,
+            context, ledger_change) {
+            Ok(Committed(done)) => {
+                result.unwrap(store.durable(mut db, done.ticket))
+                Ok((clone(done.value), store.version(store.snapshot(db))))
+            },
+            Ok(Aborted(undone)) => Error(Settled(clone(undone.value))),
+            _ => Error(Settled(Storage)),
+        }
+        let _ = channel.try_send(answers, world.Wrote(ticket: write.ticket, outcome: take outcome))
+    }
+}
+
+fn sailor(i: u64) -> runner.Caller {
+    let mut subject: Bytes = list.new()
+    list.append(mut subject, b"sailor")
+    list.push(mut subject, 97u8 + int.narrow(i))
+    store.Caller(issuer: 2, subject: take subject)
+}
+
+// The bug: the world task's allowance was a literal 128 MiB holding a 16 MiB Store writer and
+// an 8 MiB Room peer per ship, so the 14th ship's peer could not be charged and the world
+// died with every seat, whatever the ship cap said. On `world_bytes(capacity)` an ocean
+// seating more than 13 ships seats every one of them and keeps them all.
+@test
+fn every_ship_up_to_the_cap_is_seated_and_stays_seated(parent: Dir, clock: Clock, random: Random,
+    tasks: Tasks, net: Net, errors: Stderr) -> Result[(), u64] waits {
+    let capacity = 16u64
+    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let mut path = string.with_capacity(32)
+    let volume = result.unwrap(host.mkdtemp(parent, mut path))
+    let mut db = result.unwrap(store.open(tasks, volume, clock, random, options))
+    let mut declaration = result.unwrap(store.declare(db, Migrate))
+    let tables = result.unwrap(berths.schema(mut declaration))
+    let _ = result.unwrap(store.seal(mut db, take declaration))
+    let (writes, work): (Sender[world.Write], Receiver[world.Write]) = channel.new(64)
+    let (answers, written): (Sender[world.Wrote], Receiver[world.Wrote]) = channel.new(64)
+    let (silent, address) = result.unwrap(host.listen(net, result.unwrap(std.net.parse_addr(
+        "127.0.0.1:0")), 64))
+    let (credential, source) = result.unwrap(runner.credential.source(tasks,
+        runner.client.worker_cost(CredentialSource), b"law", fn(seed: Bytes) -> Option[Bytes] {
+        Some(clone(seed))
+    }))
+    let (to, requests): (Sender[Request], Receiver[Request]) = channel.new(64)
+    let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
+    let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
+    let running = task.spawn(tasks, bytes world_bytes(capacity), Job(env: Environment(address,
+        keys: list.new(), credential: take credential, net, clock, random, tasks, errors), capacity,
+        requests: take requests, writes: take writes, written: take written, stop: take stop,
+        drained: take drain, seed: 8059), run)
+    let mut replies: List[Receiver[Result[Opened, berths.Refusal]]] = list.new()
+    for i in 0u64 .. capacity {
+        let (reply, heard): (Sender[Result[Opened, berths.Refusal]], Receiver[Result[Opened,
+            berths.Refusal]]) = channel.new(1)
+        let who = sailor(i)
+        let name = result.unwrap(string.from_utf8(clone(who.subject)))
+        result.unwrap(channel.try_send(to, Open(take who, Some(take name), take reply)))
+        list.push(mut replies, take heard)
+    }
+    let mut code = 0u64
+    let mut answered: List[Option[Result[Opened, berths.Refusal]]] = list.new()
+    for _ in 0u64 .. capacity {
+        list.push(mut answered, None)
+    }
+    let deadline = host.mono_ns(clock) + 5000000000
+    let mut open = capacity
+    while open > 0 && host.mono_ns(clock) < deadline {
+        commit_waiting(mut db, tables, work, answers)
+        for i in 0u64 .. capacity {
+            let waiting = match answered[i] {
+                None => true,
+                _ => false,
+            }
+            if waiting {
+                match channel.try_receive(replies[i]) {
+                    Ok(take v) => {
+                        answered[i] = Some(take v)
+                        open -= 1
+                    },
+                    Error(Closed) => {
+                        answered[i] = Some(Error(Storage))
+                        open -= 1
+                    },
+                    Error(Empty) => {},
+                }
+            }
+        }
+        host.sleep_until(clock, host.mono_ns(clock) + 2000000)
+    }
+    let mut seated: List[Opened] = list.new()
+    for i in 0u64 .. capacity {
+        match answered[i] {
+            Some(Ok(opened)) => list.push(mut seated, clone(opened)),
+            _ => if code == 0 {
+                code = 1 + i
+            },
+        }
+    }
+    // A second later, with every Room peer still joining, each ship is still in the world.
+    host.sleep_until(clock, host.mono_ns(clock) + 1000000000)
+    if code == 0 {
+        for i in 0u64 .. list.len(seated) {
+            let (reply, heard): (Sender[Result[world.Snapshot, berths.Refusal]], Receiver[Result[
+                world.Snapshot, berths.Refusal]]) = channel.new(1)
+            let ask = Access(captain: clone(seated[i].captain), generation: Some(
+                seated[i].generation), action: None)
+            if let Error(_) = channel.send(to, Control(take ask, take reply)) {
+                code = 100 + i
+                break
+            }
+            let Ok(Ok(seen)) = channel.receive(heard) else {
+                code = 100 + i
+                break
+            }
+            if seen.ship != seated[i].ship || list.len(seen.fleet) != capacity {
+                code = 200 + i
+                break
+            }
+        }
+    }
+    let _ = channel.try_send(halt, ())
+    let _ = channel.receive(drained)
+    if let Error(_) = task.join(take running) {
+        if code == 0 {
+            code = 300
+        }
+    }
+    result.unwrap(store.close(take db))
+    let _ = std.task.cancel_join(take source)
+    let _ = take silent
+    if code != 0 {
+        return Error(code)
+    }
+    Ok(())
+}

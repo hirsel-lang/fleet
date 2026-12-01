@@ -102,7 +102,7 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let mut d = take first_disk
     let north = store.Caller(issuer: 2, subject: b"north")
     let south = store.Caller(issuer: 2, subject: b"south")
-    let mut sea = ocean(8004)
+    let mut sea = ocean(8004, ocean_route.CAPACITY)
     let a = provision(mut d, north, mut sea)
     let b = provision(mut d, south, mut sea)
     let ring = option.unwrap(sailing.mooring(0))
@@ -136,7 +136,7 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let recovered = result.unwrap(berths.schema(mut declared))
     let _ = result.unwrap(store.seal(mut reopened, take declared))
     let mut again_disk = disk(take reopened, recovered)
-    let mut fresh_sea = ocean(8004)
+    let mut fresh_sea = ocean(8004, ocean_route.CAPACITY)
     let again = provision(mut again_disk, north, mut fresh_sea)
     let after = latest.read(again.snapshots)
     if again.ship != a.ship || again.generation <= a.generation || after.fleet[0].hull.x !=
@@ -163,7 +163,7 @@ fn a_slow_moor_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, r
     let mut d = take opened
     let north = store.Caller(issuer: 2, subject: b"north")
     let south = store.Caller(issuer: 2, subject: b"south")
-    let mut sea = ocean(8004)
+    let mut sea = ocean(8004, ocean_route.CAPACITY)
     let a = provision(mut d, north, mut sea)
     let b = provision(mut d, south, mut sea)
     let ring = option.unwrap(sailing.mooring(0))
@@ -246,7 +246,7 @@ fn commands_apply_at_their_tick_and_lost_ticks_are_replayed(parent: Dir, clock: 
     let (take opened, _) = fresh(parent, clock, random, tasks)
     let mut d = take opened
     let north = store.Caller(issuer: 2, subject: b"north")
-    let mut sea = ocean(8004)
+    let mut sea = ocean(8004, ocean_route.CAPACITY)
     let a = provision(mut d, north, mut sea)
     let aim = sea.tick + 5
     enqueue(a, b"north", 1, aim, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
@@ -290,7 +290,7 @@ fn a_lost_attach_reply_leaves_the_captain_able_to_return(parent: Dir, clock: Clo
     let (take opened, _) = fresh(parent, clock, random, tasks)
     let mut d = take opened
     let north = store.Caller(issuer: 2, subject: b"north")
-    let mut sea = ocean(8004)
+    let mut sea = ocean(8004, ocean_route.CAPACITY)
     let first = provision(mut d, north, mut sea)
     let _ = board(mut sea, north, Some("north"))
     let _ = beat(mut d, mut sea)
@@ -370,7 +370,7 @@ fn a_full_ocean_seats_the_first_waiting_captain_when_a_ship_leaves(parent: Dir, 
     random: Random, tasks: Tasks) -> Result[(), u64] waits {
     let (take opened, _) = fresh(parent, clock, random, tasks)
     let mut d = take opened
-    let mut sea = ocean(8004)
+    let mut sea = ocean(8004, ocean_route.CAPACITY)
     let mut aboard: List[Session] = list.new()
     for i in 0u64 .. ocean_route.CAPACITY {
         let Ok(take session) = admitted(mut d, captain_named(i), mut sea) else {
@@ -425,7 +425,7 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
     tasks: Tasks) -> Result[(), u64] waits {
     let (take opened, _) = fresh(parent, clock, random, tasks)
     let mut d = take opened
-    let mut sea = ocean(8054)
+    let mut sea = ocean(8054, ocean_route.CAPACITY)
     let mut guests: List[runner.Caller] = list.new()
     let mut seats: List[Session] = list.new()
     for n in 0u64 .. ocean_route.CAPACITY {

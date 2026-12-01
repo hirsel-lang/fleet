@@ -19,6 +19,19 @@ pub type Call: send {
     reply: Sender[Result[State, Failure]],
 }
 
+// The seats service's own state, apart from its seats.
+const SERVICE_BYTES: u64 = 16777216
+
+// One seat's Room buffers and state, apart from its client's socket workers.
+const SEAT_BYTES: u64 = 2097152
+
+// The service's allowance: its own state and a seat, with its Room client's socket workers,
+// for every connection the media Room admits. A smaller grant is a second, hidden seat limit.
+pub fn service_bytes() -> u64 {
+    let connections: u64 = int.widen(room.CONNECTIONS)
+    SERVICE_BYTES + connections * (runner.client.worker_cost(SocketWorkers).byte_count + SEAT_BYTES)
+}
+
 pub type Service: send {
     tasks: Tasks,
     net: Net,

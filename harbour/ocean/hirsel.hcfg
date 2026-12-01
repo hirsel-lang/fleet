@@ -17,5 +17,10 @@ pkg_v1.Package(
         grants: Some([Dir("ocean-volume"), Dir("ocean-config"), Clock, Random, Tasks, Process, Stderr,
             Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
             Net(Listen(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535))]))),
-    tests: Some(Tests(sources: [("authority_law.hirsel", "world"), ("account_law.hirsel", "world")], grants: [Clock, Random, Tasks, Dir(".")], runs: [])),
+    tests: Some(Tests(root_limit: Some(536870912),
+        sources: [("authority_law.hirsel", "world"), ("account_law.hirsel", "world"),
+            ("world_task_law.hirsel", "peers")],
+        grants: [Clock, Random, Tasks, Dir("."), Stderr,
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535))], runs: [])),
 )

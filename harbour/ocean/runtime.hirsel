@@ -8,6 +8,22 @@ const REQUEST_BATCH: u64 = 16
 
 const REQUEST_VISITS: u64 = 512
 
+// Each ship's Room peer runs in its own task with this allowance.
+const PEER_BYTES: u64 = 8388608
+
+// The world's own state: seats, images, queues and peer handles.
+const WORLD_BYTES: u64 = 16777216
+
+// The Store writer runs beside the world with this allowance.
+pub const SCRIBE_BYTES: u64 = 16777216
+
+// The world task's allowance for an ocean that seats `capacity` ships: its own state and a
+// Room peer for every Room the relay holds, the seated ships' and the spare ones still
+// closing. A smaller grant is a second, hidden ship limit that kills the world.
+pub fn world_bytes(capacity: u64) -> u64 {
+    WORLD_BYTES + (capacity + ocean_route.SPARE_ROOMS) * PEER_BYTES
+}
+
 pub type Opened: codec + send {
     captain: Bytes,
     ship: u32,
@@ -48,7 +64,11 @@ type Peer: send {
 
 pub type Job: send {
     env: Environment,
+    capacity: u64,
     requests: Receiver[Request],
+    // The Store writer's queue and its answers, in issue order.
+    writes: Sender[world.Write],
+    written: Receiver[world.Wrote],
     stop: Receiver[()],
     drained: Sender[()],
     seed: u64,
@@ -162,7 +182,7 @@ fn persist(mut link: runner.client.Client, request: berths.Change) -> Result[(be
     }
 }
 
-type Scribe: send {
+pub type Scribe: send {
     address: Addr,
     keys: List[Bytes],
     credential: runner.credential.Credential,
@@ -178,7 +198,7 @@ type Scribe: send {
 // a loss, and answers every change in the order it was issued. A change that never left is
 // refused as Storage. A call whose reply was lost or late is Unsettled: the commit may have
 // landed, so the world detaches that seat and the connection is replaced.
-fn scribe(take job: Scribe) waits {
+pub fn scribe(take job: Scribe) waits {
     let Shared(source) = view job.credential else {
         return
     }
@@ -249,25 +269,19 @@ fn seat_peer(env: Environment, caller: runner.Caller, take session: world.Sessio
         keys: clone(env.keys), credential: runner.credential.shared(env.credential),
         socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 1, arg: take arg,
         within_ms: 5000, idle_ms: 3000)
-    let worker = task.spawn(env.tasks, bytes 8388608, Peer(room: take dial, captain: clone(
+    let worker = task.spawn(env.tasks, bytes PEER_BYTES, Peer(room: take dial, captain: clone(
         caller.subject), session: take session, alive: latest.handle(alive), present: latest.handle(
         present), ended: latest.handle(ended), errors: env.errors), pump)
     Connection(ship, alive: take alive, present: take present, ended: take ended, task: take worker)
 }
 
 pub fn run(take job: Job) waits {
-    let Job(env: take env, requests: take requests, stop: take stop, drained: take drained, seed) =
-        take job
-    let mut ocean = world.ocean(seed)
+    let Job(env: take env, capacity, requests: take requests, writes: take writes,
+        written: take written, stop: take stop, drained: take drained, seed) = take job
+    let mut ocean = world.ocean(seed, capacity)
     let mut peers: List[Connection] = list.new()
     let mut leaving: List[Connection] = list.new()
     let mut asked: List[Asked] = list.new()
-    let (writes, work): (Sender[world.Write], Receiver[world.Write]) = channel.new(64)
-    let (answers, written): (Sender[world.Wrote], Receiver[world.Wrote]) = channel.new(64)
-    let store_task = task.spawn(env.tasks, bytes 16777216, Scribe(address: env.address, keys: clone(
-        env.keys), credential: runner.credential.shared(env.credential), net: env.net,
-        clock: env.clock, random: env.random, tasks: env.tasks, work: take work,
-        answers: take answers), scribe)
     loop {
         match channel.try_receive(stop) {
             Error(Empty) => {},
@@ -377,6 +391,5 @@ pub fn run(take job: Job) waits {
         let Connection(task: take worker, ..) = take peer
         let _ = task.join(take worker)
     }
-    let _ = std.task.cancel_join(take store_task)
     let _ = channel.try_send(drained, ())
 }

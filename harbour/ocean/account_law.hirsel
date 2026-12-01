@@ -730,7 +730,7 @@ fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Cl
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
     let mut d = disk(take db0, tables)
-    let mut sea = ocean(7)
+    let mut sea = ocean(7, ocean_route.CAPACITY)
     let user = string.from("late")
     let browser = sign_in(mut d.db, tables, clone(user), b"late", all_scopes())?
     let epoch = (viewed(look(mut d.db, tables, cred(browser)), 1u64)?).epoch
@@ -816,7 +816,7 @@ fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
     let mut d = disk(take db0, tables)
-    let mut sea = ocean(7)
+    let mut sea = ocean(7, ocean_route.CAPACITY)
     let watcher = store.Caller(issuer: 2, subject: b"watcher")
     let _ = provision(mut d, watcher, mut sea)
     let device = store.Caller(issuer: 2, subject: b"pat")
@@ -905,7 +905,7 @@ fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir,
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
     let mut d = disk(take db0, tables)
-    let mut sea = ocean(7)
+    let mut sea = ocean(7, ocean_route.CAPACITY)
     let watcher = store.Caller(issuer: 2, subject: b"watcher")
     let closer = store.Caller(issuer: 2, subject: b"closer")
     let reloader = store.Caller(issuer: 2, subject: b"reloader")
