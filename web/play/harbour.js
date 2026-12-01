@@ -703,6 +703,7 @@ function pushed(page) {
   endedSession = ended;
   if (account.state.signedIn) status('Your boat sign-in ended. You’re sailing as a guest.', 'wait');
   account.ended();
+  void stopSailing();
   renderAccount();
   void refreshAccount();
 }
@@ -720,10 +721,11 @@ async function refreshAccount(wait = 1000) {
 }
 
 // Render the current account and move the ocean link to a changed principal or session.
+// A page whose session ended has no link; it joins again as whoever it is now.
 async function applyAccount() {
   renderAccount();
   const next = account.state.principal || 'guest';
-  if (next !== principal && opening == null) {
+  if ((next !== principal || !session) && opening == null) {
     const old = principal;
     // Close the old principal's Place first so its durable store is free to delete.
     await stopSailing();

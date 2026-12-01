@@ -313,7 +313,9 @@ fn static_caller(take caller: store.Caller) -> runner.WatchedCaller {
 }
 
 // The signed token gives a session ID and claimed subject; `live` checks the
-// committed session and its disconnect fence.
+// committed session and its disconnect fence. The token's own end only limits when
+// it can be presented: the binding has no expiry, so the Place closes a captain's
+// wire (4401) exactly when its session stops being live.
 fn captain_credential(key: Keys, c: Clock, credential: Bytes) -> Result[runner.WatchedCaller,
     runner.BindRefusal] {
     let public = std.jwt.ed25519_key(clone(key.place)) ?=> |_| Rejected
@@ -329,8 +331,7 @@ fn captain_credential(key: Keys, c: Clock, credential: Bytes) -> Result[runner.W
     std.codec.encode(format, (clone(session.id), clone(session.subject)),
         mut raw) ?=> |_| Unavailable
     Ok(runner.WatchedCaller(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
-        subject: clone(session.subject)), expires_at_ms: Some(session.expires_at_ms)),
-        key: take raw))
+        subject: clone(session.subject)), expires_at_ms: None), key: take raw))
 }
 
 // A fault here would stop the Place's bind reader and close every guarded

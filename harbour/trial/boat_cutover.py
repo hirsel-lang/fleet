@@ -233,11 +233,39 @@ def install(args):
                 shutil.copytree(root / "logs", evidence, dirs_exist_ok=True)
 
 
+# Installed before the page's own scripts. Each WebSocket the tab makes is recorded with its
+# open time, frames received and Close (code, reason, clean); nothing of the payload is kept.
+WIRE_RECORDER = """
+window.__wires = [];
+const Native = window.WebSocket;
+window.WebSocket = class extends Native {
+  constructor(address, protocols) {
+    super(address, protocols);
+    const now = () => Math.round(performance.now());
+    const wire = { path: new URL(address, location.href).pathname, made: now(), opened: null,
+      frames: 0, close: null };
+    __wires.push(wire);
+    this.addEventListener('open', () => { wire.opened = now(); });
+    this.addEventListener('message', () => { wire.frames += 1; });
+    this.addEventListener('close', event => {
+      wire.close = { at: now(), code: event.code, reason: event.reason, clean: event.wasClean };
+    });
+  }
+};
+"""
+
+# Holds the tab's account requests from here on and lists the ones it tried, so the Place
+# closing the wire is the only way the tab can learn that the session ended.
 HOLD_ACCOUNT = """
 const held = ['/auth/', '/boat/'];
 const fetch0 = window.fetch;
-window.fetch = (input, init) => held.some(p => new URL(input, location.href).pathname.startsWith(p)) ?
-  new Promise(() => {}) : fetch0(input, init);
+window.__held = [];
+window.fetch = (input, init) => {
+  const path = new URL(input, location.href).pathname;
+  if (!held.some(p => path.startsWith(p))) return fetch0(input, init);
+  __held.push([Math.round(performance.now()), init?.method ?? 'GET', path]);
+  return new Promise(() => {});
+};
 const node = document.getElementById('status');
 window.__statusLog = [];
 new MutationObserver(() => __statusLog.push([Math.round(performance.now()), node.textContent]))
@@ -274,12 +302,15 @@ await place.close?.();
 return { outcome, states };
 """
 
+# The tab's wires after the revoke: the one it held, and any it made since.
 ROOM_CLOSED = """
 const until = performance.now() + 15000;
-const closed = () => __statusLog.some(([, text]) => text.startsWith('Reconnecting to the ocean') ||
-  text.startsWith('Your boat sign-in ended'));
-while (!closed() && performance.now() < until) await new Promise(r => setTimeout(r, 100));
-return { closed: closed(), log: __statusLog, status: document.querySelector('#status').textContent };
+const ocean = () => __wires.filter(w => w.path === '/ocean/wire');
+const left = () => ocean().every(w => w.close) &&
+  document.querySelector('#status').textContent.startsWith('Your boat sign-in ended');
+while (!left() && performance.now() < until) await new Promise(r => setTimeout(r, 100));
+return { wires: ocean().slice(-3), revoking: __revoking, held: __held, log: __statusLog,
+  status: document.querySelector('#status').textContent };
 """
 
 PIXEL_PROBE = """
@@ -497,6 +528,8 @@ def install_inner(root, site_port, harbour_port):
             for client in (owner, browser):
                 client.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
                                                           "params": {"source": PIXEL_PROBE}})
+            owner.call("POST", "/goog/cdp/execute", {"cmd": "Page.addScriptToEvaluateOnNewDocument",
+                                                     "params": {"source": WIRE_RECORDER}})
             owner.go(origin + "/blank.html")
             for name, value in account.cookies.items():
                 cookie = {"name": name, "value": value, "path": "/", "httpOnly": True,
@@ -563,13 +596,13 @@ def install_inner(root, site_port, harbour_port):
                     shutil.copy(capture.framebuffer / "Xvfb_screen0", Path(evidence) / "desk-screen.xwd")
                 print(f"FAIL integrated desktop pixels or control: {error}", flush=True)
 
-        revoked_at = None
+        armed = False
 
         def arm_revocation():
             # The owner tab is alice's Room, reopened after the Ocean restart. Holding its
             # account requests leaves the Ocean's bind reader as the only way the tab learns
             # that alice's session ended.
-            nonlocal revoked_at
+            nonlocal armed
             if owner is None:
                 return
             name = owner.wait_js("document.querySelector('#reconnect').hidden &&"
@@ -578,31 +611,59 @@ def install_inner(root, site_port, harbour_port):
             assert owner.guest(MINT_CREDENTIAL), "alice's tab could not mint a place credential"
             control = owner.guest(FRESH_BIND)
             assert control["outcome"] == "Ready", ("alice's live credential did not bind", control)
+            sailing = owner.guest("""
+                const until = performance.now() + 30000;
+                const open = () => __wires.filter(w => w.path === '/ocean/wire' && w.frames > 0 && !w.close);
+                while (open().length !== 1 && performance.now() < until) await new Promise(r => setTimeout(r, 100));
+                return { open: open().length, wires: __wires.slice(-4), now: Math.round(performance.now()),
+                  status: document.querySelector('#status').textContent };
+            """)
+            assert sailing["open"] == 1, ("alice's tab does not hold one open ocean wire", sailing)
             owner.guest(HOLD_ACCOUNT)
-            revoked_at = time.monotonic()
+            # The gateway signs a Place credential for 60 s (PLACE_TTL_MS). The session is still
+            # live when the one this wire was bound with ends, so the wire has to stay.
+            owner.guest("""
+                const wire = __wires.findLast(w => w.path === '/ocean/wire' && w.opened !== null && !w.close);
+                await new Promise(r => setTimeout(r, Math.max(0, wire.made + 65000 - performance.now())));
+                window.__revoking = Math.round(performance.now());
+            """)
+            armed = True
 
         revocation_error = None
 
         def check_revocation():
-            # Oracle: std.stream_watch's bound. A fresh bind is refused at its first probe, and
-            # an open guarded wire is re-probed at most 100 ms apart, so it closes within seconds.
+            # Oracle: std.stream_watch's bound. An open guarded wire is re-probed at most 100 ms
+            # apart, so the Place closes it with 4401 within seconds of the commit and not before;
+            # the tab then holds no ocean wire and asks for no credential. A fresh bind with the
+            # same session is refused at its first probe.
             nonlocal revocation_error
-            if revoked_at is None:
+            if not armed:
                 return
+            seen = owner.guest(ROOM_CLOSED)
+            mark = seen["revoking"]
+            live = [w for w in seen["wires"] if not w["close"] or w["close"]["at"] >= mark]
+            problems = []
+            if not live or live[0]["made"] >= mark:
+                problems.append("the tab's wire closed while its session was live")
+            elif (live[0]["close"] or {}).get("code") != 4401:
+                problems.append("the Place did not close the held wire with 4401")
+            if any(w["made"] >= mark for w in live):
+                problems.append("the tab opened another ocean wire for the ended session")
+            if any(path == "/auth/place-credential" for _, _, path in seen["held"]):
+                problems.append("the tab asked for a Place credential for the ended session")
+            if not seen["status"].startswith("Your boat sign-in ended"):
+                problems.append("the tab does not say the sign-in ended")
+            if problems:
+                revocation_error = AssertionError(f"revoked session kept its open Room: {problems} {seen}")
+                print(f"FAIL {revocation_error}", flush=True)
+                return
+            print("PASS revoked session closed its open Room " + json.dumps(seen), flush=True)
             fresh = owner.guest(FRESH_BIND)
             if fresh["outcome"] == "Ready":
                 revocation_error = AssertionError(f"revoked credential bound again: {fresh}")
                 print(f"FAIL {revocation_error}", flush=True)
                 return
             print("PASS revoked credential refused at its first probe " + json.dumps(fresh),
-                  flush=True)
-            closed = owner.guest(ROOM_CLOSED)
-            if not closed["closed"]:
-                revocation_error = AssertionError(f"revoked session kept its open Room {closed}")
-                print(f"FAIL {revocation_error}", flush=True)
-                return
-            print("PASS revoked session closed its open Room "
-                  + json.dumps({"seconds": round(time.monotonic() - revoked_at, 1), **closed}),
                   flush=True)
 
         lifecycle(root, origin, started=recovered, signed_in=signed_in,

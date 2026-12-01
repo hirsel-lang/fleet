@@ -56,10 +56,8 @@ type PlaceRequest: codec + send {
     device: Option[String],
 }
 
-// lifetime_ms is how long the credential binds from now, so the page needs no clock agreement.
 type PlaceReply: codec + send {
     credential: String,
-    lifetime_ms: u64,
 }
 
 type AttachRequest: codec + send {
@@ -495,8 +493,7 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
             who.subject)))) {
             return bare(status)
         }
-        return credential_reply(clone(device), int.saturating_sub(v.expires_at, host.wall_ms(
-            site.clock)))
+        return credential_reply(clone(device))
     }
     let Some(key) = view site.place_key else {
         return bare(503)
@@ -510,14 +507,13 @@ fn place_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respon
         now, ttl) else {
         return bare(503)
     }
-    credential_reply(take token, ttl)
+    credential_reply(take token)
 }
 
-fn credential_reply(take credential: String, lifetime_ms: u64) -> Result[std.http.Outcome,
-    std.http.HandlerError] {
+fn credential_reply(take credential: String) -> Result[std.http.Outcome, std.http.HandlerError] {
     let format: std.json.Format[PlaceReply] = result.unwrap(std.json.typed())
-    let mut reply = std.http.response_typed(200, format, PlaceReply(credential: take credential,
-        lifetime_ms)) ?=> |_| HeaderInvalid
+    let mut reply = std.http.response_typed(200, format, PlaceReply(
+        credential: take credential)) ?=> |_| HeaderInvalid
     private_headers(mut reply)?
     Ok(Reply(take reply))
 }

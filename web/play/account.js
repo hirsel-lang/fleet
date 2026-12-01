@@ -99,7 +99,7 @@ export class Account {
   async placeCredential(device) {
     const { data } = await this.send('POST', '/auth/place-credential', device ? { device } : {});
     if (typeof data.credential !== 'string' || !data.credential) throw new AccountError(503, null);
-    return { credential: data.credential, lifetimeMs: Number(data.lifetime_ms) };
+    return data.credential;
   }
 
   async options(org) {
