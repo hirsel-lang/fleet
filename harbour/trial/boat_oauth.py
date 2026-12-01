@@ -520,7 +520,7 @@ class Processes:
         gateway_fixture(self.root / "fixture")
         shutil.copytree(FLEET / "web", self.root / "web", dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("sdk"))
-        subprocess.run([self.hirsel, "build", str(FLEET / "harbour/ocean"), "-o",
+        subprocess.run([self.hirsel, "build", str(FLEET / "harbour/ocean"), "--locked", "--release", "-o",
                         str(self.root / "bin/ocean")], check=True, env=self.env, cwd=FLEET,
                        stdout=subprocess.DEVNULL)
         subprocess.run(self.harbour_build(), check=True, env=self.env, cwd=FLEET,
@@ -531,7 +531,7 @@ class Processes:
 
         if media:
             subprocess.run([self.hirsel, "build", str(FLEET / "harbour/sfu"), "--locked",
-                            "-o", str(self.root / "bin/sfu")], check=True, env=self.env, cwd=FLEET,
+                            "--release", "-o", str(self.root / "bin/sfu")], check=True, env=self.env, cwd=FLEET,
                            stdout=subprocess.DEVNULL)
 
     def start_sfu(self):

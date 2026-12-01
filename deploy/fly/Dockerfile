@@ -26,9 +26,10 @@ COPY source/web/ web/
 RUN mkdir bin && chown -R fleet:fleet /srv/fleet
 USER fleet
 # Each Place's grants come from its package's Program grants, resolved from /srv/fleet at startup.
-RUN hirsel build harbour/ocean --locked -o bin/ocean \
-    && hirsel build harbour/sfu --locked -o bin/sfu \
-    && hirsel build harbour --locked -o bin/harbour \
+# Release builds (LLVM, optimised). Each package's hirsel.hcfg states its build.root_limit.
+RUN hirsel build harbour/ocean --locked --release -o bin/ocean \
+    && hirsel build harbour/sfu --locked --release -o bin/sfu \
+    && hirsel build harbour --locked --release -o bin/harbour \
     && hirsel sdk ts bin/ocean --output /srv/fleet/web/net/sdk/ocean
 
 FROM ubuntu:24.04

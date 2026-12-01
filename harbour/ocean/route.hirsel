@@ -44,10 +44,11 @@ pub fn authority(address: Addr) -> Bytes {
     take b
 }
 
-// Ships one ocean seats. Measured in REPORT 8056: the 30 Hz world runs on one thread, and on
-// a 5950X core its tick p95 leaves the 33 ms budget at seven ships. Five keeps two ships of
-// margin. Every other ship-count limit below and in `media` follows from it.
-pub const CAPACITY: u64 = 5
+// Ships one ocean seats. Measured in REPORT 8057 on the release build that ships: the 30 Hz
+// world runs on one thread, and on a 5950X core its tick p95 leaves the 33 ms budget at eight
+// ships. Six keeps two ships of margin. Every other ship-count limit below, the relay in
+// `place` and `media` follows from it.
+pub const CAPACITY: u64 = 6
 
 // Each seated ship has one private Room. The spare three cover Rooms still closing while
 // their ships' replacements open.

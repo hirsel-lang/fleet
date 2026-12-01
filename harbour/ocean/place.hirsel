@@ -237,7 +237,7 @@ pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random,
         wire.max_subs = 2
         wire.socket.max_frame = 65536
         wire.n_granted = 131072
-        wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 32,
+        wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, ocean_route.SESSIONS,
             ocean_route.ROOMS, 2, 128))
         let mut storage = store.default_settings()
         storage.resident_limit = Some(16777216)
