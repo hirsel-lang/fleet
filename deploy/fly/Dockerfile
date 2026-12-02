@@ -50,7 +50,7 @@ COPY source/HIRSEL-PIN ./
 COPY --from=build /srv/fleet/bin/ bin/
 COPY --from=build /srv/fleet/web/ web/
 COPY source/deploy/fly/nginx.conf /etc/nginx/fleet.conf
-COPY source/deploy/fly/start.py source/measure/install.py source/measure/measure.html source/measure/measure.js bin/
+COPY source/deploy/fly/start.py source/measure/install.py bin/
 RUN mkdir -p ocean-config ocean-volume/harbour-private .local/captain \
     && ln -s /srv/fleet/ocean-volume .local/captain/ocean-volume \
     && chmod -R a+rX web \

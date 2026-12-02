@@ -23,7 +23,7 @@ function captainRow(c) {
 }
 
 function fleetRow(s) {
-  return { hull: s.hull, helm: s.helm, following: option(null), berth: option(s.berth), revision: BigInt(s.revision ?? 0) };
+  return { hull: s.hull, helm: s.helm, revision: BigInt(s.revision ?? 0) };
 }
 
 class MockRoom {
@@ -35,7 +35,7 @@ class MockRoom {
     this.tick = 1000n;
     this.processed = 0n;
     this.accepted = 0n;
-    this.own = { hull: world.hull, helm: { turn: 0, sheet: -1, anchored: true }, berth: null };
+    this.own = { hull: world.hull, helm: { turn: 0, throttle: 0 } };
     this.world = world;
     this.publish(false);
     this.timer = setInterval(() => this.step(), 1000 / 30);
@@ -59,9 +59,8 @@ class MockRoom {
   step() {
     if (this.closed) return;
     this.tick++;
-    const helm = this.own.berth == null ? this.own.helm : { ...this.own.helm, anchored: true };
     const neighbours = this.world.ships.filter(s => s.ship !== this.ticket.ship).map(s => s.hull);
-    const outcome = binding.sailing.step(7n, this.tick, this.own.hull, helm, neighbours, limits);
+    const outcome = binding.sailing.step(7n, this.tick, this.own.hull, this.own.helm, neighbours, limits);
     if (outcome.tag === 'Returned') this.own.hull = outcome.value;
     if (this.tick % 3n === 0n) void this.sync();
     this.publish();
@@ -72,7 +71,7 @@ class MockRoom {
     this.syncing = true;
     try {
       const world = await post('/__mock/room/state', { credential: this.place.credential, ship: this.ticket.ship,
-        generation: String(this.ticket.generation), hull: this.own.hull, helm: this.own.helm, berth: this.own.berth });
+        generation: String(this.ticket.generation), hull: this.own.hull, helm: this.own.helm });
       if (this.closed) return;
       if (world.drop) { this.place.lost(); return; }
       if (world.ended) { this.place.ended(world.ended); return; }
@@ -96,9 +95,6 @@ class MockRoom {
     if (this.closed) return;
     const action = message.action;
     if (action.tag === 'Steer') this.own.helm = { ...action.value };
-    else if (action.tag === 'Moor') {
-      if (binding.sailing.can_moor(this.own.hull, action.value, limits).value) this.own.berth = action.value;
-    } else if (action.tag === 'CastOff') this.own.berth = null;
     this.processed = this.accepted = BigInt(message.sequence);
     queueMicrotask(() => this.publish());
   }

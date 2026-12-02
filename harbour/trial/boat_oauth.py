@@ -700,7 +700,7 @@ def tls_contexts(root):
 
 
 def store_laws(hirsel):
-    outcome = subprocess.run([hirsel, "test", str(FLEET / "harbour/ocean")], cwd=FLEET,
+    outcome = subprocess.run([hirsel, "test", "-j", "2", str(FLEET / "harbour/ocean")], cwd=FLEET,
                              capture_output=True, text=True)
     summary = [line for line in outcome.stdout.splitlines() + outcome.stderr.splitlines()
                if line.startswith(("pass ", "fail ", "test result"))]
@@ -775,6 +775,7 @@ def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=N
         "u-frank": {"login": "frank", "display": "Frank", "scopes": SCOPES, "lifetime": 3600},
         "u-grace": {"login": "grace", "display": "Grace", "scopes": SCOPES, "lifetime": 3600},
         "u-heidi": {"login": "heidi", "display": "Heidi", "scopes": SCOPES, "lifetime": 3600},
+        "u-iris": {"login": "iris", "display": "Iris", "scopes": SCOPES, "lifetime": 3600},
     }
     server_tls, client_tls, pem = tls_contexts(root)
     httpd = MockServer(("127.0.0.1", 0), Provider)
@@ -818,7 +819,7 @@ def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=N
         law("ceremony with PKCE and reserved form characters signs in once")
 
         if page is not None:
-            page(sign_in("u-frank"))
+            page(sign_in("u-iris"))
             law("a server-side sign-out reaches the open page without a request")
 
         # Duplicate and raced callbacks never mint a second session.
@@ -1042,6 +1043,21 @@ def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=N
         law("disconnect deletes only the owned sandbox, then revokes")
         if revoked is not None:
             revoked[1]()
+
+        # POST /boat/connect re-attaches an existing Fleet sandbox directly, or auto-creates one.
+        boat.sandboxes["sbx_fleet_existing"] = {
+            "id": "sbx_fleet_existing", "name": "fleet-existing", "state": "running",
+            "org": "personal", "labels": {"fleet.intent": "existing"}, "visible": {"u-bob"},
+            "owner": "u-bob",
+        }
+        status, body = bob.json("POST", "/boat/connect", {})
+        check(status == 200 and body["target"] == "sbx_fleet_existing" and body["provenance"] == "borrowed",
+              f"bob /boat/connect did not reattach existing Fleet sandbox: {status} {body}")
+        status2, body2 = bob.json("POST", "/boat/connect", {})
+        check(status2 == 200 and body2["target"] == "sbx_fleet_existing",
+              f"repeated /boat/connect changed binding: {status2} {body2}")
+        check(boat.n("u-bob", "charged") == 0, "reattaching existing Fleet sandbox charged a create")
+        law("POST /boat/connect reattaches an existing Fleet sandbox idempotently without creating")
 
         # Near-expiry tokens rotate once; a reduced scope stops paid actions.
         dave = sign_in("u-dave")

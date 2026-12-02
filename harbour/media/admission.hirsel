@@ -38,7 +38,7 @@ pub type Ice: codec + send {
 
 pub type OfferResult: codec + send = Accepted(u64, String) | Glare(u64) | Refused(u32, u64)
 
-pub type Device: codec + send = Desktop | Phone | Measurement
+pub type Device: codec + send = Desktop | Phone
 
 pub type Action: codec + send =
     Join(bool, Device)
@@ -53,7 +53,6 @@ pub type Request: codec + send {
     generation: u64,
     admission: u64,
     action: Action,
-    measure: Option[List[u32]],
 }
 
 pub type DesktopStatus: codec + send {

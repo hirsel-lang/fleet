@@ -24,7 +24,7 @@ const FADE_S = 2.5;
 const OCEAN_GAIN = 0.25;
 // Music files are mastered to -16 LUFS; 0.5 puts them near -22 LUFS, under the sea and effects.
 const DEFAULTS = { muted: false, music: 0.5, effects: 0.8, track: 'auto' };
-const TOP_SPEED = 10000; // mm/s, the sailing model's ceiling
+const TOP_SPEED = 9000; // mm/s, the sailing model's top speed
 const FLAP_GAP_MS = 1500;
 
 function load() {
@@ -52,9 +52,9 @@ export function createAudio({ root }) {
   let ctx = null, master, musicBus, fxBus;
   const tracks = {}, loops = {}, voices = {}, buffers = {};
   const counts = Object.fromEntries(Object.keys(SHOTS).map((k) => [k, 0]));
-  let mood = 'sail', current = null, nextSail = 'sail';
-  let speed = 0, wantMoored = false;
-  let lastBerth, lastSide = 0, lastFlap = -1e9;
+  let current = null, nextSail = 'sail';
+  let speed = 0;
+  let lastSide = 0, lastFlap = -1e9;
 
   function applyLevels() {
     if (!ctx) return;
@@ -68,8 +68,8 @@ export function createAudio({ root }) {
     save(settings);
     for (const cb of listeners) cb({ ...settings }, current);
   }
-  // The track the scene asks for under Auto: dusk while moored, else the sailing rotation.
-  const sceneTrack = () => (mood === 'dusk' ? 'dusk' : nextSail);
+  // Under Auto, rotate through the sailing tracks.
+  const sceneTrack = () => nextSail;
   const fixed = () => settings.track !== 'auto';
 
   function track(key) {
@@ -108,12 +108,6 @@ export function createAudio({ root }) {
     current = key;
     t.media.play().catch(() => {});
     if (was !== key) for (const cb of listeners) cb({ ...settings }, current);
-  }
-  function setMood(moored) {
-    const next = moored ? 'dusk' : 'sail';
-    if (next === mood && current) return;
-    mood = next;
-    if (ctx && !fixed()) play(sceneTrack());
   }
 
   async function decode(name) {
@@ -224,11 +218,10 @@ export function createAudio({ root }) {
   function view(frame) {
     const self = frame?.ships?.find((s) => s.isSelf);
     if (!self) return;
-    setMood(!!self.moored);
     // Bow through the wind (tack) or stern through it (gybe) flips the side the wind is on.
     const side = Math.sign(Math.sin(self.heading - (frame.wind?.dir ?? 0)));
     const now = performance.now();
-    if (side && lastSide && side !== lastSide && !self.anchored && !self.moored && now - lastFlap > FLAP_GAP_MS) {
+    if (side && lastSide && side !== lastSide && Math.abs(self.speed ?? 0) > 1000 && now - lastFlap > FLAP_GAP_MS) {
       lastFlap = now;
       shot('flap');
     }
@@ -238,13 +231,8 @@ export function createAudio({ root }) {
   function authority(frame) {
     const own = frame?.fleet?.find((s) => s.hull.id === frame.ship);
     if (!own) return;
-    speed = own.helm.anchored ? 0 : Math.max(0, own.hull.speed);
+    speed = Math.abs(own.hull.speed);
     if (ctx && loops.wind) loops.wind.gain.setTargetAtTime(windLevel(), ctx.currentTime, 0.3);
-    const berth = own.berth ?? null;
-    if (lastBerth !== undefined && berth != null && berth !== lastBerth) shot('bell');
-    lastBerth = berth;
-    wantMoored = berth != null;
-    setMood(wantMoored);
   }
 
   const hook = {

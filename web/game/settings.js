@@ -21,9 +21,8 @@ const QUALITY_NOTE = {
   high: 'Full resolution, every wake and outline, finest water.',
 };
 const TOUCH = [
-  ['Tap the sea', 'Set a course'], ['Drag', 'Look around'], ['Tap a sail', 'Open its screen'],
-  ['Hold Port · Stbd', 'Steer'], ['Hold Ease · Haul', 'Trim the sail'], ['Double tap Ease or Haul', 'Auto trim'],
-  ['Tap the minimap', 'Name a ship'],
+  ['Hold ← ↑ ↓ →', 'Sail and steer'], ['Drag', 'Look around'], ['Tap the sea', 'Sail that way'],
+  ['Tap a sail', 'Open its desktop'], ['Tap the minimap', 'Name a ship'],
 ];
 
 // Low on small-memory or few-core devices, medium on touch, high elsewhere.
@@ -59,10 +58,15 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   const id = `fs-${++serial}`;
   const sheet = el('link', { rel: 'stylesheet', href: new URL('./settings.css', import.meta.url).href });
 
+  const quickMute = el('button', {
+    class: 'fs-mute', type: 'button', title: 'Mute sound (M)', 'aria-label': 'Mute sound',
+    'aria-pressed': 'false', 'aria-keyshortcuts': 'M',
+  }, [icon('sound')]);
   const gear = el('button', {
     class: 'fs-gear', type: 'button', title: 'Settings (Esc)', 'aria-label': 'Settings',
     'aria-expanded': 'false', 'aria-controls': `${id}-panel`, 'aria-keyshortcuts': 'Escape',
   }, [icon('gear')]);
+  const bar = el('div', { class: 'fs-bar' }, [quickMute, gear]);
 
   // ---- audio ----
   const mute = el('button', { class: 'fs-switch', type: 'button', role: 'switch', 'aria-keyshortcuts': 'M' });
@@ -127,11 +131,16 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
       ]),
     ]),
   ]);
-  const box = el('div', { class: 'fs-root' }, [gear, panel]);
+  const box = el('div', { class: 'fs-root' }, [bar, panel]);
   root.append(sheet, box);
 
   const trackName = (k) => TRACKS.find(([t]) => t === k)?.[1] ?? '—';
   function paintAudio(s = audio.settings, current = audio.current) {
+    quickMute.replaceChildren(icon(s.muted ? 'muted' : 'sound'));
+    quickMute.setAttribute('aria-pressed', String(s.muted));
+    quickMute.setAttribute('aria-label', s.muted ? 'Unmute sound (M)' : 'Mute sound (M)');
+    quickMute.title = s.muted ? 'Unmute sound (M)' : 'Mute sound (M)';
+    quickMute.classList.toggle('muted', s.muted);
     mute.textContent = s.muted ? 'Off' : 'On';
     mute.setAttribute('aria-checked', s.muted ? 'false' : 'true');
     mute.setAttribute('aria-label', s.muted ? 'Sound is off (M)' : 'Sound is on (M)');
@@ -167,6 +176,7 @@ export function createSettings({ root, audio, graphics, minimap, captain = () =>
   mapShow.addEventListener('click', () => minimap.set({ show: !minimap.settings.show }));
   mapUp.addEventListener('click', () => minimap.set({ headingUp: !minimap.settings.headingUp }));
   mute.addEventListener('click', () => audio.setMuted(!audio.settings.muted));
+  quickMute.addEventListener('click', () => audio.setMuted(!audio.settings.muted));
   graphics.apply(quality);
   paintAudio();
   paintQuality();

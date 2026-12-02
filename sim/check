@@ -6,7 +6,7 @@ work=$(mktemp -d)
 mkdir -p .local
 exe=$(mktemp -d .local/sailing-trace.XXXXXX)
 trap 'rm -rf -- "$work" "$exe"' EXIT
-"$driver" test sim --exact hirsel.ai/fleet/sailing@1/sailing/wind_land_and_ring --test-timeout 300 --store "$work/laws"
+"$driver" test sim --test-timeout 300 --store "$work/laws"
 HIRSEL="$driver" sim/build-browser
 "$driver" build sim/trace --store "$work/native" -o "$exe/trace"
 "$exe/trace" > "$work/inputs.json"

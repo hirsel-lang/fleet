@@ -11,31 +11,24 @@ const account = new Account();
 // Ocean link.
 let session = null, media = null, ship = null, generation = null, captain = '';
 let principal = null, openedSignedIn = false, opening = null;
-let helm, course = null, trimRate = 0, trimAt = 0, timer = 0;
-// The anchor as it was before your own desktop lashed the helm; restored when you return.
-let lashed = null;
-// Whether your own desktop can open, and why not: { ok, reason }.
-let desk = { ok: false, reason: 'Sign in with boat' };
+let helm, course = null, timer = 0, mediaRetry = 0;
+let desk = { ok: false, reason: 'Sign in with Boat to open your desktop' };
 let pendingName = null, retryTimer = 0, retryIn = 1000;
 let build, wireChanged = false;
-// Desktop authority.
-let input = null, ownLive = false, takeBack = null, lastAction = null, options = null, optionsOrg = null;
-// The session id whose end this page already acted on.
+// Desktop authority & instant Boat connect.
+let input = null, ownLive = false, takeBack = null;
+let autoConnectSession = null, connectingBoat = false, connectError = null;
 let endedSession = null;
 
 const AOI_M = 250;
-const MISSING = {
-  'account.read': 'your account ID', 'sandbox.read': 'seeing your sandboxes', desktop: 'desktop streaming',
-  exec: 'starting the capture helper', 'sandbox.create': 'creating sandboxes',
-  'sandbox.delete-own': 'deleting sandboxes Fleet creates',
-};
+const LIMITS = { steps: 1000000n, bytes: 1048576n };
 
-// ---------------------------------------------------------------- status
+// ---------------------------------------------------------------- banners & notices
 
-function status(text, tone = '') {
-  const node = el('status');
-  if (node.textContent !== text) node.textContent = text;
-  node.className = 'deck-status' + (tone ? ' ' + tone : '');
+function offline(text, showReload = false) {
+  el('offline-text').textContent = text || '';
+  el('reload').hidden = !showReload;
+  el('offline').hidden = !text;
 }
 
 function notice(text, tone = '') {
@@ -45,15 +38,13 @@ function notice(text, tone = '') {
 }
 el('notice-close').onclick = () => { el('notice').hidden = true; };
 
-function sailingStatus() {
-  status(account.state.signedIn ? 'Sailing as your boat captain' : 'Sailing as a guest');
-}
-
 // ---------------------------------------------------------------- ocean session
 
 function stopSailing() {
   clearInterval(timer);
+  clearTimeout(mediaRetry);
   timer = 0;
+  mediaRetry = 0;
   dropInput(true);
   const oldMedia = media;
   media = null;
@@ -85,28 +76,25 @@ async function enter(reconnecting = false) {
     openedSignedIn = st.signedIn;
     await stopSailing();
     if (signedOut && previous) {
-      options = null;
       takeBack = null;
+      autoConnectSession = null;
+      connectError = null;
       await HarbourSession.discard(previous);
     }
-    el('reconnect').hidden = true;
-    el('reload').hidden = true;
-    if (pendingName) status('Renaming…', 'wait');
-    else if (!reconnecting) status('Joining the ocean…', 'wait');
+    if (reconnecting) offline('Reconnecting…');
     next = await HarbourSession.open({
       name: pendingName, principal: wanted, csrf: () => account.state.csrf,
       account: st.session,
       onAccount: (page, id) => { if (account.state.session === id) pushed(page); },
       credential: async (signal, id) => account.placeCredential(await deviceProof(), signal, id),
-      onQueue: ahead => { if (opening === attempt) status(`Ocean full · ${ahead} ahead of you`, 'wait'); },
+      onQueue: ahead => { if (opening === attempt) offline(`Ocean full · ${ahead} ahead of you`); },
       onError: error => lost(error),
     });
   } catch (error) {
     if (opening !== attempt) return;
     opening = null;
     if (pendingName != null && ['NameTaken', 'Invalid'].includes(error.reason)) {
-      renameError(error.reason === 'NameTaken' ? 'That name is taken. Choose another.' :
-        'Choose a name with 1 to 24 characters.');
+      renameError(error.reason === 'NameTaken' ? 'That name is taken.' : 'Use 1 to 24 characters.');
       pendingName = null;
       return enter();
     }
@@ -116,6 +104,7 @@ async function enter(reconnecting = false) {
   opening = null;
   session = next;
   retryIn = 1000;
+  offline('');
   if (pendingName != null) closeRename();
   pendingName = null;
   const initial = session.prediction.current;
@@ -123,21 +112,21 @@ async function enter(reconnecting = false) {
   generation = initial.generation;
   captain = initial.captains.find(c => c.ship === ship)?.name ?? '';
   el('captain').textContent = captain;
-  el('name').value = captain;
+  if (el('rename').hidden) el('name').value = captain;
   helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
   renderAccount();
-  sailingStatus();
+  maybeAutoConnect();
   await tick();
   if (session !== next) return;
-  timer = setInterval(() => void tick().catch(() => sailingFailure('Could not update the helm.')), 100);
-  await openMedia().catch(error => { el('media-state').textContent = error.message; });
+  timer = setInterval(() => void tick().catch(() => {}), 100);
+  void openMedia();
 }
 
 async function servedBuild() {
   const reply = await fetch('/build', { cache: 'no-store', credentials: 'omit', mode: 'same-origin',
     redirect: 'error', signal: AbortSignal.timeout(3000) });
   const name = reply.ok ? await reply.text() : '';
-  if (!/^[0-9a-f]{64}$/.test(name)) throw new Error('Fleet is unreachable');
+  if (!/^[0-9a-f]{64}$/.test(name)) throw new Error('Offline');
   return name;
 }
 
@@ -149,71 +138,46 @@ function reloadOnce(served) {
       location.reload();
       return;
     }
-  } catch {
-    // When storage is unavailable, the tab cannot remember an automatic reload.
-  }
-  status('Fleet has been updated. Reload to sail again.', 'bad');
-  el('reconnect').hidden = true;
-  el('reload').hidden = false;
+  } catch {}
+  offline('Update ready', true);
 }
 
 function lost(error) {
   void stopSailing();
-  el('media-state').textContent = '';
   wireChanged ||= error?.reason === 'Incompatible';
-  status(error?.reason === 'Occupied' ? 'Ocean full. Waiting for a berth…' : 'Reconnecting…', 'wait');
-  el('reconnect').hidden = false;
+  offline(error?.reason === 'Occupied' ? 'Ocean full · waiting…' : 'Reconnecting…');
   clearTimeout(retryTimer);
   retryTimer = setTimeout(() => void enter(true), retryIn);
-  retryIn = 2000;
+  retryIn = Math.min(4000, retryIn + 1000);
 }
-el('reconnect').onclick = () => { retryIn = 1000; void enter(true); };
 el('reload').onclick = () => location.reload();
 
-// ---------------------------------------------------------------- media (receive-only)
+// ---------------------------------------------------------------- media (silent background receive)
 
-function renderMedia(m) {
-  if (m !== media) return;
-  const live = Array.from(m.watches.values()).filter(w => w.last && !w.stale).length;
-  if (m.active && Array.from(m.watches.values()).some(w => w.stale)) {
-    el('media-state').textContent = 'A nearby desktop stopped updating';
-    return;
-  }
-  el('media-state').textContent = m.active ? (live ? `Nearby desktops · ${live} live` : 'No desktops nearby yet') :
-    m.reason || 'Media closed';
-}
-
-async function openMedia() {
+async function openMedia(backoff = 3000) {
+  clearTimeout(mediaRetry);
+  mediaRetry = 0;
   media?.close();
-  if (!session) return;
-  const m = new SailMedia(session, view, renderMedia);
+  const current = session;
+  if (!current) return;
+  const m = new SailMedia(current, view, updated => {
+    if (updated === media && !updated.active && session === current) {
+      clearTimeout(mediaRetry);
+      mediaRetry = setTimeout(() => void openMedia(Math.min(10000, backoff * 2)), backoff);
+    }
+  });
   media = m;
-  renderMedia(m);
-  try { await m.start(null, el('tcp').checked); }
-  catch (error) { if (media === m) throw error; }
-}
-el('rejoin').onclick = () => openMedia().catch(error => { el('media-state').textContent = error.message; });
-
-// ---------------------------------------------------------------- helm
-
-function sailingFailure(message) {
-  if (session?.link) status(message, 'bad');
-}
-
-async function moor() {
   try {
-    const hull = session.prediction.current.fleet.find(s => s.hull.id === ship).hull;
-    const ring = mooringRing(hull);
-    if (ring == null) status('Reach a free lighthouse ring to moor.');
-    else await session.intent({ Moor: ring });
-  } catch { sailingFailure('Could not moor here.'); }
+    await m.start(null, false);
+  } catch {
+    if (media === m && session === current) {
+      clearTimeout(mediaRetry);
+      mediaRetry = setTimeout(() => void openMedia(Math.min(10000, backoff * 2)), backoff);
+    }
+  }
 }
-const LIMITS = { steps: 1000000n, bytes: 1048576n };
-function mooringRing(hull) {
-  for (let ring = 0; ring < 4; ring++)
-    if (session.prediction.compute.sailing.can_moor(hull, ring, LIMITS).value) return ring;
-  return null;
-}
+
+// ---------------------------------------------------------------- helm (pure WASD / Arrows)
 
 view.onIntent(it => {
   if (it.kind.startsWith('sail-')) {
@@ -222,73 +186,50 @@ view.onIntent(it => {
   }
   if (!session?.link || !helm) return;
   switch (it.kind) {
-    case 'helm': course = null; helm.turn = -Math.sign(it.steer); break;
-    case 'trim': trimRate = it.rate; break;
-    case 'trim-auto': trimRate = 0; helm.sheet = -1; break;
-    case 'anchor': helm.anchored = !helm.anchored; break;
-    case 'moor': void moor(); break;
-    case 'cast-off': session.intent('CastOff').catch(() => sailingFailure('Could not cast off.')); break;
-    case 'course': course = it.heading; helm.anchored = false; break;
-    case 'course-cancel': course = null; helm.turn = 0; break;
-    // Your own desktop holds the ship still while you work; returning restores the anchor.
-    case 'lash':
-      if (it.on) { lashed = helm.anchored; helm.anchored = true; helm.turn = 0; course = null; trimRate = 0; }
-      else if (lashed != null) { helm.anchored = lashed; lashed = null; }
+    case 'helm':
+      course = null;
+      helm.turn = -Math.sign(it.steer || 0);
+      helm.throttle = Math.sign(it.throttle || 0);
+      break;
+    case 'course':
+      course = it.heading;
+      helm.throttle = 1;
+      break;
+    case 'course-cancel':
+      course = null;
+      helm.turn = 0;
+      helm.throttle = 0;
+      break;
+    case 'stop':
+      if (it.on) {
+        course = null;
+        helm.turn = 0;
+        helm.throttle = 0;
+      }
       break;
   }
   steer();
 });
 
-// A changed helm reaches the prediction now and the wire within a frame.
 function steer() {
-  session?.steer(helm)?.catch(() => sailingFailure('Could not steer.'));
+  session?.steer(helm)?.catch(() => {});
 }
 
-// Course keeping and trim run on the frame clock; trim moves 2% per 100 ms.
-function driveHelm(frame, at) {
+function driveHelm(frame) {
   let own = null;
   for (const s of frame.ships) if (s.isSelf) own = s;
   if (!own) return;
   if (course != null) {
     const delta = Math.atan2(Math.sin(course - own.heading), Math.cos(course - own.heading));
     helm.turn = Math.abs(delta) < .08 ? 0 : Math.sign(delta);
+    helm.throttle = 1;
+    steer();
   }
-  // The helm's sheet is a whole percent; the displayed trim is fractional.
-  if (trimRate && at - trimAt >= 100) {
-    trimAt = at;
-    helm.sheet = Math.max(0, Math.min(100, Math.round(helm.sheet < 0 ? own.trim * 100 : helm.sheet) + Math.sign(trimRate) * 2));
-  }
-  steer();
-}
-
-// Buoys mark navigable water between the fixed basalt islands on the chart.
-const routes = {
-  home: [[-32, 8, 'Lighthouse approach'], [-24, 7, 'West mooring']],
-  north: [[-45, 38, 'Basalt channel'], [-22, 105, 'North reach'], [66, 137, 'Outer islets']],
-  east: [[-30, -34, 'Quay approach'], [48, -64, 'Copper passage'], [114, -34, 'East reach']],
-};
-// The charted route lives in the hotbar's overflow menu.
-const route = document.createElement('select');
-route.id = 'route';
-route.append(new Option('Lighthouse berth', 'home'), new Option('Northern islets', 'north'), new Option('Eastern passage', 'east'));
-const routeLabel = document.createElement('label');
-routeLabel.append('Charted route', route);
-view.hotbarMenu.append(routeLabel);
-let leg = 0;
-route.onchange = () => { leg = 0; };
-function waypoint(own) {
-  const legs = routes[route.value];
-  const [x, north, name] = legs[leg];
-  const z = -north;
-  const distance = Math.hypot(x - own.x, z - own.z);
-  if (distance < 5 && leg + 1 < legs.length) leg++;
-  const bearing = Math.round((Math.atan2(x - own.x, own.z - z) * 180 / Math.PI + 360) % 360);
-  return distance < 5 ? name + ' reached' : `${name} · ${bearing}° · ${Math.round(distance)} m`;
 }
 
 function sampleFrame(at) {
   const frame = session?.snapshot(at);
-  if (frame && helm) driveHelm(frame, at);
+  if (frame && helm) driveHelm(frame);
   if (frame && media) media.frame(frame);
   return frame;
 }
@@ -296,19 +237,17 @@ function sampleFrame(at) {
 async function tick() {
   const frame = session?.snapshot();
   if (!frame) return;
-  const own = frame.ships.find(s => s.isSelf);
   view.applyAuthority(session.prediction.current);
   authority(frame);
   const hull = session.prediction.current.fleet.find(s => s.hull.id === ship)?.hull;
   view.setHelm({
-    anchored: helm.anchored, moored: own.moored, canMoor: !own.moored && !!hull && mooringRing(hull) != null,
-    sheet: helm.sheet, course: course != null, desk, waypoint: waypoint(own),
+    course: course != null,
+    desk,
     edge: !!hull && session.prediction.compute.sailing.edge_turn(hull, LIMITS).value !== 0,
   });
   fitDeck();
 }
 
-// The card stops above whichever HUD piece sits below it (minimap, hotbar), at any width.
 function fitDeck() {
   const deck = el('deck');
   const box = deck.getBoundingClientRect();
@@ -318,7 +257,7 @@ function fitDeck() {
     const r = node.getBoundingClientRect();
     if (r.height && r.left < box.right && r.right > box.left && r.top > box.top) floor = Math.min(floor, r.top - 12);
   }
-  const height = `${Math.max(160, Math.floor(floor - box.top))}px`;
+  const height = `${Math.max(140, Math.floor(floor - box.top))}px`;
   if (deck.style.maxHeight !== height) deck.style.maxHeight = height;
 }
 addEventListener('resize', fitDeck);
@@ -327,8 +266,6 @@ addEventListener('resize', fitDeck);
 
 const option = v => v && typeof v === 'object' && 'tag' in v ? (v.tag === 'Some' ? v.value : null) : (v ?? null);
 
-// Public control status a captain row carries: whether its desktop is live, who holds its input,
-// the control epoch and whether a taken-back controller's guest has not yet confirmed release.
 function deskOf(row) {
   const live = media?.desktops?.find(d => d.ship === row?.ship &&
     String(d.generation) === String(row?.generation));
@@ -351,14 +288,19 @@ function authority(frame) {
   const st = account.state;
   const rows = new Map(current.captains.filter(c => c.attached).map(c => [c.ship, c]));
   const mine = deskOf(rows.get(ship));
-  if (st.signedIn && mine.live !== ownLive) { ownLive = mine.live; renderAccount(); }
+  if (st.signedIn && mine.live !== ownLive) {
+    const dropped = ownLive && !mine.live;
+    ownLive = mine.live;
+    renderAccount();
+    if (dropped) void refreshAccount();
+  }
   const ownerLive = st.signedIn && mine.live;
   const ownerHolds = ownerLive && (mine.controller == null || mine.controller === ship);
-  desk = !st.signedIn ? { ok: false, reason: 'Sign in with boat' } : ownerLive ? { ok: true } :
-    { ok: false, reason: 'Attach or create a desktop from the ship’s desk' };
+  desk = !st.signedIn ? { ok: false, reason: 'Sign in with Boat to open your desktop' } :
+    ownerLive ? { ok: true } : { ok: false, reason: 'Starting your desktop…' };
   view.setSailAccess(ship, { canType: ownerHolds, empty: !st.signedIn ?
-    'Sign in with boat to bring a desktop onto this sail.' : ownerLive ? 'Waiting for your desktop’s first frame…' :
-      'Attach or create a desktop from the ship’s desk.' });
+    'Sign in with Boat to put your desktop on your sail.' : ownerLive ? 'Waiting for your desktop…' :
+      'Starting your desktop…' });
   let driving = null;
   for (const [id, row] of rows) {
     if (id === ship) continue;
@@ -368,14 +310,12 @@ function authority(frame) {
     if (mineToDrive) driving = { ship: id, generation: row.generation, epoch: d.epoch, publication: d.publication, name: row.name };
   }
 
-  // Every desktop this page may type into right now, and the one it is focused on.
   const held = [];
   if (ownerHolds) held.push({ target: { ship, generation }, epochs: { publication: mine.publication, control: mine.epoch } });
   if (driving) held.push({ target: { ship: driving.ship, generation: driving.generation }, epochs: { publication: driving.publication, control: driving.epoch } });
   const focused = view.focused;
   const want = held.find(h => h.target.ship === focused) ?? null;
   if (input && (!want || !input.matches(want.target, want.epochs))) {
-    // Still holding it (focus moved away): release what is down. Fenced: drop silently.
     dropInput(held.some(h => input.matches(h.target, h.epochs)));
   }
   if (want && !input) {
@@ -384,12 +324,10 @@ function authority(frame) {
   }
   if (takeBack && !mine.releasing && mine.controller == null) {
     takeBack = null;
-    status('You have your desktop’s input back.');
   }
   renderControl(rows, mine, ownerLive, driving, frame);
 }
 
-// release=false: a newer epoch or generation fenced this sender, so nothing more of it may leave.
 function dropInput(release) {
   if (!input) return;
   const old = input;
@@ -399,15 +337,19 @@ function dropInput(release) {
 }
 
 function inputError(error) {
-  status(error.status === 403 ? 'You no longer control that desktop.' : error.status === 409 ?
-    'Control changed. Keys stopped.' : error.message, 'bad');
+  if (error.status === 403) notice('You no longer have control of that desktop.');
 }
 view.onFocusChange(() => { const frame = session?.snapshot(); if (frame) authority(frame); });
 window.addEventListener('blur', () => input?.focus(false));
 window.addEventListener('focus', () => input?.focus(true));
-document.addEventListener('visibilitychange', () => input?.focus(!document.hidden && document.hasFocus()));
+document.addEventListener('visibilitychange', () => {
+  input?.focus(!document.hidden && document.hasFocus());
+  if (!document.hidden && !account.state.signedIn && account.state.cleanup?.state === 'pending') {
+    void refreshAccount();
+  }
+});
 
-// The focus bar and the desk show who holds input and give the owner grant and take-back.
+// Focus bar ownership chip + take-back button.
 const chip = document.createElement('span');
 chip.className = 'hv-chip';
 chip.setAttribute('role', 'status');
@@ -425,48 +367,53 @@ const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
 function renderControl(rows, mine, ownerLive, driving, frame) {
   const focused = view.focused;
-  // Focus bar.
   let line = '', pending = false, canTakeBack = false;
   if (focused === ship && ownerLive) {
-    if (takeBack || mine.releasing) { line = `Taking back · waiting for <b>${esc(nameOf(rows, takeBack?.from ?? mine.controller))}</b> to release`; pending = true; }
-    else if (mine.controller != null && mine.controller !== ship) { line = `Input: <b>${esc(nameOf(rows, mine.controller))}</b>`; canTakeBack = true; }
-    else line = 'Input: <b>you</b>';
+    if (takeBack || mine.releasing) { line = `Taking back from <b>${esc(nameOf(rows, takeBack?.from ?? mine.controller))}</b>…`; pending = true; }
+    else if (mine.controller != null && mine.controller !== ship) { line = `Control: <b>${esc(nameOf(rows, mine.controller))}</b>`; canTakeBack = true; }
+    else line = 'Control: <b>you</b>';
   } else if (focused != null && focused !== ship) {
     const d = deskOf(rows.get(focused));
-    line = driving?.ship === focused ? 'Input: <b>you</b> · shared by the owner' :
-      d.controller != null && d.controller !== focused ? `View only · input: <b>${esc(nameOf(rows, d.controller))}</b>` : 'View only';
+    line = driving?.ship === focused ? 'Control: <b>you</b>' :
+      d.controller != null && d.controller !== focused ? `View only · <b>${esc(nameOf(rows, d.controller))}</b>` : 'View only';
   }
   setText(chip, line);
   chip.classList.toggle('pending', pending);
   chip.hidden = !line;
   chipTakeBack.hidden = !canTakeBack;
 
-  // Desk.
-  el('live').hidden = !ownerLive;
+  el('focus-desktop').hidden = !ownerLive;
+  const ctrlBox = el('control');
   if (ownerLive) {
-    const state = el('control-state');
-    if (takeBack || mine.releasing) {
-      setText(state, `Input is back with you. Waiting for <b>${esc(nameOf(rows, takeBack?.from ?? mine.controller))}</b>’s desktop keys to release…`);
-      state.classList.add('pending');
-    } else if (mine.controller != null && mine.controller !== ship) {
-      setText(state, `<b>${esc(nameOf(rows, mine.controller))}</b> has control of your desktop.`);
-      state.classList.remove('pending');
-    } else {
-      setText(state, 'Only you can type into your desktop.');
-      state.classList.remove('pending');
-    }
+    const nearCount = nearbyCaptains(rows, frame);
     const shared = mine.controller != null && mine.controller !== ship && !takeBack;
+    const releasing = !!(takeBack || mine.releasing);
+    const canGrant = !shared && !releasing && account.state.capabilities.control && nearCount > 0;
+    ctrlBox.hidden = !(shared || releasing || canGrant);
+    const state = el('control-state');
+    if (releasing) {
+      setText(state, `Taking back control from <b>${esc(nameOf(rows, takeBack?.from ?? mine.controller))}</b>…`);
+      state.classList.add('pending');
+      state.hidden = false;
+    } else if (shared) {
+      setText(state, `<b>${esc(nameOf(rows, mine.controller))}</b> has control.`);
+      state.classList.remove('pending');
+      state.hidden = false;
+    } else {
+      state.hidden = true;
+    }
     el('takeback').hidden = !shared;
-    el('grant-row').hidden = shared || !account.state.capabilities.control;
-    nearbyCaptains(rows, frame);
+    el('grant-row').hidden = !canGrant;
+  } else {
+    ctrlBox.hidden = true;
   }
+
   el('driving').hidden = !driving;
-  if (driving) setText(el('driving-text'), `<b>${esc(driving.name)}</b> gave you control of their desktop.`);
+  if (driving) setText(el('driving-text'), `<b>${esc(driving.name)}</b> shared their desktop with you.`);
   el('driving-open').onclick = () => driving && view.focusSail(driving.ship);
   nearbyDesktops(rows, frame, driving);
 }
 
-// Any captain can watch a nearby live desktop. Opening it grants no input.
 function nearbyDesktops(rows, frame, driving) {
   const own = frame.ships.find(s => s.isSelf);
   const near = frame.ships.filter(s => !s.isSelf && deskOf(rows.get(s.id)).live &&
@@ -485,7 +432,7 @@ function nearbyDesktops(rows, frame, driving) {
     name.textContent = `${s.owner}’s desktop`;
     const sub = document.createElement('span');
     sub.className = 'sub';
-    sub.textContent = driving?.ship === s.id ? 'You have control' : 'View only';
+    sub.textContent = driving?.ship === s.id ? 'You have control' : 'Watch';
     button.append(name, sub);
     button.onclick = () => view.focusSail(s.id);
     return button;
@@ -501,19 +448,18 @@ function nearbyCaptains(rows, frame) {
   if (select.dataset.key !== key) {
     const chosen = select.value;
     select.dataset.key = key;
-    select.replaceChildren(...(near.length ? near.map(s => new Option(s.owner, String(s.id))) :
-      [new Option('No captains nearby', '')]));
+    select.replaceChildren(...near.map(s => new Option(s.owner, String(s.id))));
     if (near.some(s => String(s.id) === chosen)) select.value = chosen;
   }
   select.disabled = el('grant').disabled = !near.length;
+  return near.length;
 }
 
 el('grant').onclick = () => {
   const id = Number(el('controller').value);
   const row = session?.prediction.current?.captains.find(c => c.ship === id && c.attached);
   if (!row) return;
-  void act(el('grant'), () => account.grant({ ship: id, generation: String(row.generation) }), () =>
-    status(`${row.name} can now type into your desktop.`));
+  void act(el('grant'), () => account.grant({ ship: id, generation: String(row.generation) }));
 };
 
 async function revoke() {
@@ -532,32 +478,70 @@ async function revoke() {
 el('takeback').onclick = () => void revoke();
 el('focus-desktop').onclick = () => view.focusSail(ship);
 
-// ---------------------------------------------------------------- account and desktop desk
+// ---------------------------------------------------------------- account & instant Boat-to-sail
 
 function phaseView(st) {
+  if (connectingBoat) return ['busy', 'Starting your desktop…'];
+  if (connectError) return ['bad', connectError, true];
   const b = st.binding;
-  const where = b.provenance === 'Owned' ? 'the desktop Fleet created' : 'your sandbox';
+  if (ownLive) return ['live', 'Desktop on your sail'];
   switch (b.phase) {
-    case 'none': return null;
-    case 'attaching': return ['busy', 'Checking the sandbox you picked…'];
-    case 'planned': case 'issued': case 'creating': return ['busy', 'Creating your desktop at boat…'];
-    case 'provisioning': case 'starting': return ['busy', `Starting ${where}’s desktop stream…`];
-    case 'live': return ['live', b.provenance === 'Owned' ? 'Your new desktop is live on your sail.' :
-      'Your running sandbox is live on your sail.'];
-    case 'retiring': case 'cleanup': return ['busy', `Cleaning up ${where}…`];
-    case 'unresolved': return ['bad', 'Boat has not confirmed what happened to the requested sandbox. Fleet will not create another until it does. Check your sandboxes at boat.dev.'];
-    case 'blocked': return ['bad', 'Boat consent changed, so Fleet stopped using your desktop. Sign in with boat again to grant it back.'];
-    case 'unavailable': return ['bad', 'Your desktop is unreachable at boat right now. Fleet will retry on its own.'];
-    default: return ['idle', b.phase];
+    case 'none':
+      if (!st.capabilities.attach && !st.capabilities.create) {
+        return ['bad', 'Boat permissions are needed to show a desktop.'];
+      }
+      return ['busy', 'Starting your desktop…'];
+    case 'attaching':
+    case 'planned':
+    case 'issued':
+    case 'creating':
+    case 'provisioning':
+    case 'starting':
+      return ['busy', 'Starting your desktop…'];
+    case 'live':
+      return ['live', 'Desktop on your sail'];
+    case 'retiring':
+    case 'cleanup':
+      return ['busy', 'Cleaning up desktop…'];
+    case 'unresolved':
+      return ['bad', 'Check your desktops at boat.dev before starting another.'];
+    case 'blocked':
+      return ['bad', 'Boat access changed. Sign in again to reconnect.'];
+    case 'unavailable':
+      return ['bad', 'Boat is busy right now. Retrying…'];
+    default:
+      return ['busy', 'Starting your desktop…'];
   }
 }
 
-function missingText(st) {
-  if (!st.missing.length) return '';
-  const what = st.missing.map(s => MISSING[s] ?? s).join(', ');
-  if (!st.capabilities.attach) return `Boat didn’t grant ${what}. Fleet can’t show a desktop until you allow it at boat.`;
-  if (!st.capabilities.create) return `Boat didn’t grant ${what}. You can still attach a sandbox that’s already running.`;
-  return `Boat didn’t grant ${what}.`;
+function maybeAutoConnect(force = false) {
+  const st = account.state;
+  if (!st.signedIn || ownLive || connectingBoat) return;
+  if (st.binding.phase !== 'none') {
+    connectError = null;
+    return;
+  }
+  if (!st.capabilities.attach && !st.capabilities.create) return;
+  if (!force && autoConnectSession === st.session) return;
+  autoConnectSession = st.session;
+  connectingBoat = true;
+  connectError = null;
+  renderAccount();
+  void account.connect().then(async () => {
+    connectingBoat = false;
+    connectError = null;
+    await applyAccount();
+  }).catch(error => {
+    connectingBoat = false;
+    if (error.status === 401) {
+      void refreshAccount();
+      return;
+    }
+    connectError = error.status === 403
+      ? 'Could not start a desktop with your current Boat permissions.'
+      : 'Could not reach Boat right now.';
+    renderAccount();
+  });
 }
 
 function renderAccount() {
@@ -566,159 +550,65 @@ function renderAccount() {
   el('signin').hidden = st.signedIn;
   el('signin-csrf').value = st.csrf;
   el('signin-button').disabled = !st.csrf;
-  el('kind').textContent = st.signedIn ? 'Signed in with boat' : 'Guest · this device';
-  el('desktop').hidden = el('account').hidden = !st.signedIn;
+  el('kind').textContent = st.signedIn ? 'Boat' : 'Guest';
+  el('boat-panel').hidden = !st.signedIn;
 
-  const phase = phaseView(ownLive
-    ? { ...st, binding: { ...st.binding, phase: 'live' } } : st);
-  el('phase').hidden = !phase && !lastAction?.failed;
-  if (lastAction?.failed) {
-    el('phase').className = 'phase bad';
-    el('phase-text').textContent = lastAction.failed;
-    el('phase-retry').hidden = !lastAction.retry;
-  } else if (phase) {
-    el('phase').className = 'phase ' + phase[0];
-    el('phase-text').textContent = phase[1];
-    el('phase-retry').hidden = true;
+  if (st.signedIn) {
+    const viewPhase = phaseView(st);
+    el('phase').hidden = !viewPhase;
+    if (viewPhase) {
+      el('phase').className = 'phase ' + viewPhase[0];
+      el('phase-text').textContent = viewPhase[1];
+      el('phase-retry').hidden = !viewPhase[2];
+    }
+    const missing = !st.capabilities.attach && !st.capabilities.create && st.missing.length
+      ? 'Sign in with Boat again to allow desktop streaming.' : '';
+    el('missing').textContent = missing;
+    el('missing').hidden = !missing;
+  } else {
+    el('focus-desktop').hidden = true;
+    el('control').hidden = true;
+    el('missing').hidden = true;
   }
-  const missing = missingText(st);
-  el('missing').textContent = missing;
-  el('missing').hidden = !st.signedIn || !missing;
-
-  const idle = st.signedIn && st.binding.phase === 'none';
-  el('attach').hidden = !idle || !st.capabilities.attach;
-  const create = options?.create;
-  el('create').hidden = !idle || !st.capabilities.create || !create?.allowed;
-  if (idle && (st.capabilities.attach || st.capabilities.create) && !options) void loadOptions();
-  if (!idle) options = null;
   renderCleanup(st);
-  if (!st.signedIn) el('live').hidden = true;
+  fitDeck();
 }
 
 function renderCleanup(st) {
   const c = st.cleanup;
-  const ref = c?.reference ? ` (reference ${c.reference})` : '';
-  const remote = !c ? '' : {
-    pending: `Remote cleanup pending${ref}. Fleet is waiting for boat to confirm.`,
-    deleted: 'The desktop Fleet created was permanently deleted at boat.',
-    detached: 'Fleet stopped using your sandbox. It is still running at boat.',
-    blocked: `Cleanup needs you${ref}: Fleet lost the authority to delete the desktop it created. Delete it at boat.dev.`,
-    revoked: 'Fleet’s access to your boat account was revoked.',
+  const text = !c ? '' : {
+    pending: 'Finishing desktop cleanup…',
+    deleted: 'Your temporary desktop was deleted.',
+    detached: 'Disconnected from your desktop. It is still running on Boat.',
+    blocked: 'Could not delete your temporary desktop automatically. Remove it at boat.dev.',
+    revoked: 'Signed out of Boat.',
   }[c.state] ?? '';
-  const provider = c?.provider_revoked === true ? 'Boat confirmed Fleet’s access was revoked.' :
-    c?.provider_revoked === false ? 'Boat has not yet confirmed revocation.' : '';
-  const text = [remote, provider].filter(Boolean).join(' ');
   el('cleanup').textContent = text;
-  el('cleanup').hidden = !text;
+  el('cleanup').hidden = !st.signedIn || !text;
   if (!st.signedIn && text) notice(text, c.state === 'deleted' || c.state === 'detached' ? 'good' : '');
-}
-
-async function loadOptions(org = optionsOrg) {
-  const token = {};
-  loadOptions.token = token;
-  try {
-    const data = await account.options(org);
-    if (loadOptions.token !== token) return;
-    options = data;
-    optionsOrg = data.org ?? org ?? null;
-    renderOptions();
-    renderAccount();
-  } catch (error) {
-    if (loadOptions.token === token) accountError(error);
+  clearTimeout(renderCleanup.timer);
+  if (!st.signedIn && c?.state === 'pending') {
+    renderCleanup.timer = setTimeout(() => void refreshAccount(), 1500);
   }
 }
 
-function renderOptions() {
-  const select = el('org');
-  const orgs = options.orgs ?? [];
-  select.replaceChildren(...orgs.map(o => new Option(o.name ?? o.id, o.id)));
-  if (optionsOrg) select.value = optionsOrg;
-  select.disabled = orgs.length < 2;
-  const list = el('target-list');
-  const running = (options.sandboxes ?? []).filter(s => (s.state ?? s.status) === 'running');
-  if (!running.length) {
-    const empty = document.createElement('p');
-    empty.className = 'empty';
-    empty.textContent = 'No running sandboxes in this place. Start one at boat.dev, then refresh.';
-    const refresh = document.createElement('button');
-    refresh.type = 'button';
-    refresh.className = 'ghost small';
-    refresh.textContent = 'Refresh';
-    refresh.onclick = () => void loadOptions();
-    list.replaceChildren(empty, refresh);
-  } else {
-    list.replaceChildren(...running.map((s, i) => {
-      const label = document.createElement('label');
-      const radio = document.createElement('input');
-      radio.type = 'radio';
-      radio.name = 'target';
-      radio.value = s.id;
-      radio.checked = running.length === 1 && i === 0;
-      const text = document.createElement('span');
-      text.textContent = s.name || s.id;
-      const sub = document.createElement('span');
-      sub.className = 'sub';
-      sub.textContent = `${s.id} · running`;
-      text.append(sub);
-      label.append(radio, text);
-      return label;
-    }));
-    if (options.more) {
-      const more = document.createElement('p');
-      more.className = 'empty';
-      more.textContent = `Showing the first ${running.length}.`;
-      list.append(more);
-    }
-  }
-  el('attach-button').disabled = !el('target-list').querySelector('input:checked');
-  const create = options.create ?? {};
-  const orgName = orgs.find(o => o.id === optionsOrg)?.name ?? optionsOrg ?? 'your boat place';
-  const hours = Math.round((create.ttlSeconds ?? 3600) / 360) / 10;
-  el('terms').replaceChildren(...[
-    `A new ${create.size ?? 'standard'} sandbox in ${orgName}`,
-    `Boat bills its running time to ${orgName}`,
-    `Stops automatically after ${hours} hour${hours === 1 ? '' : 's'}`,
-    'Permanently deleted (machine, snapshots and files) when you disconnect or it expires',
-  ].map(t => Object.assign(document.createElement('li'), { textContent: t })));
-  el('terms').id = 'terms';
-  el('create-button').setAttribute('aria-describedby', 'terms');
-  el('env').hidden = el('env-label').hidden = !create.environmentRequired;
-  el('env').required = !!create.environmentRequired;
-}
-
-el('org').onchange = () => { optionsOrg = el('org').value; void loadOptions(optionsOrg); };
-el('target-list').onchange = () => { el('attach-button').disabled = !el('target-list').querySelector('input:checked'); };
-
-el('attach').onsubmit = event => {
-  event.preventDefault();
-  const chosen = el('target-list').querySelector('input:checked')?.value;
-  if (!chosen) return;
-  void act(el('attach-button'), () => account.attach(optionsOrg, chosen));
-};
-el('create').onsubmit = event => {
-  event.preventDefault();
-  const env = el('env').hidden ? null : el('env').value.trim();
-  if (!el('env').hidden && !env) { el('env').focus(); return; }
-  void act(el('create-button'), () => account.create(optionsOrg, env));
-};
+el('phase-retry').onclick = () => maybeAutoConnect(true);
 
 el('disconnect').onclick = () => void act(el('disconnect'), () => account.disconnect(), () => {
-  status('Disconnected from boat. Back on your guest ship.');
+  autoConnectSession = null;
+  connectError = null;
+  ownLive = false;
 });
 
-// Run one explicit account action. The button stays disabled until it settles, so a double
-// click sends one request; a 503 offers a retry that only another click can trigger.
 async function act(button, call, done) {
   if (button.disabled || act.busy) return;
   act.busy = true;
   button.disabled = true;
-  lastAction = null;
   try {
     const reply = await call();
     done?.(reply);
     await applyAccount();
   } catch (error) {
-    if (error.status === 503) lastAction = { failed: error.message + ' Try again in a moment.', retry: () => act(button, call, done) };
     accountError(error);
   } finally {
     act.busy = false;
@@ -726,19 +616,18 @@ async function act(button, call, done) {
     renderAccount();
   }
 }
-el('phase-retry').onclick = () => { const retry = lastAction?.retry; lastAction = null; retry?.(); };
 
 function accountError(error) {
-  if (error.status === 401) status('Your boat sign-in ended. You’re sailing as a guest.', 'wait');
-  else if (error.status === 403) { status('Boat consent no longer allows that.', 'bad'); options = null; }
-  else if (error.status === 409) status('That changed in another tab. Showing the current state.', 'wait');
-  else if (error.status !== 503) status(error.message, 'bad');
-  if (error.status === 401) void refreshAccount();
+  if (error.status === 401) {
+    notice('Signed out of Boat.');
+    void refreshAccount();
+  } else if (error.status === 403) {
+    notice('Boat permissions do not allow that.');
+  } else if (error.status !== 409) {
+    notice(error.message || 'Something went wrong.');
+  }
 }
 
-// The account view is pushed: the ocean link carries this session's `accounts.own`
-// subscription. A page re-reads /auth/session only to start, after its session ended,
-// or after an action said the session is gone.
 function pushed(page) {
   if (page) {
     endedSession = null;
@@ -749,8 +638,11 @@ function pushed(page) {
   const ended = account.state.session;
   if (endedSession === ended) return;
   endedSession = ended;
-  if (account.state.signedIn) status('Your boat sign-in ended. You’re sailing as a guest.', 'wait');
+  if (account.state.signedIn) notice('Signed out of Boat.');
   account.ended();
+  autoConnectSession = null;
+  connectError = null;
+  ownLive = false;
   void stopSailing();
   renderAccount();
   void refreshAccount();
@@ -759,8 +651,8 @@ function pushed(page) {
 async function refreshAccount(wait = 1000) {
   try {
     await account.refresh(AbortSignal.timeout(5000));
-  } catch (error) {
-    status('Fleet is unreachable. Retrying…', 'wait');
+  } catch {
+    offline('Reconnecting…');
     clearTimeout(refreshAccount.timer);
     refreshAccount.timer = setTimeout(() => void refreshAccount(2000), wait);
     return;
@@ -768,13 +660,11 @@ async function refreshAccount(wait = 1000) {
   await applyAccount();
 }
 
-// Render the current account and move the ocean link to a changed principal or session.
-// A page whose session ended has no link; it joins again as whoever it is now.
 async function applyAccount() {
   renderAccount();
+  maybeAutoConnect();
   const next = account.state.principal || 'guest';
   if ((next !== principal || !session) && opening == null) {
-    options = null;
     takeBack = null;
     await enter();
   } else if (session && session.account !== account.state.session) {
@@ -782,7 +672,7 @@ async function applyAccount() {
   }
 }
 
-// ---------------------------------------------------------------- name
+// ---------------------------------------------------------------- rename
 
 function openRename() {
   el('rename').hidden = false;
@@ -809,44 +699,38 @@ el('rename').onsubmit = event => {
   const name = el('name').value;
   const scalars = [...name].length;
   el('name').removeAttribute('aria-invalid');
-  if (!name.trim() || scalars > 24) { renameError('Choose a name with 1 to 24 characters.'); return; }
+  if (!name.trim() || scalars > 24) { renameError('Use 1 to 24 characters.'); return; }
   if (name === captain) { closeRename(); return; }
   el('rename-error').textContent = '';
   pendingName = name;
   void enter();
 };
 
-el('desk-toggle').onclick = () => {
-  const open = el('desk').hidden;
-  el('desk').hidden = !open;
-  el('desk-toggle').setAttribute('aria-expanded', String(open));
-};
-
 // ---------------------------------------------------------------- start
 
 const NOTICES = {
-  'signed-in': ['Signed in with boat.', 'good'],
-  denied: ['Sign-in cancelled at boat. You’re still sailing as a guest.', ''],
-  cancelled: ['Sign-in cancelled at boat. You’re still sailing as a guest.', ''],
-  'missing-consent': ['Boat didn’t share your account ID, so Fleet kept you on your guest ship.', ''],
-  expired: ['That sign-in took too long. Try again.', ''],
+  denied: ['Sign-in cancelled. You’re sailing as a guest.', ''],
+  cancelled: ['Sign-in cancelled. You’re sailing as a guest.', ''],
+  failed: ['Could not complete Boat sign-in. Try again.', ''],
+  session: ['Sign-in expired. Try again.', ''],
+  'missing-consent': ['Boat didn’t share your account ID.', ''],
+  expired: ['Sign-in expired. Try again.', ''],
 };
 
 async function start() {
-  status('Joining the ocean…', 'wait');
+  const params = new URLSearchParams(location.search);
+  const queryNotice = params.get('boat');
+  if (queryNotice) {
+    params.delete('boat');
+    const clean = params.toString();
+    history.replaceState(null, '', location.pathname + (clean ? '?' + clean : ''));
+  }
   for (let wait = 1000; ; wait = 2000) {
     try { build = await servedBuild(); await account.refresh(AbortSignal.timeout(5000)); break; }
-    catch { status('Fleet is unreachable. Retrying…', 'wait'); await new Promise(r => setTimeout(r, wait)); }
+    catch { offline('Reconnecting…'); await new Promise(r => setTimeout(r, wait)); }
   }
-  const shown = NOTICES[account.state.notice];
+  const shown = NOTICES[account.state.notice] || NOTICES[queryNotice];
   if (shown) notice(...shown);
-  // The card itself says who is signed in; the welcome line only needs a moment.
-  if (account.state.notice === 'signed-in')
-    setTimeout(() => { if (el('notice-text').textContent === shown[0]) el('notice').hidden = true; }, 6000);
-  if (account.state.signedIn) {
-    el('desk').hidden = false;
-    el('desk-toggle').setAttribute('aria-expanded', 'true');
-  }
   renderAccount();
   await enter();
 }
@@ -855,7 +739,9 @@ void start();
 window.addEventListener('pagehide', () => {
   dropInput(true);
   clearInterval(timer);
+  clearTimeout(mediaRetry);
   clearTimeout(refreshAccount.timer);
+  clearTimeout(renderCleanup.timer);
   clearTimeout(retryTimer);
   media?.close();
   void session?.close().catch(() => {});

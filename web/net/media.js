@@ -58,7 +58,7 @@ export class SailMedia {
   }
 
   async exchange(action) {
-    const state = await this.session.media(this.admission, action, this.view.measureSources?.());
+    const state = await this.session.media(this.admission, action);
     if (!this.active) {
       if (typeof action === 'object' && 'Join' in action) {
         void this.session.media(state.admission, 'Leave').catch(() => {});
@@ -187,13 +187,13 @@ export class SailMedia {
     }
   }
 
-  async start(canvas, tcpOnly, {publisherOnly = false, measure = false, onDemand} = {}) {
+  async start(canvas, tcpOnly, {publisherOnly = false, onDemand} = {}) {
     return this.serial(async () => {
       if (Boolean(canvas) !== publisherOnly) throw Error('Only the guest can publish');
       this.publisherOnly = publisherOnly;
       this.onDemand = onDemand;
       const until = performance.now() + 15000;
-      const device = measure ? 'Measurement' : deviceClass() === 'phone' ? 'Phone' : 'Desktop';
+      const device = deviceClass() === 'phone' ? 'Phone' : 'Desktop';
       let state = await this.exchange({ Join: [Boolean(canvas), device] });
       if (!canvas && !this.limit) {
         this.close('Device cap reached');

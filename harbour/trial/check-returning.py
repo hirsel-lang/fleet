@@ -40,9 +40,9 @@ from workspace import run_id
 HOST = "fleet.hirsel.ai"
 SEATED_WITHIN_S = 10
 # Page state: the status line, the captain's name once seated, and the browser client databases.
-PAGE = """const s = document.getElementById('status');
+PAGE = """const s = document.getElementById('offline');
   const c = document.getElementById('captain')?.textContent;
-  return {status: s ? s.innerText : null, captain: c && !c.startsWith('Joining') ? c : null,
+  return {status: s && !s.hidden ? s.innerText : null, captain: c && !c.startsWith('Joining') ? c : null,
     dbs: (await indexedDB.databases()).map(d => [d.name, d.version])};"""
 
 

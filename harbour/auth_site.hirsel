@@ -105,6 +105,9 @@ fn mount_auth(mut routes: std.router.Builder[Harbour]) {
     result.unwrap(std.router.add(mut routes, "POST", "/boat/create", std.router.Route(
         handler: create_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
         steps: None)))
+    result.unwrap(std.router.add(mut routes, "POST", "/boat/connect", std.router.Route(
+        handler: connect_route, body_max: Some(FORM_MAX), upgrade_bytes: None, stream_bytes: None,
+        steps: None)))
 }
 
 fn cookie_name(site: AccountSite) -> String {
@@ -126,26 +129,6 @@ fn url64(raw: Bytes) -> String {
     let mut text = string.new()
     std.base64.encode_url(mut text, raw, false)
     take text
-}
-
-fn hex_of(raw: Bytes) -> String {
-    let mut text = string.new()
-    std.hex.encode(mut text, raw)
-    take text
-}
-
-fn unhex(text: Bytes) -> Option[Bytes] {
-    let mut raw: Bytes = list.new()
-    if !std.hex.decode(mut raw, text) {
-        return None
-    }
-    Some(take raw)
-}
-
-fn read_file(dir: Dir, name: String, max: u64) -> Result[Bytes, std.file.BoundedReadError] waits {
-    let mut data: Bytes = list.new()
-    std.file.read_bounded(dir, mut data, name, max)?
-    Ok(take data)
 }
 
 // A fresh browser session: the cookie holds id.secret; the Store holds only the
@@ -718,6 +701,42 @@ fn create_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
         Error(s) => return bare(s),
     }
     json_reply(202, take id, next, None)
+}
+
+fn connect_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(site) = account_site(state) else {
+        return bare(503)
+    }
+    let _ = match body_of(mut out) {
+        Ok(take b) => take b,
+        Error(s) => return bare(s),
+    }
+    let (c, v) = match guard(req, site, None) {
+        Ok(take g) => take g,
+        Error(s) => return bare(s),
+    }
+    let user = match signed_user(v) {
+        Ok(take u) => take u,
+        Error(s) => return bare(s),
+    }
+    let id: String = clone(c.id)
+    if ocean.accounts.page(v).phase != None {
+        return json_reply(200, take id, v, None)
+    }
+    let (reply, from): (Sender[Result[ocean.accounts.View, u16]], Receiver[Result[
+        ocean.accounts.View, u16]]) = channel.new(1)
+    match ask(site.worker, Connect(take c, take user, take reply), from) {
+        Ok(take updated) => {
+            let status: u16 = if ocean.accounts.page(updated).phase == Some("planned") {
+                202
+            } else {
+                200
+            }
+            json_reply(status, take id, updated, None)
+        },
+        Error(s) => bare(s),
+    }
 }
 
 /// The signed-in captain for a gateway request, from the session cookie.

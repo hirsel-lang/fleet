@@ -1,11 +1,13 @@
 .fs-root{position:absolute;top:max(16px,env(safe-area-inset-top));right:16px;z-index:10;pointer-events:none;
   font:600 14px/1.35 var(--hud-font);color:var(--hud-ink)}
 .fs-root button,.fs-root input,.fs-root select{font:inherit;color:inherit}
-.fs-gear{pointer-events:auto;position:relative;display:grid;place-items:center;width:44px;height:44px;padding:0;border:0;border-radius:50%;cursor:pointer;
+.fs-bar{display:flex;align-items:center;gap:8px}
+.fs-gear,.fs-mute{pointer-events:auto;position:relative;display:grid;place-items:center;width:44px;height:44px;padding:0;border:0;border-radius:50%;cursor:pointer;
   color:var(--hud-ink-2);background:var(--hud-paper);box-shadow:var(--hud-shadow)}
 .fs-root .ic{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
 .fs-gear .ic{transition:transform .3s ease}
-.fs-gear:hover{color:var(--hud-ink);background:var(--hud-solid)}
+.fs-gear:hover,.fs-mute:hover{color:var(--hud-ink);background:var(--hud-solid)}
+.fs-mute.muted{color:var(--hud-ink-3)}
 .fs-gear[aria-expanded="true"]{background:var(--hud-ink);color:var(--hud-solid)}
 .fs-gear[aria-expanded="true"] .ic{transform:rotate(60deg)}
 .fs-panel{pointer-events:auto;position:absolute;top:52px;right:0;width:min(360px,calc(100vw - 32px));
@@ -45,12 +47,14 @@
 .fs-captain{font-size:14px;margin-bottom:2px}
 .fs-captain dd{font-weight:800;color:var(--hud-ink)}
 .fs-root kbd{font:700 11.5px/1 ui-monospace,monospace;padding:3px 6px;border-radius:6px;background:var(--hud-well);color:var(--hud-ink-2);white-space:nowrap}
-.fs-gear:focus-visible,.fs-panel :focus-visible,.fs-seg input:focus-visible+label{outline:2px solid var(--hud-accent);outline-offset:2px}
+.fs-gear:focus-visible,.fs-mute:focus-visible,.fs-panel :focus-visible,.fs-seg input:focus-visible+label{outline:2px solid var(--hud-accent);outline-offset:2px}
 @media (max-width:560px){
+  .fs-root{top:max(12px,env(safe-area-inset-top));right:12px}
+  .fs-bar{gap:6px}
   .fs-panel{position:fixed;top:auto;left:0;right:0;bottom:0;width:auto;max-height:min(82dvh,640px);
     border-radius:16px 16px 0 0;border-bottom:0;padding-bottom:env(safe-area-inset-bottom)}
   .fs-root.open::before{content:"";position:fixed;inset:0;background:rgba(42,36,64,.35);pointer-events:auto}
-  .fs-gear[aria-expanded="true"]{visibility:hidden}
+  .fs-root.open .fs-bar{visibility:hidden}
 }
 /* Clear of the hotbar: 68 px gear row above, the bar 16 px off the bottom, 12 px air. */
 @media (min-width:561px){.fs-panel{max-height:calc(100dvh - 96px - var(--hb-h,0px) - env(safe-area-inset-bottom))}}

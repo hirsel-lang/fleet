@@ -58,8 +58,8 @@ function stage(width = 640, height = 360) {
   document.body.replaceChildren(hud);
   return { hud, canvas };
 }
-const ship = (id, owner, x, z, heading, extra = {}) => ({ id, x, z, heading, heel: 0, trim: 0.5, anchored: false,
-  moored: false, isSelf: false, isAgent: false, owner, ...extra });
+const ship = (id, owner, x, z, heading, extra = {}) => ({ id, x, z, heading, heel: 0, trim: 0.5, speed: 0,
+  isSelf: false, isAgent: false, owner, ...extra });
 
 const failed = {};
 async function law(name, body) {
@@ -278,8 +278,8 @@ void main(){
 
   // 7. Name tags follow the ship, not its media. Two guests, neither with a desktop: the media
   //    client marks every ship it does not watch 'pennant' (web/net/media.js). The other guest,
-  //    40 m ahead at anchor, gets a tag with its captain's name and "at anchor"; a third ship
-  //    300 m ahead, beyond the 280 m tag range (sailtiles.js detailTier), gets none.
+  //    40 m ahead, gets a tag with its captain's name; a third ship 300 m ahead, beyond the
+  //    280 m tag range (sailtiles.js detailTier), gets none.
   await law('guestTags', async () => {
     const { hud, canvas } = stage();
     const asked = [];
@@ -290,13 +290,13 @@ void main(){
       const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true, sampleFrame: () => ({
         tick: t, timeOfDay: 0, wind: { dir: 1, speed: 6 }, ships: [
           ship(1, 'north', -100, -20, 0, { isSelf: true, lod: 'near' }),
-          ship(2, 'south', -100, 20, 0.3, { anchored: true, lod: 'pennant' }),
+          ship(2, 'south', -100, 20, 0.3, { lod: 'pennant' }),
           ship(3, 'yonder', -100, 280, 0, { lod: 'pennant' })] }) });
       for (let i = 0; i < 40; i++) { t += frameMs; pump(t); await sleep(4); }
       view.dispose();
     } finally { Worker.prototype.postMessage = post; }
     report.guestTags = asked;
-    if (!asked.some(l => l[0] === 'south' && l[1] === 'at anchor')) throw Error('no name tag "south · at anchor" over the guest 40 m ahead: ' + JSON.stringify(asked));
+    if (!asked.some(l => l[0] === 'south')) throw Error('no name tag "south" over the guest 40 m ahead: ' + JSON.stringify(asked));
     if (asked.some(l => l[0] === 'yonder')) throw Error('a name tag over a ship beyond tag range');
 
     // On a 390 px wide screen a guest 40 m ahead slides sideways out past each edge (1 m in 0.1 s).

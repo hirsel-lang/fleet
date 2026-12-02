@@ -73,7 +73,7 @@ class Mock:
         self.mutations = []      # {sid, path, body, status}
         self.inputs = []         # {sender, target, epochs, events, status, at}
         self.fixtures = {"queue": 0, "drop": set(), "hold_ack": False, "hold_cleanup": False, "fail503": 0,
-                         "next_account": "Marlow"}
+                         "next_account": "Marlow", "fleet_sandbox": None}
 
     # ---- identity
 
@@ -178,7 +178,7 @@ class Mock:
         for ship, row in self.live.items():
             meta = self.ships[row["principal"]]
             captains.append({"ship": ship, "name": meta["name"], "generation": meta["generation"], "desk": self.desk(ship)})
-            ships.append({"ship": ship, "hull": row["hull"], "helm": row["helm"], "berth": row["berth"],
+            ships.append({"ship": ship, "hull": row["hull"], "helm": row["helm"],
                           "revision": row["revision"]})
         meta = self.ships[principal]
         return {"captains": captains, "ships": ships, "name": meta["name"], "ship": meta["ship"]}
@@ -405,6 +405,36 @@ class Front(BaseHTTPRequestHandler):
         a = m.accounts[s["account"]]
         m.advance(a)
         b = a["binding"]
+        if path == "/boat/connect":
+            if b:
+                return 200, {}
+            if not (a["caps"]["attach"] or a["caps"]["create"]):
+                return 403, None
+            fleet_existing = m.fixtures.get("fleet_sandbox")
+            if fleet_existing and a["caps"]["attach"]:
+                org, target = fleet_existing
+                m.counters["attach"] += 1
+                a["binding"] = {"phase": "attaching", "provenance": "Attached", "org": org, "sandbox": target,
+                                "since": time.monotonic()}
+                return 200, {}
+            if a["caps"]["create"]:
+                if m.fixtures["fail503"]:
+                    m.fixtures["fail503"] -= 1
+                    return 503, None
+                m.counters["create"] += 1
+                a["binding"] = {"phase": "creating", "provenance": "Owned", "org": "org-harbour",
+                                "sandbox": "sbx-new" + secrets.token_hex(2), "since": time.monotonic()}
+                return 202, {}
+            if a["caps"]["attach"]:
+                org = "org-harbour"
+                running = [i for i, _, st in ORGS[org][1] if st == "running"]
+                if not running:
+                    return 403, None
+                m.counters["attach"] += 1
+                a["binding"] = {"phase": "attaching", "provenance": "Attached", "org": org, "sandbox": running[0],
+                                "since": time.monotonic()}
+                return 200, {}
+            return 403, None
         if path == "/boat/attach":
             if not a["caps"]["attach"]:
                 return 403, None
@@ -520,8 +550,8 @@ class Front(BaseHTTPRequestHandler):
                 row["generation"] += 1
                 ship = row["ship"]
                 hull = {"id": ship, "x": -26000 + (ship % 4) * 3500, "z": 9000 + (ship % 3) * 3000, "heading": 90, "speed": 0}
-                m.live[ship] = {"principal": principal, "hull": hull, "helm": {"turn": 0, "sheet": -1, "anchored": True},
-                                "berth": None, "seen": time.monotonic(), "revision": 0}
+                m.live[ship] = {"principal": principal, "hull": hull, "helm": {"turn": 0, "throttle": 0},
+                                "seen": time.monotonic(), "revision": 0}
                 captain = m.next_captain
                 m.next_captain += 1
                 return self.reply(200, {**m.world(principal), "captain": captain, "generation": row["generation"],
@@ -535,7 +565,7 @@ class Front(BaseHTTPRequestHandler):
                     m.live.pop(row["ship"], None)
                     return self.reply(200, {"drop": True})
                 live = m.live.setdefault(row["ship"], {"principal": principal, "revision": 0})
-                live.update(hull=body["hull"], helm=body["helm"], berth=body.get("berth"), seen=time.monotonic())
+                live.update(hull=body["hull"], helm=body["helm"], seen=time.monotonic())
                 live["revision"] += 1
                 return self.reply(200, m.world(principal))
             if path == "/__mock/room/leave":
@@ -623,8 +653,8 @@ if (navigator.mediaDevices) { navigator.mediaDevices.getUserMedia = refuse('getU
 window.prompt = () => { window.__asked.push('prompt'); return null; };
 window.addEventListener('DOMContentLoaded', () => {
   window.__statuses = [];
-  const status = document.getElementById('status');
-  if (status) new MutationObserver(() => window.__statuses.push(status.textContent)).observe(status, { childList: true, characterData: true, subtree: true });
+  const off = document.getElementById('offline-text');
+  if (off) new MutationObserver(() => window.__statuses.push(off.textContent)).observe(off, { childList: true, characterData: true, subtree: true });
 });
 """
 
@@ -779,8 +809,8 @@ def text(css):
     return f"(document.querySelector({json.dumps(css)})?.textContent ?? '')"
 
 
-SIGNED_IN = "document.getElementById('kind').textContent.includes('Signed in')"
-GUEST = "document.getElementById('kind').textContent.startsWith('Guest') && document.getElementById('status').textContent.includes('guest')"
+SIGNED_IN = "document.getElementById('kind').textContent === 'Boat'"
+GUEST = "document.getElementById('kind').textContent === 'Guest' && document.getElementById('offline').hidden"
 
 # Pixels of the focus screen the viewer actually sees.
 SCREEN_SAMPLE = """(() => { const c = document.querySelector('.hv-screen'); if (!c || !c.width) return null;
@@ -815,7 +845,7 @@ return out;
 HUD_CLEAR = """
 const rect = e => { const r = e.getBoundingClientRect(); return r.width && r.height ? r : null; };
 const hit = (a, b) => a && b && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-const hud = ['.fs-gear', '.mm-root', '.hv-hotbar'].map(s => [s, document.querySelector(s)]).filter(([, e]) => e && !e.closest('[hidden]'));
+const hud = ['.fs-bar', '.mm-root', '.hv-hotbar'].map(s => [s, document.querySelector(s)]).filter(([, e]) => e && !e.closest('[hidden]'));
 const problems = [];
 for (const css of arguments[0]) {
   const e = document.querySelector(css);
@@ -886,7 +916,7 @@ class Suite:
 
     def play(self, b):
         b.go(self.origin + PLAY)
-        b.wait("document.getElementById('captain').textContent && !document.getElementById('status').textContent.includes('Joining')"
+        b.wait("document.getElementById('captain').textContent && !document.getElementById('captain').textContent.startsWith('Joining')"
                " && window.__lastFrame?.length", "the ocean")
 
     def sign_in(self, b, grant, account):
@@ -920,20 +950,25 @@ def ocean(suite):
         assert A.js("return document.getElementById('rename').hidden"), "rename form is open on arrival"
         assert A.js("const f = document.getElementById('signin'); return f.method === 'post' && new URL(f.action).pathname === '/auth/boat/start' && document.getElementById('signin-csrf').value.length > 16")
         assert A.js("return window.__asked") == [], A.js("return window.__asked")
+        body_text = A.js("return document.body.innerText")
+        for forbidden in ("CONNECTION", "Connection", "Media closed", "Reconnect media", "TCP relay only",
+                          "Measure this device", "Reconnect now", "Unbound", "At anchor", "Weigh anchor",
+                          "Moor here", "Auto trim", "Charted route"):
+            assert forbidden not in body_text, f"removed UI text still present: {forbidden!r}"
         A.js("document.activeElement?.blur(); document.body.focus()")
         for _ in range(6):
             A.keys("")
             if A.js("return document.activeElement?.id") == "signin-button":
                 break
         else:
-            raise AssertionError("Tab never reaches Sign in with boat")
+            raise AssertionError("Tab never reaches Sign in with Boat")
         outline = A.js("return getComputedStyle(document.activeElement).outlineStyle")
         assert outline not in ("none", ""), "no visible focus ring on the CTA"
         A.js("document.activeElement.blur()")
         shared["guest_a"] = name
         time.sleep(1)
         A.screenshot(s.evidence / "guest-desktop.png")
-    s.law("fresh profile sails at once with the boat CTA and no name or credential request", "mock HTTP+Room", fresh_guest)
+    s.law("fresh profile sails at once with clean UI, Boat CTA, and no technical clutter", "mock HTTP+Room", fresh_guest)
 
     def two_profiles():
         s.play(B)
@@ -944,14 +979,15 @@ def ocean(suite):
         A.wait(f"window.__lastFrame.some(s => !s.self && s.owner === {json.dumps(nb)})", "A sees B")
         B.wait(f"window.__lastFrame.some(s => !s.self && s.owner === {json.dumps(na)})", "B sees A")
         start = A.js(f"return window.__lastFrame.find(s => s.owner === {json.dumps(nb)})")
-        B.keys(" ")
-        B.keys(("keyDown", "w"))
+        # Immediate WASD / Arrow movement & turning with no anchor step!
+        B.keys(("keyDown", "w"), ("keyDown", "\ue014"))
         time.sleep(.8)
-        B.keys(("keyUp", "w"))
+        B.keys(("keyUp", "w"), ("keyUp", "\ue014"))
         A.wait(f"(() => {{ const s = window.__lastFrame.find(s => s.owner === {json.dumps(nb)});"
-               f" return s && Math.hypot(s.x - {start['x']}, s.z - {start['z']}) > .3; }})()", "B's ship moving on A's screen", 15)
+               f" return s && Math.hypot(s.x - {start['x']}, s.z - {start['z']}) > .5"
+               f" && Math.abs(s.heading - {start['heading']}) > .05; }})()", "B's ship moving and turning on A's screen", 15)
         shared["guest_b"] = nb
-    s.law("two fresh profiles see each other sail", "mock Room", two_profiles)
+    s.law("two fresh profiles see each other sail immediately with WASD (no anchor)", "mock Room", two_profiles)
 
     def denied():
         name = shared["guest_b"]
@@ -962,23 +998,21 @@ def ocean(suite):
         assert B.js(f"return {visible('#signin-button')}"), "CTA gone after denial"
     s.law("denied OAuth returns to the same playable guest pennant", "mock OAuth", denied)
 
-    def attach():
+    def instant_reattach():
+        mock_set(o, fleet_sandbox=["org-harbour", "sbx-2c9e04"])
         s.sign_in(A, "grant-full", "Marlow")
         A.wait(SIGNED_IN + " && document.getElementById('captain').textContent === 'Marlow'", "signed-in ship")
-        A.wait("document.getElementById('status').textContent.includes('boat captain')", "sailing as the boat captain")
-        A.wait(visible("#attach") + " && document.querySelectorAll('#target-list input').length === 2", "running sandboxes")
-        assert A.js("return document.querySelector('#target-list').textContent.includes('archive')") is False, "stopped sandbox offered"
-        A.click("#target-list label:nth-of-type(2)")
-        A.click("#attach-button")
+        # Automatically attaches existing Fleet sandbox and streams straight to sail with zero clicks!
         A.wait("document.getElementById('phase').classList.contains('live')", "attached desktop live")
         st = s.state()
-        posts = [x for x in st["mutations"] if x["path"] == "/boat/attach"]
-        assert [p["body"] for p in posts] == [{"org": "org-harbour", "id": "sbx-2c9e04"}], posts
-        assert st["counters"]["create"] == st["counters"]["resume"] == st["counters"]["fork"] == 0, st["counters"]
+        posts = [x for x in st["mutations"] if x["path"] == "/boat/connect"]
+        assert len(posts) == 1, posts
+        assert st["counters"]["attach"] == 1 and st["counters"]["create"] == 0, st["counters"]
+        mock_set(o, fleet_sandbox=None)
         time.sleep(.8)
-        A.js("document.getElementById('deck').scrollTop = 0")  # the card at rest, as a person first sees it
+        A.js("document.getElementById('deck').scrollTop = 0")
         A.screenshot(s.evidence / "signed-in-desktop.png")
-    s.law("sign-in switches to the boat ship; picking a running sandbox posts that org/id, no create", "mock OAuth+Boat", attach)
+    s.law("sign-in auto-attaches an existing Fleet sandbox straight onto the sail with zero prompts", "mock OAuth+Boat", instant_reattach)
 
     def storage():
         st = s.state()
@@ -1003,11 +1037,10 @@ def ocean(suite):
 
     def visitor_watch():
         ship = shared["ship_a"]
-        B.click("#desk-toggle")
-        B.wait(f"document.querySelector('#nearby-list button[data-ship=\"{ship}\"]')", "Marlow in Desktops nearby")
+        B.wait(f"document.querySelector('#nearby-list button[data-ship=\"{ship}\"]')", "Marlow in Nearby desktops")
         B.click(f"#nearby-list button[data-ship='{ship}']")
         B.wait(visible(".hv-focus") + " && " + text(".hv-chip") + ".startsWith('View only')", "view-only focus")
-        assert "Desktop of Marlow" in B.js("return document.querySelector('.hb-who').textContent")
+        assert "Marlow" in B.js("return document.querySelector('.hb-who').textContent")
         first = B.wait(SCREEN_SAMPLE + "?.w > 0 && " + SCREEN_SAMPLE, "visitor screen")
         B.wait(f"{SCREEN_SAMPLE}.hash !== {first['hash']}", "changing pixels")
         before = len(s.state()["inputs"])
@@ -1029,7 +1062,7 @@ def ocean(suite):
         A.wait(f"{text('#control-state')}.includes('has control')", "owner sees the controller")
         grant = [x for x in s.state()["mutations"] if x["path"] == "/boat/control/grant"]
         assert grant and grant[-1]["body"]["controller"]["ship"] == ship_b, grant
-        B.wait(text(".hv-chip") + ".includes('shared by the owner')", "visitor sees control")
+        B.wait(text(".hv-chip") + ".includes('Control: you')", "visitor sees control")
         B.js("document.querySelector('.hv-screen').focus()")
         mark = len(s.state()["inputs"])
         B.keys("h", "i")
@@ -1039,7 +1072,6 @@ def ocean(suite):
         keyed = [x for x in sent if any(isinstance(e, dict) and "Key" in e for e in x["events"])]
         assert keyed and all(x["status"] == 200 for x in keyed), f"controller keys not admitted: {sent[:3]}"
         assert all(x["target"]["ship"] == shared["ship_a"] for x in keyed)
-        # A key held while the controller returns to the helm must be released.
         mark = len(s.state()["inputs"])
         B.keys(("keyDown", "x"))
         time.sleep(.4)
@@ -1057,26 +1089,25 @@ def ocean(suite):
     def late_generation():
         ship = shared["ship_a"]
         B.click(f"#nearby-list button[data-ship='{ship}']")
-        B.wait(text(".hv-chip") + ".includes('shared by the owner')", "visitor back on Marlow's desktop")
+        B.wait(text(".hv-chip") + ".includes('Control: you')", "visitor back on Marlow's desktop")
         old = int(s.state()["ships"][s.principal(A)]["generation"])
         B.js("window.__media.holdRetired = true")
         mock_set(o, drop=s.principal(A))
         A.wait("window.__statuses.some(t => t.includes('Reconnecting'))", "owner sees reconnecting")
-        A.wait("document.getElementById('status').textContent.includes('boat captain')", "owner back on the ocean", 25)
+        A.wait("document.getElementById('offline').hidden && document.getElementById('captain').textContent === 'Marlow'", "owner back on the ocean", 25)
         new = int(s.state()["ships"][s.principal(A)]["generation"])
         assert new == old + 1, (old, new)
         B.wait(f"window.__media.sources.some(s => s.ship === {ship} && s.generation === '{new}')", "new-generation texture")
         B.wait(f"window.__media.late.some(l => l.generation === '{old}')", "a late callback from the retired generation", 10)
-        # The owner's ship left the ocean for a moment, which closes any view of it; open it again.
         if not B.js(f"return {visible('.hv-focus')}"):
-            B.wait(f"document.querySelector('#nearby-list button[data-ship=\"{ship}\"]')", "Marlow back in Desktops nearby")
+            B.wait(f"document.querySelector('#nearby-list button[data-ship=\"{ship}\"]')", "Marlow back in Nearby desktops")
             B.click(f"#nearby-list button[data-ship='{ship}']")
-        B.wait(visible(".hv-focus") + " && " + text(".hv-chip") + ".includes('shared by the owner')", "control kept across reattach")
+        B.wait(visible(".hv-focus") + " && " + text(".hv-chip") + ".includes('Control: you')", "control kept across reattach")
         want, stale = desk_color(ship, new), desk_color(ship, old)
         edge = B.wait(f"(() => {{ const s = {SCREEN_SAMPLE}; return s && Math.abs(s.edge[0] - {want[0]}) + Math.abs(s.edge[1] - {want[1]}) + Math.abs(s.edge[2] - {want[2]}) < 60 && s.edge; }})()",
                       "screen shows the new generation", 10)
         assert not near(edge, stale, 20) or near(want, stale, 20), f"retired generation's texture still shown: {edge}"
-        assert "Desktop of Marlow" in B.js("return document.querySelector('.hb-who').textContent")
+        assert "Marlow" in B.js("return document.querySelector('.hb-who').textContent")
         mark = len(s.state()["inputs"])
         B.js("document.querySelector('.hv-screen').focus()")
         B.keys("k")
@@ -1091,7 +1122,7 @@ def ocean(suite):
         mock_set(o, hold_ack=True)
         before_epoch = s.state()["accounts"]["Marlow"]["control"]["epoch"]
         A.tap("#takeback")
-        A.wait(f"{text('#control-state')}.includes('Waiting for')", "pending guest release")
+        A.wait(f"{text('#control-state')}.includes('Taking back')", "pending guest release")
         assert s.state()["accounts"]["Marlow"]["control"]["epoch"] == before_epoch + 1
         B.wait(text(".hv-chip") + ".startsWith('View only')", "visitor loses control")
         mark = len(s.state()["inputs"])
@@ -1103,8 +1134,7 @@ def ocean(suite):
         assert not late, f"visitor kept sending after take-back: {late[:2]}"
         assert A.js(f"return {visible('#control-state')} && document.getElementById('control-state').classList.contains('pending')")
         mock_set(o, hold_ack=False, ack="Marlow")
-        A.wait(f"{text('#control-state')}.includes('Only you')", "release confirmed")
-        # The owner types into their own desktop and a blur releases what is held.
+        A.wait("document.getElementById('control-state').hidden", "release confirmed")
         A.click("#focus-desktop")
         A.wait(visible(".hv-focus") + " && " + text(".hv-chip") + ".includes('you')", "owner focus")
         A.js("document.querySelector('.hv-screen').focus()")
@@ -1130,23 +1160,12 @@ def ocean(suite):
     def attach_only():
         s.play(C)
         s.sign_in(C, "grant-attach", "Ines")
-        C.wait(SIGNED_IN + " && " + visible("#attach"), "attach form")
-        assert "still attach" in C.js("return document.getElementById('missing').textContent")
-        assert C.js("return document.getElementById('create').hidden"), "create offered without authority"
-        s.play(C)
-        C.wait(visible("#attach") + " && document.querySelectorAll('#target-list input').length", "attach form after reload")
-        C.js("const s = document.getElementById('org'); s.value = 'org-studio'; s.dispatchEvent(new Event('change'))")
-        C.wait("document.querySelector('#target-list').textContent.includes('render-box')", "Studio Nine sandboxes")
-        C.click("#target-list label")
-        C.double_click("#attach-button")
-        C.wait("document.getElementById('phase').classList.contains('live')", "attached")
-        st = s.state()
-        mine = [x for x in st["mutations"] if x["path"] == "/boat/attach" and x["body"].get("org") == "org-studio"]
-        assert [x["body"] for x in mine] == [{"org": "org-studio", "id": "sbx-91b7c2"}], mine
+        C.wait(SIGNED_IN + " && document.getElementById('phase').classList.contains('live')", "auto-attached without create")
+        assert s.state()["counters"]["create"] == 0, s.state()["counters"]
         s.play(C)
         C.wait("document.getElementById('phase').classList.contains('live')", "binding after reload")
         assert s.state()["counters"]["create"] == 0 and s.state()["counters"]["resume"] == 0 and s.state()["counters"]["fork"] == 0
-    s.law("attach-only consent: no create offered; reload and double-click post one attach to the chosen org/id",
+    s.law("attach-only consent auto-attaches a running sandbox with zero creates and persists across reload",
           "mock OAuth+Boat", attach_only)
 
     D = s.browser("reduced")
@@ -1155,38 +1174,28 @@ def ocean(suite):
         s.play(D)
         s.sign_in(D, "grant-reduced", "Tomas")
         D.wait(SIGNED_IN + " && " + visible("#missing"), "missing-consent explanation")
-        assert "can’t show a desktop" in D.js("return document.getElementById('missing').textContent")
-        assert D.js("return document.getElementById('attach').hidden && document.getElementById('create').hidden")
+        assert "Boat" in D.js("return document.getElementById('missing').textContent")
         s.play(D)
         D.wait(SIGNED_IN, "signed in after reload")
         time.sleep(.5)
         assert s.state()["counters"]["create"] == 0
-        assert not [x for x in s.state()["mutations"] if x["path"] in ("/boat/attach", "/boat/create")
-                    and x["status"] != 409 and x["body"].get("org") is None]
-    s.law("reduced consent explains what is missing and offers neither attach nor create", "mock OAuth", reduced)
+    s.law("reduced consent explains what is missing and creates nothing", "mock OAuth", reduced)
 
     E = s.browser("creator")
 
-    def create():
+    def instant_create():
         s.play(E)
         s.sign_in(E, "grant-full", "Odile")
-        E.wait(visible("#create") + " && document.querySelectorAll('#terms li').length === 4", "create terms")
-        terms = E.js("return document.getElementById('terms').textContent")
-        for words in ("bills", "Stops automatically after 1 hour", "Permanently deleted"):
-            assert words in terms, f"create terms lack {words!r}: {terms}"
-        assert s.state()["counters"]["create"] == 0, "create posted before the click"
-        E.js("document.getElementById('create').scrollIntoView()")
-        E.screenshot(s.evidence / "signed-in-create.png")
-        E.double_click("#create-button")
-        E.wait("document.getElementById('phase').classList.contains('live')", "created desktop live")
+        # Zero clicks: auto-connect creates a new desktop and puts it straight onto Odile's sail!
+        E.wait("document.getElementById('phase').classList.contains('live')", "auto-created desktop live")
         assert s.state()["counters"]["create"] == 1, s.state()["counters"]
         first = E.call("GET", "/window")
         E.new_tab(o + PLAY)
-        E.wait("document.getElementById('phase').classList.contains('live') && document.getElementById('create').hidden", "second tab sees the binding")
+        E.wait("document.getElementById('phase').classList.contains('live')", "second tab sees the binding")
         assert s.state()["counters"]["create"] == 1
         E.call("DELETE", "/window")
         E.call("POST", "/window", {"handle": first})
-    s.law("create shows cost, TTL and deletion before one post; a second tab sees the existing binding", "mock Boat", create)
+    s.law("sign-in with no Fleet sandbox auto-creates one desktop straight onto the sail; second tab reuses it", "mock Boat", instant_create)
 
     def consent_loss():
         E.click("#focus-desktop")
@@ -1201,7 +1210,7 @@ def ocean(suite):
         E.keys("a")
         E.double_shift()
         E.wait("!(" + visible(".hv-focus") + ")", "helm")
-        E.wait(f"document.getElementById('live').hidden && {text('#phase-text')}.includes('consent changed')", "controls cleared")
+        E.wait(f"document.getElementById('focus-desktop').hidden && {text('#phase-text')}.includes('Boat access changed')", "controls cleared")
         assert not s.state()["inputs"][mark:], "input sent after consent loss"
     s.law("after consent loss the old controls and texture clear and no input leaves", "mock Boat+media", consent_loss)
 
@@ -1210,7 +1219,7 @@ def ocean(suite):
     def phone_layout():
         s.play(P)
         P.wait(GUEST, "phone guest")
-        problems = P.run("return (function () {" + HUD_CLEAR + "}).call(null, ['#signin-button', '#rename-open', '#desk-toggle', '#status'])")
+        problems = P.run("return (function () {" + HUD_CLEAR + "}).call(null, ['#signin-button', '#rename-open'])")
         assert not problems, problems
         time.sleep(.8)
         P.screenshot(s.evidence / "guest-360.png")
@@ -1219,14 +1228,11 @@ def ocean(suite):
         P.wait("window.__statuses.some(t => t.includes('ahead of you'))", "queue position")
         P.wait(GUEST, "sailing after the queue", 20)
         s.sign_in(P, "grant-full", "Pia")
-        P.wait(visible("#create"), "create on phone")
-        P.tap("#create-button")
         P.wait("document.getElementById('phase').classList.contains('live')", "phone desktop live")
-        problems = P.run("return (function () {" + HUD_CLEAR + "}).call(null, ['#focus-desktop', '#grant-row select', '#disconnect', '#status'])")
+        problems = P.run("return (function () {" + HUD_CLEAR + "}).call(null, ['#focus-desktop', '#disconnect', '.hb-desk-open', '.hb-horn'])")
         assert not problems, problems
         P.js("document.getElementById('deck').scrollTop = 0")
         time.sleep(.8)
-        P.js("document.getElementById('deck').scrollTop = 0")  # the card at rest, as a person first sees it
         P.screenshot(s.evidence / "signed-in-360.png")
         P.tap("#focus-desktop")
         P.wait(visible(".hv-focus"), "phone focus")
@@ -1236,11 +1242,11 @@ def ocean(suite):
         P.screenshot(s.evidence / "focus-360.png")
         P.tap(".hb-return")
         P.wait("!(" + visible(".hv-focus") + ")", "phone helm return")
-    s.law("360px: CTA, queue/status, desk controls, sign-out and helm return reachable and clear of the HUD",
+    s.law("360px: CTA, queue/offline pill, instant Boat controls, sign-out and helm return reachable and clear of HUD",
           "mock HTTP+Room", phone_layout)
 
     def desktop_layout():
-        problems = A.run("return (function () {" + HUD_CLEAR + "}).call(null, ['#focus-desktop', '#disconnect', '#status', '#desk-toggle'])")
+        problems = A.run("return (function () {" + HUD_CLEAR + "}).call(null, ['#focus-desktop', '#disconnect'])")
         assert not problems, problems
         A.click("#focus-desktop")
         A.wait(visible(".hv-focus"), "focus")
@@ -1255,12 +1261,12 @@ def ocean(suite):
         assert P.run("return (await indexedDB.databases()).some(d => d.name === 'hirsel:/ocean/wire:' + arguments[0])", principal)
         P.tap("#disconnect")
         P.wait(GUEST, "guest after disconnect")
-        P.wait("document.getElementById('notice-text').textContent.includes('cleanup pending')", "pending cleanup")
+        P.wait("document.getElementById('notice-text').textContent.includes('cleanup')", "pending cleanup")
         assert not P.run("return (await indexedDB.databases()).some(d => d.name === 'hirsel:/ocean/wire:' + arguments[0])", principal), \
             "signed-out principal's pending SDK store survived"
         mock_set(o, hold_cleanup=False)
         P.run("document.dispatchEvent(new Event('visibilitychange'))")
-        P.wait("document.getElementById('notice-text').textContent.includes('permanently deleted')", "deletion confirmed", 25)
+        P.wait("document.getElementById('notice-text').textContent.includes('deleted')", "deletion confirmed", 25)
         A.click("#disconnect")
         A.wait(GUEST + f" && document.getElementById('captain').textContent === {json.dumps(shared['guest_a'])}", "owner back on the guest ship")
         A.wait("document.getElementById('notice-text').textContent.includes('still running')", "attached sandbox kept")

@@ -41,7 +41,7 @@ self.onmessage = ({ data }) => {
   if (data.chart) {
     chart = data.chart;
     ctx = chart.getContext('2d', SOFT);
-    land = { coast: data.coast, isles: data.isles, moorings: data.moorings, bound: data.bound };
+    land = { coast: data.coast, isles: data.isles, bound: data.bound };
   } else if (data.paint && ctx) {
     const s = data.paint;
     if (chart.width !== s.size) chart.width = chart.height = s.size;

@@ -27,27 +27,11 @@ def open_captain(chrome, origin, name):
         window.openCaptain = () => { ++opens; return HarbourSession.open({name}); };
         window.session = await openCaptain();
         window.image = () => nextFrame();
-        window.helm = (turn, anchored) => session.intent({Steer: {turn, sheet: -1, anchored}});
+        window.helm = (turn, throttle) => session.intent({Steer: {turn, throttle}});
         window.own = f => f.fleet.find(s => s.hull.id === f.ship);
         window.send = (link, sequence, action) => link.room.send({
           ...link.ticket, sequence: BigInt(sequence), tick: 0n, action
         }, link.peer);
-        window.sailToRing = async () => {
-          const ring = {x: -23393, z: 7283};
-          let frame = await image();
-          const start = BigInt(frame.tick);
-          while (true) {
-            const ship = own(frame), h = ship.hull;
-            const dx = ring.x - h.x, dz = ring.z - h.z;
-            if (Math.hypot(dx, dz) <= 3650) break;
-            if (BigInt(frame.tick) - start > 600n) throw Error('challenger never reached ring 3');
-            const course = Math.atan2(dz, dx) * 180 / Math.PI;
-            const delta = (course - h.heading + 540) % 360 - 180;
-            const turn = Math.abs(delta) < 6 ? 0 : Math.sign(delta);
-            frame = ship.helm.anchored || ship.helm.turn !== turn ? await helm(turn, false) : await image();
-          }
-          return own(await helm(0, true));
-        };
         sea.applyFrame(session.snapshot());
         return image();
     """, name)
@@ -72,7 +56,7 @@ def cdp(chrome, command, **params):
 # binding: V8's sampling heap profiler, counting collected objects too, finds no sample
 # whose allocating frame is in either script.
 def replay_allocates_nothing(chrome):
-    steps = chrome.guest("return fleetReplay(200)")
+    steps = chrome.guest("return fleetReplay(2000)")
     assert steps > 0, steps
     cdp(chrome, "HeapProfiler.enable")
     cdp(chrome, "HeapProfiler.startSampling", samplingInterval=64,
@@ -95,13 +79,14 @@ def replay_allocates_nothing(chrome):
 
 
 def run_pair(a, b, origin, config):
-    first = open_captain(a, origin, "north")
-    second = open_captain(b, origin, "south")
+    a.go(origin + "/blank.html")
     motion = a.guest((ROOT / "sim" / "browser-motion.js").read_text())
     print("60 and 120 Hz local prediction and reconciliation:", motion, flush=True)
     laws = a.guest((ROOT / "sim" / "browser-prediction.js").read_text())
     print("Own-ship clock, command lead and replay laws:", laws, flush=True)
     replay_allocates_nothing(a)
+    first = open_captain(a, origin, "north")
+    second = open_captain(b, origin, "south")
     assert first["ship"] != second["ship"]
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"
@@ -120,55 +105,49 @@ def run_pair(a, b, origin, config):
     # A valid credential cannot acknowledge a command under another generation.
     a.guest("""const link = session.link;
         send({...link, ticket:{...link.ticket,generation:link.ticket.generation+1n}}, 1,
-          {tag:'Steer',value:{turn:0,sheet:100,anchored:false}});
+          {tag:'Steer',value:{turn:0,throttle:1}});
         await image();
         if (session.prediction.current.accepted !== '0') throw Error('foreign generation accepted');""")
-    assert a.guest("try { await session.intent({Moor: 3}) } catch (e) { return e.status }") == 422
     assert a.guest("return own(await image()).hull.x") == first["fleet"][0]["hull"]["x"]
 
     # Keep north's per-captain queue busy while south takes the helm. Use the
     # public transport directly for the burst since the UI coalesces local input.
     a.guest("""
         const link = session.link;
-        for (let i = 0; i < 24; i++) send(link, i + 2, {
-          tag: 'Steer', value: {turn: 0, sheet: i, anchored: true}
+        for (let i = 0; i < 24; i++) send(link, i + 1, {
+          tag: 'Steer', value: {turn: 0, throttle: 0}
         });
     """)
     acknowledged = b.guest("""
         await image();
         const initial = session.snapshot().ships.find(s => s.isSelf);
-        const moving = helm(1, false);
+        const moving = helm(1, 1);
         const predicted = session.snapshot(performance.now() + 80).ships.find(s => s.isSelf);
         if (predicted.heading === initial.heading) throw Error('helm was not predicted');
         const frame = await moving;
-        if (own(frame).helm.turn !== 1 || own(frame).hull.heading === 0) throw Error('uncorrected helm');
+        if (own(frame).helm.turn !== 1 || own(frame).helm.throttle !== 1) throw Error('uncorrected helm');
         sea.applyFrame(session.snapshot());
         return [frame.accepted, performance.timeOrigin + performance.now()];
     """)
-    b.guest("await helm(0, true)")
+    b.guest("await helm(0, 0)")
     assert int(acknowledged[0]) == 1
     assert int(a.guest("return (await image()).accepted")) >= 2
     print("Two authenticated browsers predicted and corrected helm under concurrent load.", flush=True)
 
-    held = b.guest("return sailToRing()")
-    assert held["hull"]["speed"] == 0 and held["helm"]["anchored"]
-    moored = b.guest("return session.intent({Moor: 3})")
-    assert next(s for s in moored["fleet"] if s["hull"]["id"] == moored["ship"])["berth"] == 3
-    print("South anchored and moored at ring 3.", flush=True)
-
-    # Sail the challenger inside the same capture circle. Check proximity and
-    # speed before the refusal so a distant or moving ship cannot pass the test.
-    contender = a.guest("""
-        const held = await sailToRing();
-        try { await session.intent({Moor: 3}); throw Error('double berth grant') }
-        catch (e) { if (e.status !== 422) throw e }
-        return [held, await image()];
+    # South sails forward under WASD throttle and coasts back to a stop.
+    moved = b.guest("""
+        const start = own(await image()).hull;
+        await helm(0, 1);
+        await new Promise(r => setTimeout(r, 800));
+        const running = own(await image()).hull;
+        await helm(0, 0);
+        await new Promise(r => setTimeout(r, 2000));
+        const stopped = own(await image()).hull;
+        return { start, running, stopped };
     """)
-    challenger, after_contest = contender
-    assert challenger["hull"]["speed"] == 0
-    assert (challenger["hull"]["x"] + 23393) ** 2 + (challenger["hull"]["z"] - 7283) ** 2 <= 4000 ** 2
-    assert [s["hull"]["id"] for s in after_contest["fleet"] if s["berth"] == 3] == [second["ship"]]
-    print("Two ships in capture range contested ring 3; only south held it.", flush=True)
+    assert moved["running"]["speed"] > 0 and moved["stopped"]["speed"] == 0, moved
+    assert (moved["stopped"]["x"] != moved["start"]["x"] or moved["stopped"]["z"] != moved["start"]["z"]), moved
+    print("South accelerated under forward throttle and coasted to a stop.", flush=True)
 
     drift = a.guest("""
         const before = await image();
@@ -190,7 +169,7 @@ def run_pair(a, b, origin, config):
         const replacement = await image();
         const after = await revoked.promise;
         let stale;
-        try { await old.intent('CastOff'); } catch (e) { stale = e.status; }
+        try { await old.intent({Steer: {turn: 0, throttle: 1}}); } catch (e) { stale = e.status; }
         await old.close();
         const current = await image();
         return [prior, replacement, current, stale, opens, before, after];
@@ -203,7 +182,6 @@ def run_pair(a, b, origin, config):
     assert old["ship"] == replacement["ship"] == current["ship"] and opens == 2
     assert int(replacement["generation"]) > int(old["generation"]) and stale == 409
     assert current["accepted"] == "0" and current["generation"] == replacement["generation"]
-    assert any(s["hull"]["id"] == current["ship"] and s["berth"] == 3 for s in current["fleet"])
     again = b.guest("await session.close(); await session.reconnect(); return image()")
     assert again["ship"] == current["ship"] and int(again["generation"]) > int(current["generation"])
     a.guest("await session.close(); sea.dispose()")
@@ -243,10 +221,8 @@ def check(args):
         with ocean(args.ocean, args.ocean_dir, log, origin, ocean_port):
             recovered = open_captain(south, origin, "south")
             assert recovered["ship"] == last["ship"] and int(recovered["generation"]) > int(last["generation"])
-            assert any(s["hull"]["id"] == last["ship"] and s["berth"] == 3 and
-                       (s["hull"]["x"], s["hull"]["z"]) == (-23393, 7283) for s in recovered["fleet"])
             south.guest("await session.close(); sea.dispose()")
-            print("Disk Place restart recovered the same ship and berth under a fresh generation.", flush=True)
+            print("Disk Place restart recovered the same ship under a fresh generation.", flush=True)
 
 
 if __name__ == "__main__":

@@ -36,11 +36,11 @@ export async function loadPrediction() {
 
 // sailing.step's argument frame in its codec order: seed u64, tick u64, hull, helm, contacts.
 // Every integer is little-endian; a hull is u32 id then i32 x, z, heading, speed; a helm is
-// i32 turn, i32 sheet, bool anchored; a list is a u32 count then its items. The seed and the
-// contacts change only with a snapshot, so they are encoded once per snapshot and each step
-// rewrites the tick, hull and helm. The encoded result, one hull, lands in a buffer kept for
-// it, so a step allocates nothing.
-const hullBytes = 20, prefixBytes = 8 + 8 + hullBytes + 9;
+// i32 turn, i32 throttle; a list is a u32 count then its items. The seed and the contacts
+// change only with a snapshot, so they are encoded once per snapshot and each step rewrites
+// the tick, hull and helm. The encoded result, one hull, lands in a buffer kept for it, so a
+// step allocates nothing.
+const hullBytes = 20, prefixBytes = 8 + 8 + hullBytes + 8;
 
 const newHull = () => ({ id: 0, x: 0, z: 0, heading: 0, speed: 0 });
 
@@ -91,8 +91,7 @@ class StepFrame {
     view.setUint32(12, Math.floor(tick / 4294967296), true);
     this.hull(16, hull);
     view.setInt32(36, helm.turn, true);
-    view.setInt32(40, helm.sheet, true);
-    view.setUint8(44, helm.anchored ? 1 : 0);
+    view.setInt32(40, helm.throttle, true);
     const n = this.rawInto.sailing.step(this.result, this.frame, limits);
     if (n !== hullBytes) throw new Error('Sailing step returned ' + (typeof n === 'number' ? n + ' bytes' : n.tag));
     const out = this.out;
@@ -178,7 +177,7 @@ class Clock {
   }
 }
 
-const pose = () => ({ x: 0, z: 0, heading: 0, vx: 0, vz: 0, yaw: 0, tick: 0, helm: null });
+const pose = () => ({ x: 0, z: 0, heading: 0, speed: 0, vx: 0, vz: 0, yaw: 0, tick: 0, helm: null });
 
 // Hull velocity in model units per tick, as sailing.step integrates it.
 const velocityX = hull => hull.speed * Math.cos(hull.heading * radians) / 30;
@@ -208,8 +207,6 @@ export class Prediction {
     this.steps = [];
     this.count = 0;
     this.helms = [];
-    // A berthed ship's helm, anchored, by the helm it came from.
-    this.anchoredHelms = new Map();
     // The newest image has not reached the steps yet; it arrived at `arrived`.
     this.fresh = false;
     this.arrived = 0;
@@ -251,8 +248,6 @@ export class Prediction {
     this.base = this.tickNumber;
     copyHull(this.steps[0] ??= newHull(), this.self.hull);
     this.count = 1;
-    this.helms.length = 0;
-    this.anchoredHelms.clear();
     this.fresh = false;
     this.stale = null;
   }
@@ -307,7 +302,6 @@ export class Prediction {
   replayFrom(tick) {
     const keep = Math.max(0, Number(tick) - this.base);
     if (this.count > keep + 1) this.count = keep + 1;
-    if (this.helms.length > keep) this.helms.length = keep;
   }
 
   // The world tick a command stamped now aims at: the tick the own ship is drawn in, or
@@ -353,19 +347,7 @@ export class Prediction {
         break;
       }
     }
-    let helm = input?.helm ?? this.self.helm;
-    const following = this.self.following;
-    if (!input && following) {
-      const leader = this.current.fleet.find(ship => ship.hull.id === following.leader);
-      if (leader) {
-        const slot = value(this.compute.sailing.slot(leader.hull, following.shape, following.index, limits));
-        helm = value(this.compute.sailing.steer_to(pose, slot, helm.sheet, limits));
-      }
-    }
-    if (this.self.berth == null) return helm;
-    let anchored = this.anchoredHelms.get(helm);
-    if (!anchored) this.anchoredHelms.set(helm, anchored = { ...helm, anchored: true });
-    return anchored;
+    return input?.helm ?? this.self.helm;
   }
 
   // The predicted pose at the clock's time.
@@ -383,6 +365,7 @@ export class Prediction {
     out.x = a.x + (b.x - a.x) * fraction;
     out.z = a.z + (b.z - a.z) * fraction;
     out.heading = a.heading + turn * fraction;
+    out.speed = a.speed + (b.speed - a.speed) * fraction;
     out.vx = (b.x - a.x) * rate;
     out.vz = (b.z - a.z) * rate;
     out.yaw = turn * rate;
@@ -392,9 +375,8 @@ export class Prediction {
     if (n > replayLimit + historyTicks) {
       const cut = n - historyTicks;
       for (let i = cut; i < this.count; i++) copyHull(steps[i - cut], steps[i]);
+      helms.copyWithin(0, cut, this.count - 1);
       this.count -= cut;
-      helms.copyWithin(0, cut);
-      helms.length -= cut;
       this.base += cut;
     }
     return out;
@@ -473,16 +455,14 @@ export class Prediction {
       const ticks = dry ? clamp(media - tick, 0, extrapolateMs / tickMs) : 0;
       x = hull.x + velocityX(hull) * ticks;
       z = hull.z + velocityZ(hull) * ticks;
-      heading = hull.heading;
-      if (!ship.helm.anchored) heading += clamp(ship.helm.turn, -1, 1) * (hull.speed < 1500 ? 1 : 2) * ticks;
+      heading = hull.heading + clamp(ship.helm.turn, -1, 1) * 3 * ticks;
     }
     let decay = track.offsetAt ? Math.exp(-(at - track.offsetAt) / rejoinMs) : 0;
     if (track.dry && track.dry !== dry) {
       // The course this ship was extrapolated on, evaluated now, against where it really is.
       const ship = track.dry, hull = ship.hull;
       const ticks = clamp(media - track.dryTick, 0, extrapolateMs / tickMs);
-      let was = hull.heading;
-      if (!ship.helm.anchored) was += clamp(ship.helm.turn, -1, 1) * (hull.speed < 1500 ? 1 : 2) * ticks;
+      const was = hull.heading + clamp(ship.helm.turn, -1, 1) * 3 * ticks;
       track.ox = hull.x + velocityX(hull) * ticks - x + track.ox * decay;
       track.oz = hull.z + velocityZ(hull) * ticks - z + track.oz * decay;
       track.oh = turnBetween(heading, was) + track.oh * decay;
@@ -520,7 +500,7 @@ export class Prediction {
       const id = ship.hull.id, mine = id === frame.ship;
       let target = reuse ? this.ships.get(id) : undefined;
       if (!target) {
-        target = { id, x: 0, z: 0, heading: 0, trim: 0, heel: 0, anchored: false, moored: false,
+        target = { id, x: 0, z: 0, heading: 0, trim: 0, heel: 0, speed: 0, throttle: 0, turn: 0,
           isSelf: false, isAgent: false, owner: null };
         if (reuse) this.ships.set(id, target);
       }
@@ -531,9 +511,10 @@ export class Prediction {
       target.x = pose.x / 1000;
       target.z = -pose.z / 1000;
       target.heading = (90 + pose.heading) * radians;
-      target.trim = controls.sheet < 0 ? Math.abs(turnBetween(pose.heading, wind.from)) / 180 : controls.sheet / 100;
-      target.anchored = controls.anchored;
-      target.moored = ship.berth != null;
+      target.trim = Math.abs(turnBetween(pose.heading, wind.from)) / 180;
+      target.speed = mine ? own.speed : ship.hull.speed;
+      target.throttle = controls.throttle;
+      target.turn = controls.turn;
       target.isSelf = mine;
       target.isAgent = captain.agent;
       target.owner = captain.name;

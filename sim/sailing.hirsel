@@ -8,10 +8,12 @@ pub type Hull: codec + send {
     speed: i32,
 }
 
+// Pure WASD / Arrow arcade helm:
+//   turn:     -1 (right/starboard), 0 (straight), +1 (left/port)
+//   throttle: -1 (brake/reverse),   0 (coast),    +1 (forward)
 pub type Helm: codec + send {
     turn: i32,
-    sheet: i32,
-    anchored: bool,
+    throttle: i32,
 }
 
 pub type Wind: codec + send {
@@ -24,7 +26,11 @@ pub type Point: codec + send {
     z: i32,
 }
 
-pub type Formation: codec + send = Line | Vee | Grid
+const MAX_SPEED: i32 = 9000
+
+const MAX_REVERSE: i32 = -3000
+
+const TURN_DEG: i32 = 3
 
 fn clamp(value: i32, low: i32, high: i32) -> i32 {
     if value < low {
@@ -59,6 +65,7 @@ fn gust(seed: u64, period: u64) -> Wind {
         std.rand.below(mut rng, 151)))
 }
 
+// Ambient breeze for waves, clouds and sail billow; never stalls or slows any ship.
 pub fn weather(seed: u64, tick: u64) -> Wind {
     let period = tick / 150
     let phase: i32 = int.narrow(tick % 150)
@@ -67,25 +74,6 @@ pub fn weather(seed: u64, tick: u64) -> Wind {
     let bearing: i32 = int.narrow(seed % 360)
     Wind(from: degrees(bearing + a.from - 20 + (b.from - a.from) * phase / 150),
         strength: a.strength + (b.strength - a.strength) * phase / 150)
-}
-
-fn drive(heading: i32, sheet: i32, wind: Wind) -> i32 {
-    let angle = int.abs(degrees(heading - wind.from + 180) - 180)
-    let polar: i32 = if angle <= 25 {
-        0
-    } else if angle <= 110 {
-        (angle - 25) * 8500 / 85
-    } else {
-        8500 - (angle - 110) * 3000 / 70
-    }
-    let trim: i32 = if sheet == -1 {
-        850
-    } else {
-        1000 - clamp(int.abs(sheet - angle * 100 / 180) * 5, 0, 500)
-    }
-    // Paddling sets the floor. Auto-trim reaches 85% of a manual broad reach.
-    let target = (1500 + polar) * trim / 1000 * wind.strength / 1000
-    clamp(target, 1500, 10000)
 }
 
 fn within(x: i32, z: i32, radius: i32) -> bool {
@@ -99,7 +87,7 @@ fn within(x: i32, z: i32, radius: i32) -> bool {
 }
 
 // The chart is the square within EDGE of the lighthouse on both axes. Its edge is not land: it
-// turns a ship (`edge_turn`) and no hull crosses it.
+// turns a moving ship (`edge_turn`) and no hull crosses it.
 const EDGE: i32 = 500000
 
 const MARGIN: i32 = 100000
@@ -133,28 +121,10 @@ pub fn open_water(at: Point, heading: i32, run: i32, beam: i32) -> bool {
     true
 }
 
-// The four rings sit outside the lighthouse's hull exclusion circle.
-pub fn mooring(ring: u32) -> Option[Point] {
-    match ring {
-        0 => Some(Point(x: -1676, z: -24443)),
-        1 => Some(Point(x: -15211, z: -19206)),
-        2 => Some(Point(x: -23409, z: -7230)),
-        3 => Some(Point(x: -23393, z: 7283)),
-        _ => None,
-    }
-}
-
-pub fn can_moor(hull: Hull, ring: u32) -> bool {
-    let Some(point) = mooring(ring) else {
-        return false
-    }
-    hull.speed <= 2000 && within(hull.x - point.x, hull.z - point.z, 4000)
-}
-
 // The eighths of a degree a tick the chart's edge turns `hull` by, 0 when it does not. Inside
 // MARGIN of the edge the bow is pushed the shorter way round from it, by one eighth at the
-// margin growing to three degrees at the edge (more than a helm hard over), until it points
-// some 15 degrees inward, so a ship left alone curves along the edge and sails back in.
+// margin growing to four degrees at the edge (more than a helm hard over), until it points
+// some 15 degrees inward, so a sailing ship curves along the edge and sails back in.
 pub fn edge_turn(hull: Hull) -> i32 {
     let ox = beyond(hull.x)
     let oz = beyond(hull.z)
@@ -172,7 +142,7 @@ pub fn edge_turn(hull: Hull) -> i32 {
     } else {
         int.abs(oz)
     }
-    let rate = 1 + depth * 23 / MARGIN
+    let rate = 1 + depth * 31 / MARGIN
     if ux * oz - uz * ox > 0 {
         -rate
     } else {
@@ -186,16 +156,36 @@ fn beyond(v: i32) -> i32 {
 }
 
 pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]) -> Hull {
-    if helm.anchored {
-        return Hull(id: hull.id, x: hull.x, z: hull.z, heading: hull.heading, speed: 0)
-    }
-    let turn: i32 = clamp(helm.turn, -1, 1) * (if hull.speed < 1500 {
-        1
+    let _ = seed
+    let turn: i32 = clamp(helm.turn, -1, 1) * TURN_DEG
+    let throttle = clamp(helm.throttle, -1, 1)
+    let speed: i32 = if throttle > 0 {
+        let accel: i32 = if hull.speed < 0 {
+            450
+        } else {
+            300
+        }
+        clamp(hull.speed + accel, MAX_REVERSE, MAX_SPEED)
+    } else if throttle < 0 {
+        let decel: i32 = if hull.speed > 0 {
+            450
+        } else {
+            150
+        }
+        clamp(hull.speed - decel, MAX_REVERSE, MAX_SPEED)
+    } else if hull.speed > 0 {
+        clamp(hull.speed - 180, 0, MAX_SPEED)
+    } else if hull.speed < 0 {
+        clamp(hull.speed + 180, MAX_REVERSE, 0)
     } else {
-        2
-    })
-    // Eighths of a degree are paid out over the eight ticks of a tick's phase.
-    let push = edge_turn(hull)
+        0
+    }
+    // Eighths of a degree are paid out over the eight ticks of a tick's phase when moving forward.
+    let push = if speed > 0 {
+        edge_turn(hull)
+    } else {
+        0
+    }
     let phase: i32 = int.narrow(tick % 8)
     let eighths = int.abs(push)
     let nudge = eighths * (phase + 1) / 8 - eighths * phase / 8
@@ -204,8 +194,6 @@ pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]
     } else {
         nudge
     }))
-    let target = drive(heading, helm.sheet, weather(seed, tick))
-    let speed = hull.speed + clamp(target - hull.speed, -200, 100)
     let x = clamp(hull.x + speed * sine(heading + 90) / 30000, 1 - EDGE, EDGE - 1)
     let z = clamp(hull.z + speed * sine(heading) / 30000, 1 - EDGE, EDGE - 1)
     if land(x, z) {
@@ -248,39 +236,4 @@ pub fn step(seed: u64, tick: u64, hull: Hull, helm: Helm, neighbours: List[Hull]
         return Hull(id: hull.id, x: px, z: pz, heading: heading, speed: speed)
     }
     Hull(id: hull.id, x: x, z: z, heading: heading, speed: speed)
-}
-
-// Slots start at zero. A follower turns its helm toward its assigned offset.
-pub fn slot(leader: Hull, formation: Formation, index: u16) -> Point {
-    let n: i32 = int.widen(index)
-    let (back, side): (i32, i32) = match formation {
-        Line => ((n + 1) * 12000, 0),
-        Vee => ((n / 2 + 1) * 10000, (1 - 2 * (n % 2)) * (n / 2 + 1) * 9000),
-        Grid => ((n / 3 + 1) * 12000, (n % 3 - 1) * 12000),
-    }
-    let c = sine(leader.heading + 90)
-    let s = sine(leader.heading)
-    let bx: i64 = int.widen(back)
-    let sy: i64 = int.widen(side)
-    let cs: i64 = int.widen(c)
-    let sn: i64 = int.widen(s)
-    Point(x: leader.x - int.narrow((bx * cs + sy * sn) / 1000), z: leader.z + int.narrow((sy * cs -
-        bx * sn) / 1000))
-}
-
-pub fn steer_to(hull: Hull, target: Point, sheet: i32) -> Helm {
-    let dx: i64 = int.widen(target.x - hull.x)
-    let dz: i64 = int.widen(target.z - hull.z)
-    let c: i64 = int.widen(sine(hull.heading + 90))
-    let s: i64 = int.widen(sine(hull.heading))
-    let cross = c * dz - s * dx
-    let dot = c * dx + s * dz
-    let turn: i32 = if dot > 0 && int.abs(cross) < dot / 50 {
-        0
-    } else if cross < 0 {
-        -1
-    } else {
-        1
-    }
-    Helm(turn: turn, sheet: sheet, anchored: within(target.x - hull.x, target.z - hull.z, 2500))
 }

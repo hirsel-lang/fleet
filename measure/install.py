@@ -1,13 +1,11 @@
-"""Provision private measurements when the harbour starts."""
+"""Provision harbour keys and tokens when the harbour starts."""
 import argparse
 import os
-import json
 from pathlib import Path
 import secrets
 import stat
 import subprocess
 import tempfile
-
 
 
 def write_private(path, value, owner):
@@ -48,14 +46,10 @@ def provision(config, owner=None, *, root=Path(".")):
         write_private(config / (name + ".token"), secrets.token_bytes(32), owner)
 
     private = root / 'ocean-volume/harbour-private'
+    private.mkdir(mode=0o700, exist_ok=True)
+    if owner is not None:
+        os.chown(private, owner.pw_uid, owner.pw_gid)
 
-    results = private / 'receiver-results'
-    for directory in (private, results):
-        directory.mkdir(mode=0o700, exist_ok=True)
-        if owner is not None:
-            os.chown(directory, owner.pw_uid, owner.pw_gid)
-
-    persistent_file(private / "measure.key", lambda: secrets.token_bytes(32), owner, size=32)
     # Keep existing ciphertext readable while moving the key outside the gateway's Dir grant.
     wrapping = private.parent / "boat-wrap.key"
     previous_wrapping = private / "boat-wrap.key"
@@ -70,23 +64,7 @@ def provision(config, owner=None, *, root=Path(".")):
     if len(public) != 44 or public[:12] != bytes.fromhex("302a300506032b6570032100"):
         raise ValueError("Invalid Ed25519 public key")
     write_private(config / "place.pub", public[12:], owner)
-
-    references = json.loads(os.environ.get('FLEET_REFERENCE_CAPTAINS', '["Sam"]'))
-    if not isinstance(references, list) or not all(isinstance(n, str) and 1 <= len(n) <= 24 for n in references):
-        raise ValueError('FLEET_REFERENCE_CAPTAINS must be a JSON array of captain names')
-    sources = json.loads(os.environ.get("FLEET_MEASURE_SOURCES", "[]"))
-    if (not isinstance(sources, list) or len(sources) not in (0, 8)
-            or any(type(ship) is not int or not 0 < ship < 2**32 for ship in sources)
-            or len(set(sources)) != len(sources)):
-        raise ValueError("FLEET_MEASURE_SOURCES must name eight distinct ship IDs")
-    files = {"measure-references.json": json.dumps(references).encode(),
-             "measure-sources.json": json.dumps(sources).encode()}
-    for name in ('measure.js', 'measure.html'):
-        files[name] = Path(__file__).with_name(name).read_bytes()
-    files['gateway.token'] = (config / 'gateway.token').read_bytes()
-    for name, data in files.items():
-        # The native processes start after provisioning.
-        write_private(private / name, data, owner)
+    write_private(private / 'gateway.token', (config / 'gateway.token').read_bytes(), owner)
 
 
 if __name__ == "__main__":

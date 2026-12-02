@@ -1,34 +1,25 @@
-// Helm input (keyboard, gamepad, hotbar), camera drag, and the focus-mode sail view.
+// Helm input (WASD / Arrows, gamepad, touch pad), camera drag, and the focus-mode sail view.
 // Everything leaves as intents through `emit`; nothing here talks to the network.
 import { createHotbar } from './hotbar.js';
 import { icon } from './icons.js';
 
-// One table for every key the helm owns. The hotbar's slots (in order, also on 1–9), the
-// Settings key list and the canvas label all read it. `helm` slots do nothing at anchor or moored;
-// `group` places a slot in the hotbar (paired steer and trim, the main action, the quiet tools).
 export const BINDINGS = [
-  { id: 'port', label: 'Port', group: 'steer', codes: ['KeyA', 'ArrowLeft'], does: 'Steer to port', slot: true, hold: true, helm: true },
-  { id: 'stbd', label: 'Stbd', group: 'steer', codes: ['KeyD', 'ArrowRight'], does: 'Steer to starboard', slot: true, hold: true, helm: true },
-  { id: 'ease', label: 'Ease', group: 'trim', codes: ['KeyS', 'ArrowDown'], does: 'Ease the sail (double tap: auto trim)', slot: true, hold: true, helm: true },
-  { id: 'haul', label: 'Haul', group: 'trim', codes: ['KeyW', 'ArrowUp'], does: 'Haul in the sail (double tap: auto trim)', slot: true, hold: true, helm: true },
-  { id: 'anchor', label: 'Anchor', group: 'main', codes: ['Space'], does: 'Drop or weigh anchor', slot: true },
-  { id: 'moor', label: 'Moor', group: 'tool', codes: ['KeyF'], does: 'Moor at a lighthouse ring, or cast off', slot: true },
-  { id: 'desk', label: 'Desk', group: 'tool', codes: ['Enter', 'NumpadEnter'], does: 'Open your desktop', slot: true },
-  { id: 'glass', label: 'Spyglass', group: 'tool', codes: ['KeyZ'], does: 'Spyglass', slot: true },
-  { id: 'horn', label: 'Horn', group: 'tool', codes: ['KeyH'], does: 'Sound the horn', slot: true },
-  { id: 'slots', text: '1 – 9', codes: [], does: 'The hotbar slots in order' },
-  { id: 'return', text: '⇧ ⇧ / hold Esc', codes: [], does: 'Back to the ship from a desktop' },
-  { id: 'mute', codes: ['KeyM'], does: 'Mute' },
-  { id: 'map', codes: ['KeyN'], does: 'Minimap' },
+  { id: 'forward', label: 'Forward', codes: ['KeyW', 'ArrowUp'], does: 'Sail forward', hold: true },
+  { id: 'back', label: 'Reverse', codes: ['KeyS', 'ArrowDown'], does: 'Slow down or reverse', hold: true },
+  { id: 'left', label: 'Left', codes: ['KeyA', 'ArrowLeft'], does: 'Turn left', hold: true },
+  { id: 'right', label: 'Right', codes: ['KeyD', 'ArrowRight'], does: 'Turn right', hold: true },
+  { id: 'desk', label: 'Desktop', codes: ['Enter', 'NumpadEnter'], does: 'Open your desktop' },
+  { id: 'horn', label: 'Horn', codes: ['KeyH'], does: 'Sound the horn' },
+  { id: 'return', text: '⇧ ⇧ / hold Esc', codes: [], does: 'Back to sea from a desktop' },
+  { id: 'mute', codes: ['KeyM'], does: 'Mute sound' },
+  { id: 'map', codes: ['KeyN'], does: 'Toggle minimap' },
   { id: 'settings', codes: ['Escape'], does: 'Settings' },
 ];
-const SLOTS = BINDINGS.filter((b) => b.slot);
 const SPECIAL = {
   ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', Space: 'Space', Enter: 'Enter', Escape: 'Esc',
   ShiftLeft: '⇧', ShiftRight: '⇧', Tab: 'Tab',
 };
 let layout = null;
-// The key this keyboard layout prints for a physical code, else the code's own letter.
 export function keyLabel(code) {
   if (SPECIAL[code]) return SPECIAL[code];
   const printed = layout?.get(code);
@@ -38,8 +29,7 @@ export function keyLabel(code) {
 export function keyHint(b) {
   return b.text ?? b.codes.filter((c) => !c.startsWith('Numpad')).map(keyLabel).join(' ');
 }
-// Codes the helm answers to: the bindings plus the slot digits.
-export const HELM_CODES = new Set([...BINDINGS.flatMap((b) => b.codes), ...SLOTS.map((_, i) => `Digit${i + 1}`)]);
+export const HELM_CODES = new Set([...BINDINGS.flatMap((b) => b.codes), 'KeyZ']);
 
 const MODS = [
   ['Ctrl', 'ControlLeft'],
@@ -52,7 +42,6 @@ const PALETTE_KEYS = [
   ['↓', 'ArrowDown', 'ArrowDown'], ['→', 'ArrowRight', 'ArrowRight'],
 ];
 const isModCode = (c) => /^(Control|Alt|Shift|Meta)(Left|Right)$/.test(c);
-// Characters an on-screen keyboard inserts, as [code, shifted].
 const SHIFTED = '!@#$%^&*()';
 const PUNCT = { '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon',
   "'": 'Quote', '`': 'Backquote', ',': 'Comma', '.': 'Period', '/': 'Slash', ' ': 'Space', '\n': 'Enter' };
@@ -84,7 +73,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   const hud = el('div', { class: 'hv-root' });
   const note = el('div', { class: 'hv-note', role: 'status', hidden: '' });
 
-  // Focus view: the desktop screen; its controls live in the hotbar's desktop row.
+  // Focus view: the desktop screen; its controls live in the bottom bar's desktop row.
   const screen = el('canvas', { class: 'hv-screen', tabindex: '0', role: 'application' });
   const empty = el('div', { class: 'hv-empty', hidden: '' });
   const stage = el('div', { class: 'hv-stage' }, [screen, empty]);
@@ -94,11 +83,11 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   root.append(style, hud);
   const sctx = screen.getContext('2d', { alpha: false });
 
-  const hotbar = createHotbar({ root: hud, bindings: SLOTS, hint: keyHint, press: (id, down, how) => slotPress(id, down, how) });
+  const hotbar = createHotbar({ root: hud, press: (id, down, how) => slotPress(id, down, how) });
 
-  // Desktop row: Return to ship │ sticky modifiers │ key palette │ on-screen keyboard │ input.
+  // Desktop row: Back to sea │ sticky modifiers │ key palette │ on-screen keyboard │ input chip.
   const returnBtn = el('button', { class: 'hv-btn hb-return', type: 'button' },
-    [icon('wheel'), el('span', { text: 'Return to ship' }), el('kbd', { text: '⇧⇧ / hold Esc' })]);
+    [icon('wheel'), el('span', { text: 'Back to sea' }), el('kbd', { text: '⇧⇧ / hold Esc' })]);
   const modBtns = new Map();
   const modGroup = el('span', { class: 'hb-group', role: 'group', 'aria-label': 'Sticky modifiers' });
   for (const [label, code] of MODS) {
@@ -113,33 +102,28 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     palBtns.push([b, code, key]);
     palGroup.append(b);
   }
-  const typeBtn = el('button', { class: 'hv-btn hv-key', type: 'button', 'aria-label': 'Open the on-screen keyboard', title: 'Keyboard' }, [icon('keyboard')]);
+  const typeBtn = el('button', { class: 'hv-btn hv-key', type: 'button', 'aria-label': 'Open keyboard', title: 'Keyboard' }, [icon('keyboard')]);
   const typer = el('textarea', { class: 'hb-type', 'aria-label': 'Type into the desktop', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
-  // The page puts who holds the desktop's input, and the owner's grant/take-back buttons, here.
   const extra = el('span', { class: 'hv-extra' });
   const sep = () => el('span', { class: 'hb-sep', 'aria-hidden': 'true' });
   hotbar.deskRow.append(returnBtn, sep(), modGroup, sep(), palGroup, sep(), typeBtn, typer, sep(), extra);
-  // The focus view and the Settings popover keep clear of the bar at whatever height it wraps to.
+
   const sized = new ResizeObserver(() => root.style.setProperty('--hb-h', `${hotbar.el.offsetHeight}px`));
   sized.observe(hotbar.el);
 
   function labelCanvas() {
-    canvas.setAttribute('aria-label', `The ocean. ${SLOTS.map((b) => `${keyHint(b)}: ${b.does}`).join('. ')}. ` +
-      'Click the sea to set a course.');
+    canvas.setAttribute('aria-label', 'The ocean. Use WASD or arrow keys to sail, Enter to open your desktop, or drag to look around.');
   }
   labelCanvas();
-  navigator.keyboard?.getLayoutMap?.().then((m) => { layout = m; hotbar.relabel(); labelCanvas(); }, () => {});
+  navigator.keyboard?.getLayoutMap?.().then((m) => { layout = m; labelCanvas(); }, () => {});
 
   // ---- helm state ----
-  // Held helm inputs by source (a key code, or a pointer or click on a slot) → binding id.
   const held = new Map();
-  let steer = 0, trimRate = 0;
+  let steer = 0, throttle = 0;
   let spyglass = false;
   let orbitYaw = 0, orbitPitch = 0;
   let noteTimer = 0;
-  // The page's helm state: { anchored, moored, canMoor, sheet, course, desk: { ok, reason }, waypoint }.
   let ship = {};
-  const lastTap = {};
   const say = (msg) => {
     note.textContent = msg;
     note.hidden = false;
@@ -149,31 +133,20 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
 
   function helmFromHeld() {
     const on = new Set(held.values());
-    const s = (on.has('stbd') ? 1 : 0) - (on.has('port') ? 1 : 0);
-    const t = (on.has('ease') ? 1 : 0) - (on.has('haul') ? 1 : 0);
-    for (const id of ['port', 'stbd', 'ease', 'haul']) hotbar.mark(id, 'held', on.has(id));
-    if (s !== steer) { steer = s; emit({ kind: 'helm', steer: s }); }
-    if (t !== trimRate) { trimRate = t; emit({ kind: 'trim', rate: t }); }
+    const s = (on.has('right') ? 1 : 0) - (on.has('left') ? 1 : 0);
+    const t = (on.has('forward') ? 1 : 0) - (on.has('back') ? 1 : 0);
+    for (const id of ['left', 'right', 'forward', 'back']) hotbar.mark(id, 'held', on.has(id));
+    if (s !== steer || t !== throttle) {
+      steer = s;
+      throttle = t;
+      emit({ kind: 'helm', steer: s, throttle: t });
+    }
   }
   function releaseHelm() {
     held.clear();
     helmFromHeld();
   }
-  const blockedBy = () => (ship.moored ? 'Cast off first' : ship.anchored ? 'Weigh anchor first' : '');
-  function refuse(msg) {
-    const moor = hotbar.el.querySelector('[data-slot="moor"]');
-    hotbar.shake(ship.moored && moor?.offsetParent ? 'moor' : 'anchor');
-    hotbar.toast(msg);
-  }
   function holdDown(source, id) {
-    const blocked = blockedBy();
-    if (blocked) { refuse(blocked); return; }
-    if (id === 'ease' || id === 'haul') {
-      const now = performance.now();
-      const double = now - (lastTap[id] ?? -1e9) < 320;
-      lastTap[id] = double ? -1e9 : now;
-      if (double) { emit({ kind: 'trim-auto' }); return; }
-    }
     held.set(source, id);
     helmFromHeld();
   }
@@ -181,32 +154,24 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     if (held.delete(source)) helmFromHeld();
   }
 
-  // One action, from a key, a slot, the overflow menu or the gamepad.
   function act(id, how) {
     switch (id) {
-      case 'anchor':
-        if (ship.moored) { refuse('Cast off first'); return; }
-        emit({ kind: 'anchor' });
-        return;
-      case 'moor':
-        if (ship.moored) emit({ kind: 'cast-off' });
-        else if (!ship.canMoor) { hotbar.shake('moor'); hotbar.toast('Reach a free lighthouse ring'); }
-        else emit({ kind: 'moor' });
-        return;
       case 'desk': {
         if (ship.desk && !ship.desk.ok) { hotbar.toast(ship.desk.reason); return; }
         const self = view.self();
         if (self) view.enterFocus(self.id, how === 'key' ? 'enter' : 'hotbar');
         return;
       }
-      case 'glass': setSpyglass(!spyglass); return;
       case 'horn': if (how !== 'key') horn?.(); return;
       case 'course-cancel': emit({ kind: 'course-cancel' }); return;
     }
   }
   function slotPress(id, down, how) {
-    const b = SLOTS.find((s) => s.id === id);
-    if (b?.hold) { if (down) holdDown(`${how}:${id}`, id); else holdUp(`${how}:${id}`); return; }
+    if (id === 'left' || id === 'right' || id === 'forward' || id === 'back') {
+      if (down) holdDown(`${how}:${id}`, id);
+      else holdUp(`${how}:${id}`);
+      return;
+    }
     if (down) act(id, how);
   }
 
@@ -217,7 +182,6 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   let stickyCarry = null;
   let lastShift = -1e9;
   let escTimer = 0;
-  // Seeing a desktop grants no input: keys and pointer leave only while the page allows it.
   let canType = false;
 
   function setLatched(code, on) {
@@ -274,7 +238,6 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     hotbar.setMode('helm');
   }
 
-  // Each frame: copy the live source at native resolution into the focus screen.
   function drawFocus(info) {
     if (focusId == null || !info) return;
     const access = info.access || {};
@@ -291,7 +254,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     screen.style.height = `${Math.round(h * s)}px`;
     screen.classList.toggle('pixel', s >= 2);
     screen.setAttribute('aria-label', `Desktop of ${info.isSelf ? 'your ship' : info.owner}. ${canType ?
-      'Keys and pointer go to the desktop.' : 'View only: you do not hold its input.'} Press Shift twice or hold Escape to return to the ship.`);
+      'Keys and pointer go to the desktop.' : 'View only.'} Press Shift twice or hold Escape to go back to sea.`);
     if (src && info.ready) {
       empty.hidden = true;
       sctx.drawImage(src, 0, 0, w, h);
@@ -299,45 +262,45 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
       sctx.fillStyle = '#0E1630';
       sctx.fillRect(0, 0, w, h);
       empty.hidden = false;
-      empty.textContent = src ? 'Waiting for the first frame…' : (access.empty || 'No desktop on this sail. It is flying its pennant.');
+      empty.textContent = src ? 'Waiting for the first frame…' : (access.empty || 'No desktop on this sail.');
     }
     stage.classList.toggle('stale', !!info.stale);
     hotbar.desk({
-      who: info.isSelf ? 'Your desktop' : `Desktop of ${info.owner}`,
-      live: info.stale ? `Stale frame · ${Math.round(info.ageMs / 1000)} s old` : src ? 'Live' : 'No desktop',
+      who: info.isSelf ? 'Your desktop' : `${info.owner}’s desktop`,
+      live: info.stale ? `Paused · ${Math.round(info.ageMs / 1000)} s` : src ? 'Live' : 'No desktop',
       stale: !!info.stale,
     });
   }
 
   // ---- keyboard ----
   const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
-  const slotOf = new Map();
-  for (const b of SLOTS) for (const c of b.codes) slotOf.set(c, b);
-  SLOTS.forEach((b, i) => slotOf.set(`Digit${i + 1}`, b));
+  const bindingOf = new Map();
+  for (const b of BINDINGS) for (const c of b.codes) bindingOf.set(c, b);
   function stop(e) { e.preventDefault(); e.stopImmediatePropagation(); }
 
   function onWinKeyDown(e) {
     if (e.target === screen || e.target === typer || editable(e.target)) return;
-    // With Ctrl or Cmd down the browser or OS owns the key; on macOS no keyup ever arrives.
     if (e.ctrlKey || e.metaKey) return;
     const c = e.code;
     if (focusId != null) {
       if (c === 'Escape' && !e.repeat) { stop(e); view.exitFocus('esc'); }
       return;
     }
-    // Esc closes the spyglass or the overflow menu and goes no further (Settings also listens).
     if (c === 'Escape') {
       if (spyglass) { stop(e); setSpyglass(false); }
-      else if (hotbar.closeMenu()) stop(e);
       return;
     }
-    const b = slotOf.get(c);
+    if (c === 'KeyZ' && !e.repeat && !view.entering()) {
+      e.preventDefault();
+      setSpyglass(!spyglass);
+      return;
+    }
+    const b = bindingOf.get(c);
     if (!b) return;
-    // Enter and Space on a focused button or summary operate that control.
-    if ((c === 'Enter' || c === 'NumpadEnter' || c === 'Space') && e.target?.closest?.('button, summary')) return;
+    if ((c === 'Enter' || c === 'NumpadEnter') && e.target?.closest?.('button, summary')) return;
+    if (b.id === 'mute' || b.id === 'map' || b.id === 'settings') return;
     e.preventDefault();
     if (b.hold) {
-      // No helm during the camera's move into a desktop: the keyup would land after the focus.
       if (view.entering() || held.has(c)) return;
       if (e.repeat) return;
       holdDown(c, b.id);
@@ -350,25 +313,21 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   }
   function setSpyglass(on) {
     spyglass = on;
-    hotbar.mark('glass', 'on', on);
     if (!on) emit({ kind: 'spyglass', shipId: null });
   }
 
   function onScreenKeyDown(e) {
-    if (!e.code) return; // an on-screen keyboard: the input event carries the text
+    if (!e.code) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.repeat) return;
     if (e.code === 'Escape') {
-      // View only: Esc returns at once. With input: a short press goes to the desktop, holding
-      // it for 600 ms returns to the ship.
       if (!canType) { view.exitFocus('esc'); return; }
       clearTimeout(escTimer);
       escTimer = setTimeout(() => { escTimer = 0; view.exitFocus('hold-esc'); }, 600);
       return;
     }
     if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-      // Time the gesture by when the keys were pressed, not when this busy page got to them.
       const now = e.timeStamp;
       if (now - lastShift < 380) {
         lastShift = -1e9;
@@ -403,7 +362,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     typer.value = '';
   }
 
-  // ---- focus screen pointer → normalized tablet coordinates ----
+  // ---- focus screen pointer ----
   function screenPointer(type) {
     return (e) => {
       if (focusId == null || !canType) return;
@@ -443,7 +402,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   returnBtn.addEventListener('click', () => view.exitFocus('hotbar'));
   focusBox.addEventListener('pointerdown', (e) => { if (e.target === focusBox) view.exitFocus('sea'); });
 
-  // ---- canvas: drag to look around, tap for course or to open a sail ----
+  // ---- canvas: drag to look around, tap sail to open, tap water to sail toward it ----
   let down = null, orbiting = false;
   function onCanvasDown(e) {
     if (focusId != null) { view.exitFocus('sea'); return; }
@@ -485,7 +444,6 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     const sea = view.seaPoint(x, y);
     const self = view.self();
     if (!sea || !self) return;
-    if (ship.moored) { refuse('Cast off first'); return; }
     emit({ kind: 'course', heading: Math.atan2(sea[0] - self.x, sea[1] - self.z) });
   }
   function onLockChange() {
@@ -501,7 +459,7 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
   document.addEventListener('pointerlockchange', onLockChange);
 
   function onBlur() {
-    if (focusId != null) { releaseAll('blur'); say('Keys released: the window lost focus'); }
+    if (focusId != null) { releaseAll('blur'); say('Keys released'); }
     else releaseHelm();
   }
   function onVis() {
@@ -516,25 +474,29 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
 
   // ---- gamepad ----
   const padPrev = [];
-  let padSteer = 0, padTrim = 0;
+  let padSteer = 0, padThrottle = 0;
   function pollPad(dt) {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     const p = [...pads].find((x) => x && x.connected);
     if (!p) return;
     const pressedNow = (i) => !!p.buttons[i]?.pressed;
     const edge = (i) => { const v = pressedNow(i); const r = v && !padPrev[i]; padPrev[i] = v; return r; };
-    const a = edge(0), b = edge(1), y = edge(3);
+    const b = edge(1), y = edge(3);
     if (focusId != null) {
       if (b) view.exitFocus('gamepad');
       return;
     }
     let sx = p.axes[0] || 0;
-    if (Math.abs(sx) < 0.15) sx = 0;
-    sx = Math.round(sx * 20) / 20;
-    if (sx !== padSteer) { padSteer = sx; emit({ kind: 'helm', steer: sx }); }
-    const tr = Math.round(((p.buttons[7]?.value || 0) - (p.buttons[6]?.value || 0)) * 10) / 10;
-    if (tr !== padTrim) { padTrim = tr; emit({ kind: 'trim', rate: tr }); }
-    if (a) act('anchor', 'pad');
+    if (Math.abs(sx) < 0.2) sx = 0;
+    sx = Math.sign(sx);
+    const trig = (p.buttons[7]?.value || 0) - (p.buttons[6]?.value || 0);
+    const sy = -(p.axes[1] || 0);
+    const th = Math.abs(trig) > 0.2 ? Math.sign(trig) : Math.abs(sy) > 0.25 ? Math.sign(sy) : 0;
+    if (sx !== padSteer || th !== padThrottle) {
+      padSteer = sx;
+      padThrottle = th;
+      emit({ kind: 'helm', steer: sx, throttle: th });
+    }
     if (y) act('desk', 'pad');
     if (b && spyglass) setSpyglass(false);
     if (Math.abs(p.axes[2] || 0) > 0.2) orbitYaw -= (p.axes[2] || 0) * 1.8 * dt;
@@ -548,9 +510,8 @@ export function createControls({ canvas, root, emit, view, horn, reducedMotion }
     reducedMotion,
     update: pollPad,
     focusExtra: extra,
-    hotbarMenu: hotbar.menu,
     setHelm(state) { ship = state; hotbar.helm(state); },
-    nav: hotbar.nav,
+    nav() {},
     releaseHelm,
     showFocus,
     hideFocus,

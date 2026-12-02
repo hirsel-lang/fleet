@@ -21,38 +21,26 @@ SETUP = NEXT_FRAME + """
     window.sea = createHarbourView(canvas, { reducedMotion: true });
     window.session = await HarbourSession.open({ name: "South" });
     window.own = f => f.fleet.find(s => s.hull.id === f.ship);
-    window.helm = (turn, anchored) => session.intent({Steer: {turn, sheet: -1, anchored}});
+    window.helm = (turn, throttle) => session.intent({Steer: {turn, throttle}});
     window.samples = [];
     window.pump = setInterval(() => {
       sea.applyFrame(session.snapshot());
       const f = session.prediction.current;
       sea.applyAuthority(f);
       const g = __fleetAudio.gains();
-      if (g) samples.push({ t: performance.now(), speed: own(f).hull.speed, berth: own(f).berth,
-        current: __fleetAudio.current, bells: __fleetAudio.counts.bell, ...g });
+      if (g) samples.push({ t: performance.now(), speed: own(f).hull.speed,
+        current: __fleetAudio.current, ...g });
     }, 50);
     return { started: __fleetAudio.started,
       media: document.querySelectorAll('audio').length, settings: __fleetAudio.settings };
 """
 
-SAIL_TO_RING = """
-    // The direct trip from spawn to the ring can stay at the paddling floor.
-    // Sail an open-water leg first so the wind gain exercises a powered reach.
-    const route = [{x: -45000, z: 17000}, {x: -23393, z: 7283}];
-    let frame = await nextFrame();
-    const start = BigInt(frame.tick);
-    while (route.length) {
-      const ship = own(frame), h = ship.hull;
-      const dx = route[0].x - h.x, dz = route[0].z - h.z;
-      if (Math.hypot(dx, dz) <= 3650) { route.shift(); continue; }
-      if (BigInt(frame.tick) - start > 900n) throw Error('never reached ring 3');
-      const course = Math.atan2(dz, dx) * 180 / Math.PI;
-      const delta = (course - h.heading + 540) % 360 - 180;
-      const turn = Math.abs(delta) < 6 ? 0 : Math.sign(delta);
-      frame = ship.helm.anchored || ship.helm.turn !== turn ? await helm(turn, false)
-        : await nextFrame();
-    }
-    return own(await helm(0, true)).hull;
+SAIL_AND_STOP = """
+    await helm(0, 1);
+    await new Promise(r => setTimeout(r, 1500));
+    await helm(0, 0);
+    await new Promise(r => setTimeout(r, 2200));
+    return own(await nextFrame()).hull;
 """
 
 
@@ -124,46 +112,20 @@ def check(args):
         print(f"Seeked to {tail['duration'] - 4:.1f} s; played to {tail['ended']:.2f} of "
               f"{tail['duration']:.2f} s, then the crew variant.", flush=True)
 
-        # 3. Wind gain follows the authoritative speed; 4. the bell sounds on a real berth grant;
-        # 5. mooring crossfades to dusk.
+        # 3. Wind gain follows the authoritative speed under WASD throttle and coast-to-stop.
         chrome.guest("samples.length = 0")
-        held = chrome.guest(SAIL_TO_RING)
-        assert held["speed"] == 0
+        held = chrome.guest(SAIL_AND_STOP)
+        assert held["speed"] == 0, held
         sailing = chrome.guest("return samples.slice()")
-        moored = chrome.guest("""
-            const bellsBefore = __fleetAudio.counts.bell;
-            samples.length = 0;
-            const frame = await session.intent({Moor: 3});
-            const deadline = performance.now() + 4000;
-            let bellPeak = 0;
-            while (performance.now() < deadline) {
-              bellPeak = Math.max(bellPeak, __fleetAudio.gains().bell);
-              await new Promise(r => setTimeout(r, 20));
-            }
-            return { berth: own(frame).berth, bellsBefore, bells: __fleetAudio.counts.bell, bellPeak,
-              samples: samples.slice(), current: __fleetAudio.current };
-        """)
-        assert moored["berth"] == 3
-        assert moored["bellsBefore"] == 0 and moored["bells"] == 1 and moored["bellPeak"] > 0.5
-        assert moored["current"] == "dusk"
-        fade = [(s["crew"], s["dusk"]) for s in moored["samples"] if s["berth"] == 3]
-        assert fade[0][1] < 0.5 and fade[-1][1] > 0.95 and fade[-1][0] < 0.05
-        assert any(0.1 < d < 0.9 and 0.1 < c < 0.9 for c, d in fade)
         still = [s["wind"] for s in sailing if s["speed"] == 0]
         fast = max(sailing, key=lambda s: s["speed"])
         assert still and min(still) < 0.02
-        assert fast["speed"] > 1500 and fast["wind"] > 0.15, fast
+        assert fast["speed"] > 4500 and fast["wind"] > 0.4, fast
         rising = [s for s in sailing if s["speed"] > 0]
-        pairs = [(a["speed"], a["wind"]) for a in rising[::10]]
-        results["wind"] = {"at_anchor": min(still), "top": {"speed": fast["speed"], "wind": fast["wind"]},
+        pairs = [(a["speed"], a["wind"]) for a in rising[::5]]
+        results["wind"] = {"at_rest": min(still), "top": {"speed": fast["speed"], "wind": fast["wind"]},
                            "speed_wind_samples": pairs}
-        results["bell"] = {k: moored[k] for k in ("berth", "bellsBefore", "bells", "bellPeak")}
-        results["crossfade"] = {"crew_dusk": fade[::5], "current": moored["current"]}
-        print(f"Wind gain {min(still):.3f} at anchor, {fast['wind']:.3f} at {fast['speed']} mm/s.", flush=True)
-        print(f"Berth 3 granted by the harbour: bell fired once (gain peak {moored['bellPeak']:.2f}).",
-              flush=True)
-        print(f"Mooring crossfaded crew {fade[0][0]:.2f}->{fade[-1][0]:.2f}, "
-              f"dusk {fade[0][1]:.2f}->{fade[-1][1]:.2f}.", flush=True)
+        print(f"Wind gain {min(still):.3f} at rest, {fast['wind']:.3f} at {fast['speed']} mm/s.", flush=True)
 
         # 6. Horn on H, local only.
         chrome.key("h")
@@ -195,7 +157,7 @@ def check(args):
         after = chrome.wait_js("""(() => { const g = window.__fleetAudio.gains();
             return g && __fleetAudio.ready() && Math.abs(g.music - 0.3) < 0.01 && g.master < 0.01 &&
               Math.abs(g.effects - 0.55) < 0.01 && { gains: g, current: __fleetAudio.current }; })()""")
-        assert after["current"] == "dusk"
+        assert after["current"] == "sail"
         results["persistence"] = {"saved": saved, "reloaded": reloaded, "ui": ui, "after_gesture": after}
         print("Mute, Music and Effects survived a reload.", flush=True)
         chrome.guest("clearInterval(pump); await session.close(); sea.dispose()")

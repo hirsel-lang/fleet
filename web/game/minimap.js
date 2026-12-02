@@ -36,7 +36,7 @@ function load() {
 
 const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 
-export function createMinimap({ root, worker, isles, moorings = [], land, bound, ships, wind, camera = () => null, hidden = () => false }) {
+export function createMinimap({ root, worker, isles, land, bound, ships, wind, camera = () => null, hidden = () => false }) {
   const settings = load();
   const listeners = new Set();
   const sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: new URL('./minimap.css', import.meta.url).href });
@@ -51,7 +51,7 @@ export function createMinimap({ root, worker, isles, moorings = [], land, bound,
   box.append(canvas, tip);
   root.append(sheet, box);
   const offscreen = canvas.transferControlToOffscreen();
-  worker.postMessage({ chart: offscreen, coast: bakeCoast(land, isles), isles, moorings, bound }, [offscreen]);
+  worker.postMessage({ chart: offscreen, coast: bakeCoast(land, isles), isles, bound }, [offscreen]);
   // Sit above the hotbar whenever the two would share a column (it spans phones).
   const BASE = 16, GAP = 10;
   function dodge() {

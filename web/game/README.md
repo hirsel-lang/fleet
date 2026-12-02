@@ -25,8 +25,7 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, sailFps: 15, on
 | `setSailSource(shipId, source \| null, {stale, ageMs})` | `source` is a canvas or video (any size; drawn 4:3, letterboxed in the 16:10 sail). `null` withdraws it and clears the texture layer. `stale` desaturates the sail, hatches it amber and shows the age |
 | `setSailTiles(shipId, painter \| null)` | `painter` is a `createSailPainter` from `sailtiles.js` fed with the ship's desktop tile messages; its changed tiles go into the ship's layer within one shared 1 MiB upload budget per frame, nearest sail first, and the sail shows cloth until `painter.live`. `null` behaves like `setSailSource(null)` |
 | `focusSail(shipId \| null)` | enter focus mode on that sail; `null` returns to the helm |
-| `setHelm({ anchored, moored, canMoor, sheet, course, desk, waypoint })` | the page's helm state for the hotbar: `sheet` −1 is auto, `course` whether a click-to-course is active, `desk` `{ ok, reason }` for your own desktop, `waypoint` a line of text |
-| `hotbarMenu` | the hotbar's overflow menu element; the page adds its own rows |
+| `setHelm({ course, desk, edge })` | the page's helm state for the hotbar: `course` whether a click-to-course is active, `desk` `{ ok, reason }` for your own desktop, `edge` whether the ship is turning back from the chart edge |
 | `onIntent(cb)` | input intents (below); returns an unsubscribe |
 | `onFocusChange(cb)` | `cb({ shipId, focused, reason, previous? })`; returns an unsubscribe |
 | `dispose()` | removes listeners, DOM and GL resources |
@@ -36,13 +35,12 @@ const view = createHarbourView(canvas, { hudRoot, reducedMotion, sailFps: 15, on
 ```js
 { tick, timeOfDay,             // 0 day, 0.5 golden hour, 1 dusk (continuous)
   wind: { dir, speed },        // dir: radians the wind blows toward, same convention as heading
-  ships: [{ id, x, z, heading, heel, trim, anchored, moored, isSelf, isAgent, owner }] }
+  ships: [{ id, x, z, heading, heel, trim, speed, throttle, turn, isSelf, isAgent, owner }] }
 ```
 
 World units are metres, y up. `heading` 0 points along +z and increases toward +x.
 Chart east maps to +x and chart north to −z. A positive sailing helm turns to port.
-`trim` is 0 (sheeted in) to 1 (eased). Luff, billow, pennant and scarf follow the apparent
-wind against the optimal trim.
+`trim` is auto-computed from heading and breeze so the sail billows naturally without manual trim.
 
 LOD tiers follow only a ship's distance from the viewer (the own ship, or the camera when there
 is none), in the stream-tier bands of `sailtiles.js` (`detailTier`): `near` (≤ 70 m) full-detail
@@ -61,51 +59,43 @@ names the other ship under its reticle.
 
 | kind | fields | from |
 |---|---|---|
-| `helm` | `steer` (−1..1) | Port/Stbd (A/D), gamepad stick |
-| `trim` | `rate` (−1..1, + eases) | Ease/Haul (S/W), gamepad triggers |
-| `trim-auto` | — | double tap on Ease or Haul |
-| `anchor` | — | Anchor (Space), gamepad A |
-| `moor` / `cast-off` | — | Moor (F) when `canMoor` / while moored |
+| `helm` | `steer` (−1..1), `throttle` (−1..1) | WASD / Arrow keys, touch directional pad, gamepad stick |
 | `course` | `heading` | tap/click on the sea |
 | `course-cancel` | — | ✕ on the course chip |
 | `spyglass` | `shipId \| null` | Z |
-| `lash` | `on` | entering/leaving focus on your own sail |
+| `stop` | `on` | entering focus on your own sail |
 | `sail-key` | `shipId, code, key, down` | keys while focused (sticky palette modifiers wrap the next key) |
 | `sail-pointer` | `shipId, type, x, y, buttons, dy` | pointer on the focused screen, normalized 0..1 |
 | `sail-release-all` | `shipId, reason` | blur, hidden tab, pointer-lock loss, focus exit |
 
 ### Hotbar
 
-`hotbar.js` is the one ship-control surface, bottom centre on every device: a status strip
-(UNDER SAIL / ANCHORED / MOORED / AT DESK, heading, speed, wind, waypoint, course chip) over
-the slots Port, Stbd, Ease, Haul │ Anchor, Moor, Desk, Glass, Horn and ⋯. `BINDINGS` in
-`controls.js` is the one key table: it drives the slots (also on 1–9), the Settings key list
-and the canvas label; key hints follow `navigator.keyboard.getLayoutMap()` where it exists.
-Port, Stbd, Ease and Haul are press-and-hold; at anchor or moored they refuse with a shake of
-the Anchor slot and "Weigh anchor first" / "Cast off first". At 480 px or less Moor, Glass and
-Horn move into ⋯. Keys with Ctrl or Meta held never reach the helm, held keys clear on blur,
-hidden tab and entering a desktop, and Enter or Space on a focused button operate that button.
+`hotbar.js` is the minimal bottom control bar: a quiet `W A S D / Arrows to sail` hint on
+desktop, a touch directional pad (`← ↑ ↓ →`) on touch/mobile screens, an `Open desktop` button
+when your Boat desktop is live, and a horn button (`H`). `BINDINGS` in `controls.js` is the one
+key table: it drives the Settings key list and the canvas label; key hints follow
+`navigator.keyboard.getLayoutMap()` where it exists. Keys with Ctrl or Meta held never reach the
+helm, held keys clear on blur, hidden tab and entering a desktop, and Enter or Space on a focused
+button operate that button.
 
-Focus mode: the tiller is lashed, the penguin moves to the desk, the sail flattens and the
+Focus mode: the ship coasts to rest, the penguin moves to the desk, the sail flattens and the
 camera settles in front of it; then a native-resolution, keyboard-focusable screen is shown and
-the hotbar becomes Return to ship │ sticky Ctrl Alt Shift Super │ Esc Tab ← ↑ ↓ → │ ⌨ (opens
+the hotbar becomes Back to sea │ sticky Ctrl Alt Shift Super │ Esc Tab ← ↑ ↓ → │ ⌨ (opens
 the on-screen keyboard) │ who holds input. Exit with Double-Shift, holding Esc for 600 ms (a
 short press goes to the desktop; view only, Esc returns at once), a click on the sea, gamepad B
-or Return to ship. Enter with a tap on a sail, Desk (Enter) or gamepad Y. The page restores the
-anchor it had before the lash when you return.
+or Back to sea. Enter with a tap on a sail, Desktop (Enter) or gamepad Y.
 
 ## Audio
 
 `audio.js` owns the music and foley. It creates nothing and fetches nothing until the first
-click, key or touch. Under **Auto** (the default) the sailing theme and crew variant alternate,
-and while your ship is moored the dusk loop plays, with a 2.5 s crossfade each way. A fixed
-choice (Sailing theme, Crew shanty, Harbour dusk, Open sea) loops that one track until the
+click, key or touch. Under **Auto** (the default) the sailing theme and crew variant alternate.
+A fixed choice (Sailing theme, Crew shanty, Harbour dusk, Open sea) loops that one track until the
 choice changes. Each track is one `<audio>` element feeding one `AudioContext`. One-shots are
 decoded once into `AudioBuffer`s.
 
 | call | effect |
 |---|---|
-| `applyAuthority(sessionFrame)` | the authoritative session snapshot (`session.prediction.current`): wind gain follows own `hull.speed` (0 at anchor, 1 at 10 m/s), the bell rings when own `berth` becomes set |
+| `applyAuthority(sessionFrame)` | the authoritative session snapshot (`session.prediction.current`): wind gain follows own `hull.speed` (0 at rest, 1 at 10 m/s) |
 
 `applyFrame` also drives the sail flap (heading crosses the wind) and the moored music state.
 `M` toggles mute and `H` sounds the horn (local only). HUD buttons click. Mute, Music,

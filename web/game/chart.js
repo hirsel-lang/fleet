@@ -134,10 +134,10 @@ export function toChart(view, x, z) {
 // Ship arrow length and the inset that keeps an arrow whole at the chart's edge.
 export const shipLen = (size, dpr) => Math.max(4.5 * dpr, size * 0.03);
 
-// One full paint. s: { size, dpr, view, coast, isles, moorings, bound, ships: [{ x, y, heading, fill }]
+// One full paint. s: { size, dpr, view, coast, isles, bound, ships: [{ x, y, heading, fill }]
 // (chart pixels), self: { x, y, heading } | null, cam: { eye, at, fov, aspect } | null, wind, headingUp }
 export function paintChart(ctx, s) {
-  const { size, dpr, view, coast, isles, moorings, bound } = s;
+  const { size, dpr, view, coast, isles, bound } = s;
   const settings = { headingUp: s.headingUp };
   const camera = () => s.cam;
   const chart = (x, z) => toChart(view, x, z);
@@ -191,49 +191,12 @@ export function paintChart(ctx, s) {
     ctx.restore();
   }
 
-  // The harbour: the lighthouse tower, a foam ring at each berth and an anchor badge just outside
-  // them, all at a fixed pixel size so they read on the smallest chart.
+  // The harbour: the lighthouse tower, at a fixed pixel size so it reads on the smallest chart.
   function paintHarbour() {
     const home = isles[0];
     const [hx, hy] = chart(home.x, home.z);
     disc(hx, hy, 2.6 * dpr, INK);
     disc(hx, hy, 1.7 * dpr, COLORS.tower);
-    if (!moorings.length) return;
-    ctx.lineWidth = 1.2 * dpr;
-    ctx.strokeStyle = INK;
-    let mx = 0, my = 0, far = 0;
-    for (const [x, z] of moorings) {
-      const [px, py] = chart(x, z);
-      mx += px / moorings.length; my += py / moorings.length;
-      far = Math.max(far, Math.hypot(px - hx, py - hy));
-      ctx.beginPath();
-      ctx.arc(px, py, 2.1 * dpr, 0, Math.PI * 2);
-      ctx.fillStyle = COLORS.foam;
-      ctx.fill();
-      ctx.stroke();
-    }
-    const ux = mx - hx, uy = my - hy, ul = Math.hypot(ux, uy) || 1;
-    const R = 7.5 * dpr, out = far + R + 3 * dpr;
-    const ax = hx + (ux / ul) * out, ay = hy + (uy / ul) * out;
-    anchor(ax, ay, R);
-  }
-  function anchor(x, y, R) {
-    disc(x, y, R + 1.2 * dpr, COLORS.foam);
-    disc(x, y, R, INK);
-    ctx.save();
-    ctx.strokeStyle = COLORS.foam;
-    ctx.lineWidth = 1.4 * dpr;
-    ctx.lineCap = 'round';
-    const u = R / 7.5;
-    ctx.beginPath();
-    ctx.arc(x, y - 4 * u, 1.3 * u, 0, Math.PI * 2); // ring
-    ctx.moveTo(x, y - 2.7 * u); ctx.lineTo(x, y + 4.4 * u); // shank
-    ctx.moveTo(x - 2.6 * u, y - 1.2 * u); ctx.lineTo(x + 2.6 * u, y - 1.2 * u); // stock
-    ctx.moveTo(x - 4 * u, y + 1.2 * u);
-    ctx.quadraticCurveTo(x - 3.2 * u, y + 4.6 * u, x, y + 4.6 * u); // flukes
-    ctx.quadraticCurveTo(x + 3.2 * u, y + 4.6 * u, x + 4 * u, y + 1.2 * u);
-    ctx.stroke();
-    ctx.restore();
   }
 
   // Where the camera looks: a short translucent wedge from your ship, as wide as the view.

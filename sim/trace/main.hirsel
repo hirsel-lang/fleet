@@ -17,12 +17,10 @@ fn record[A: codec](mut trace: List[Case], name: String, input: A) {
 pub fn main(out: Stdout) -> Result[(), Exit] waits {
     let seed = 8004u64
     let mut a = sailing.Hull(id: 1, x: -22000, z: 0, heading: 0, speed: 9000)
-    let ring = option.unwrap(sailing.mooring(0))
-    let mut b = sailing.Hull(id: 2, x: ring.x, z: ring.z + 400, heading: 180, speed: 3000)
+    let mut b = sailing.Hull(id: 2, x: -45000, z: 12000, heading: 180, speed: 3000)
     let mut trace: List[Case] = list.new()
     let mut struck_land = false
-    let mut entered_ring = false
-    let mut outside_ring = false
+    let mut reversed = false
     let initial_wind = sailing.weather(seed, 130)
     let mut gust_changed = false
     for tick in 130u64 .. 195u64 {
@@ -35,45 +33,44 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
             0
         } else {
             1
-        }, sheet: -1, anchored: false)
-        let hold = sailing.Helm(turn: 0, sheet: 61, anchored: tick >= 133)
+        }, throttle: 1)
+        let brake = sailing.Helm(turn: 0, throttle: if tick < 155 {
+            -1
+        } else {
+            0
+        })
         let mut neighbours: List[sailing.Hull] = list.with_capacity(2)
         list.push(mut neighbours, a)
         list.push(mut neighbours, b)
         let next_a = sailing.step(seed, tick, a, steer, neighbours)
-        let next_b = sailing.step(seed, tick, b, hold, neighbours)
+        let next_b = sailing.step(seed, tick, b, brake, neighbours)
         let first_neighbours: List[sailing.Hull] = clone(neighbours)
         record(mut trace, "step", (seed, tick, a, steer, take first_neighbours))
-        record(mut trace, "step", (seed, tick, b, hold, take neighbours))
-        let dock = sailing.can_moor(next_b, 0)
+        record(mut trace, "step", (seed, tick, b, brake, take neighbours))
         if a.speed > 0 && next_a.speed == 0 && a.x == next_a.x && a.z == next_a.z {
             struck_land = true
         }
-        if !dock {
-            outside_ring = true
+        if next_b.speed < 0 {
+            reversed = true
         }
-        if outside_ring && dock {
-            entered_ring = true
-        }
-        record(mut trace, "can_moor", (next_b, 0u32))
         a = next_a
         b = next_b
     }
-    if !struck_land || !entered_ring || !gust_changed {
+    if !struck_land || !reversed || !gust_changed {
         return Error(Exit(status: 1))
     }
-    let auto = sailing.Helm(turn: 0, sheet: -1, anchored: false)
+    let forward = sailing.Helm(turn: 0, throttle: 1)
     let fjord = sailing.Hull(id: 1, x: -499999, z: -499624, heading: 10, speed: 0)
     let sound = sailing.Hull(id: 3, x: -499622, z: -499999, heading: 142, speed: 0)
-    record(mut trace, "step", (seed, 180u64, fjord, auto,[sound]))
-    record(mut trace, "step", (seed, 180u64, sound, auto,[fjord]))
+    record(mut trace, "step", (seed, 180u64, fjord, forward,[sound]))
+    record(mut trace, "step", (seed, 180u64, sound, forward,[fjord]))
     let coast = sailing.Hull(id: 1, x: 21501, z: 0, heading: 0, speed: 0)
     let seaward = sailing.Hull(id: 2, x: 21877, z: 0, heading: 0, speed: 0)
-    record(mut trace, "step", (seed, 180u64, coast, auto,[seaward]))
-    record(mut trace, "step", (seed, 180u64, seaward, auto,[coast]))
+    record(mut trace, "step", (seed, 180u64, coast, forward,[seaward]))
+    record(mut trace, "step", (seed, 180u64, seaward, forward,[coast]))
     let inbound = sailing.Hull(id: 1, x: 21502, z: 0, heading: 180, speed: 0)
     let passing = sailing.Hull(id: 2, x: 21250, z: 4000, heading: 0, speed: 0)
-    record(mut trace, "step", (seed, 180u64, inbound, auto,[passing]))
+    record(mut trace, "step", (seed, 180u64, inbound, forward,[passing]))
     let format: std.json.Format[List[Case]] = result.unwrap(std.json.interop())
     let mut text = string.new()
     let mut scratch: Bytes = list.new()

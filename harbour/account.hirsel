@@ -202,6 +202,7 @@ type WorkerCall: send =
     | AuthorizePlace(String, String, Sender[Result[(), u16]])
     | Choose(ocean.accounts.Credential, String, String, String, Sender[Result[ocean.accounts.View,
         u16]])
+    | Connect(ocean.accounts.Credential, String, Sender[Result[ocean.accounts.View, u16]])
 
 type Worker: send {
     net: Net,
@@ -468,6 +469,79 @@ fn choose(p: boat_api.oauth.Provider, w: Worker, take c: ocean.accounts.Credenti
         return Error(403)
     }
     viewed(ledger(w.ledger, Attach(take c, clone(org), clone(id), grant.epoch)))
+}
+
+fn connect_sail(p: boat_api.oauth.Provider, w: Worker, take c: ocean.accounts.Credential,
+    user: String) -> Result[ocean.accounts.View, u16] waits {
+    let existing = load(w, user)?
+    if let Some(_) = view existing.binding {
+        return look(w.ledger, Cookie(take c))
+    }
+    let (token, grant) = access(p, w, user)?
+    let places = boat_api.oauth.places(p, token) ?=> provider_status
+    if list.len(places) == 0 {
+        return Error(403)
+    }
+    let mut org: String = clone(places[0].id)
+    for place in places {
+        if place.id == "personal" {
+            org = string.from("personal")
+            break
+        }
+    }
+    let mut fleet_sandbox: Option[String] = None
+    let mut any_sandbox: Option[String] = None
+    let mut cursor: Option[String] = None
+    for _ in 0u64 .. 4u64 {
+        let page = boat_api.oauth.sandboxes(p, token, org, take cursor) ?=> provider_status
+        let boat_api.oauth.Page(sandboxes: take rows, next: take next) = take page
+        for row in rows {
+            if eligible(row.state) {
+                if any_sandbox == None {
+                    any_sandbox = Some(clone(row.id))
+                }
+                if fleet_sandbox == None && (row.intent != None || string.starts_with(row.name,
+                    "fleet-")) {
+                    fleet_sandbox = Some(clone(row.id))
+                }
+            }
+        }
+        if fleet_sandbox != None {
+            break
+        }
+        cursor = take next
+        if cursor == None {
+            break
+        }
+    }
+    let retry_c: ocean.accounts.Credential = clone(c)
+    let answer = if let Some(take id) = take fleet_sandbox {
+        viewed(ledger(w.ledger, Attach(take c, clone(org), take id, grant.epoch)))
+    } else if has_scope(grant.scopes, "sandbox.create") && org == "personal" {
+        let mut intent = string.new()
+        std.hex.encode(mut intent, random_bytes(w.random, 16))
+        let key = url64(random_bytes(w.random, 32))
+        let mut name = string.from("fleet-")
+        string.push(mut name, string.slice(intent, 0, 12))
+        let frozen = create_body(name, intent, None)
+        viewed(ledger(w.ledger, Create(take c, clone(org), None, take intent, take key, take frozen,
+            grant.epoch)))
+    } else if let Some(take id) = take any_sandbox {
+        viewed(ledger(w.ledger, Attach(take c, clone(org), take id, grant.epoch)))
+    } else {
+        return Error(403)
+    }
+    match take answer {
+        Ok(take updated) => Ok(take updated),
+        Error(409) => {
+            let current = look(w.ledger, Cookie(take retry_c))?
+            if ocean.accounts.page(current).phase != None {
+                return Ok(take current)
+            }
+            Error(409)
+        },
+        Error(status) => Error(status),
+    }
 }
 
 fn advance(w: Worker, user: String, intent: String, take step: ocean.accounts.Step) -> Result[(),
@@ -845,6 +919,9 @@ fn handle(p: boat_api.oauth.Provider, w: Worker, take call: WorkerCall) waits {
         Choose(take c, take user, take org, take id, take to) => {
             let _ = channel.try_send(to, choose(p, w, take c, user, org, id))
         },
+        Connect(take c, take user, take to) => {
+            let _ = channel.try_send(to, connect_sail(p, w, take c, user))
+        },
     }
 }
 
@@ -864,6 +941,9 @@ fn refuse_all(calls: Receiver[WorkerCall]) waits {
                 let _ = channel.try_send(reply, Error(503))
             },
             Choose(_, _, _, _, take to) => {
+                let _ = channel.try_send(to, Error(503))
+            },
+            Connect(_, _, take to) => {
                 let _ = channel.try_send(to, Error(503))
             },
         }

@@ -15,9 +15,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SEATED_WITHIN_S = 10
 # The old exponential backoff has grown past 10 seconds by the end of this outage.
 DOWN_S = 16
-PAGE = """const status = document.getElementById('status')?.textContent ?? '';
-  return {status, seated: status.startsWith('Sailing'),
-    captain: document.getElementById('captain')?.textContent ?? null,
+PAGE = """const cap = document.getElementById('captain')?.textContent ?? '';
+  const offline = document.getElementById('offline');
+  const offlineText = offline && !offline.hidden ? offline.textContent : '';
+  return {status: offlineText || cap, seated: !!cap && !cap.startsWith('Joining') && (!offline || offline.hidden),
+    captain: cap && !cap.startsWith('Joining') ? cap : null,
     loads: Number(sessionStorage.getItem('fleet-law-loads')),
     wireClose: Number(sessionStorage.getItem('fleet-law-wire-close')),
     credentials: window.credentialRequests ?? [], sailingFetches: window.sailingFetches};"""
@@ -26,7 +28,7 @@ if (window.top === window) {
   const key = 'fleet-law-loads';
   sessionStorage.setItem(key, Number(sessionStorage.getItem(key)) + 1);
   new MutationObserver(() => {
-    if (document.getElementById('status')?.textContent.includes('Unbound')) {
+    if (document.body?.innerText.includes('Unbound')) {
       sessionStorage.setItem('fleet-law-unbound-shown', '1');
     }
   }).observe(document, {subtree: true, childList: true, characterData: true});

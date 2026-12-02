@@ -52,14 +52,11 @@ export const ISLES = [
   { x: -60, z: -230, r: 22, h: 32, lean: 2.0, seed: 83 },
   { x: 250, z: -210, r: 26, h: 36, lean: 4.4, seed: 97 },
 ];
-// The lighthouse berths (sim/sailing.hirsel `mooring`) and the half-width of the square ocean.
-const MOORINGS = [[-1.676, -24.443], [-15.211, -19.206], [-23.409, -7.23], [-23.393, 7.283]];
 const OCEAN_HALF = 500;
 // Palette colours each pass reads: [uniform, palette key].
 const SKY_UNIFORMS = [['uZenith', 'zenith'], ['uMidSky', 'mid'], ['uHorizon', 'horizon'], ['uSunDir', 'sunDir'], ['uSunCol', 'sunCol'], ['uFog', 'fog']];
 const WATER_UNIFORMS = [['uDeep', 'deep'], ['uMid', 'midW'], ['uShoal', 'shoal'], ['uFoam', 'foam'], ['uSunDir', 'sunDir'], ['uSunCol', 'sunCol']];
 const renderIsles = ISLES.map(isle => ({ ...isle, z: -isle.z }));
-const renderMoorings = MOORINGS.map(([east, north]) => [east, -north]);
 // The lighthouse, quay and islets, built once: the renderer draws it and the minimap bakes its
 // coastlines from it.
 const HARBOUR_MESH = buildHarbour(ISLES);
@@ -393,7 +390,7 @@ export function createHarbourView(canvas, opts = {}) {
     F.camFrom = { eye: cam.eye.slice(), at: cam.at.slice(), fov: cam.fov };
     controls.releaseHelm();
     const st = ships.get(id);
-    if (st.data.isSelf) emit({ kind: 'lash', on: true });
+    if (st.data.isSelf) emit({ kind: 'stop', on: true });
     for (const cb of focusCbs) cb({ shipId: id, focused: true, reason });
   }
   function exitFocus(reason = 'api') {
@@ -404,7 +401,7 @@ export function createHarbourView(canvas, opts = {}) {
     F.t = 0;
     F.camFrom = { eye: cam.eye.slice(), at: cam.at.slice(), fov: cam.fov };
     const st = ships.get(id);
-    if (st?.data.isSelf) emit({ kind: 'lash', on: false });
+    if (st?.data.isSelf) emit({ kind: 'stop', on: false });
     F.id = null;
     F.leftId = id;
     for (const cb of focusCbs) cb({ shipId: null, focused: false, reason, previous: id });
@@ -597,7 +594,7 @@ export function createHarbourView(canvas, opts = {}) {
   const hudWorker = new Worker(new URL('./hud-worker.js', import.meta.url), { type: 'module' });
   const tagPass = createLabelPass(gl, hudWorker);
   const minimap = createMinimap({
-    root, worker: hudWorker, isles: renderIsles, moorings: renderMoorings, land: HARBOUR_MESH, bound: OCEAN_HALF,
+    root, worker: hudWorker, isles: renderIsles, land: HARBOUR_MESH, bound: OCEAN_HALF,
     ships: () => ships.values(),
     wind: () => wind,
     camera: () => cam,
@@ -627,15 +624,12 @@ export function createHarbourView(canvas, opts = {}) {
       const lz = ax * Math.sin(st.heading) + az * Math.cos(st.heading);
       st.awa = Math.atan2(lx, lz);
       st.wstr = clamp(Math.hypot(ax, az) / 9, 0.15, 1);
-      const trim = clamp(s.trim ?? 0.5, 0, 1);
-      const opt = clamp(0.15 + (Math.abs(st.awa) / Math.PI) * 1.1, 0.1, 1);
-      const still = s.anchored || s.moored || F.id === s.id || (F.mode === 'leaving' && F.leftId === s.id && F.t < 1);
-      const luffT = still || reducedMotion ? 0 : clamp((opt - trim) * 2.6, 0, 1);
-      const power = clamp(1 - Math.abs(trim - opt) * 1.4, 0.2, 1);
+      const focused = F.id === s.id || (F.mode === 'leaving' && F.leftId === s.id && F.t < 1);
+      const speedFrac = clamp(Math.abs(s.speed ?? 0) / 9000, 0, 1);
       const k = 1 - Math.exp(-dt * 3);
-      st.luff = lerp(st.luff, luffT, k);
-      st.billow = lerp(st.billow, still ? 0 : 0.35 + 0.65 * power, F.id === s.id ? 1 - Math.exp(-dt * 6) : k);
-      const swingT = still ? 0 : clamp(-st.awa * 0.42, -1.05, 1.05) * (0.45 + 0.55 * trim);
+      st.luff = 0;
+      st.billow = lerp(st.billow, focused ? 0 : 0.28 + 0.62 * speedFrac, F.id === s.id ? 1 - Math.exp(-dt * 6) : k);
+      const swingT = focused ? 0 : clamp(-st.awa * 0.25, -0.55, 0.55) * (0.4 + 0.6 * speedFrac);
       st.swing = lerp(st.swing, F.id === s.id ? 0 : swingT, k);
       const poseT = F.id === s.id && s.isSelf ? 1 : 0;
       st.pose = lerp(st.pose, poseT, reducedMotion ? 1 : 1 - Math.exp(-dt * 3.5));
@@ -645,11 +639,10 @@ export function createHarbourView(canvas, opts = {}) {
       const hs = waveHeight(dirs, st.x - fx * 3, st.z - fz * 3, now / 1000, cam.eye);
       const hp = waveHeight(dirs, st.x + fz * 2, st.z - fx * 2, now / 1000, cam.eye);
       const hm = waveHeight(dirs, st.x - fz * 2, st.z + fx * 2, now / 1000, cam.eye);
-      const damp = s.moored ? 0.35 : 1;
       const flat = F.id === s.id && F.mode === 'focused' ? 0.15 : 1;
-      st.y = ((hb + hs + hp + hm) / 4) * 0.8 * damp - 0.15;
-      st.pitch = Math.atan2(hs - hb, 6) * 0.8 * damp * flat;
-      st.roll = (Math.atan2(hp - hm, 4) * 0.6 * damp + (s.heel || 0)) * flat;
+      st.y = ((hb + hs + hp + hm) / 4) * 0.8 - 0.15;
+      st.pitch = Math.atan2(hs - hb, 6) * 0.8 * flat;
+      st.roll = (Math.atan2(hp - hm, 4) * 0.6 + (s.heel || 0)) * flat;
     }
   }
 
@@ -847,7 +840,7 @@ export function createHarbourView(canvas, opts = {}) {
     for (let i = 0; i < wet; i++) {
       const s = byDist[i];
       shipU[4 * i] = s.x; shipU[4 * i + 1] = s.z; shipU[4 * i + 2] = s.heading;
-      shipU[4 * i + 3] = s.data.moored || s.data.anchored ? 0 : Math.hypot(s.vx, s.vz);
+      shipU[4 * i + 3] = Math.hypot(s.vx, s.vz);
     }
     gl.uniform4fv(u.uShips, shipU);
     gl.uniform1i(u.uShipCount, wet);
@@ -929,8 +922,6 @@ export function createHarbourView(canvas, opts = {}) {
       lines.push([`${s.owner ?? s.id}${s.isAgent ? ' · agent' : ''}`, '#2A2440']);
       const e = sails.get(st.id);
       if (e?.stale) lines.push([`stale · ${Math.round((e.ageMs + now - e.ageAt) / 1000)} s`, '#B7741A']);
-      if (s.moored) lines.push(['moored', '#5E5772']);
-      else if (s.anchored) lines.push(['at anchor', '#5E5772']);
       // A changed card shows the ship's previous one until the worker has drawn it.
       let key = lines.join('|') + '@' + dpr, c = tagPass.card(key, lines, dpr);
       if (c) shownCard.set(st.id, key);
@@ -990,9 +981,7 @@ export function createHarbourView(canvas, opts = {}) {
     eye: () => cam.eye.slice(),
     get focused() { return F.mode === 'focused' || F.mode === 'entering' ? F.id : null; },
     focusExtra: controls.focusExtra,
-    // The hotbar's overflow menu: the page adds its own rows (the charted route).
-    hotbarMenu: controls.hotbarMenu,
-    // { anchored, moored, canMoor, sheet, course, desk: { ok, reason }, waypoint } for the hotbar.
+    // { course, desk: { ok, reason }, edge } for the bottom bar.
     setHelm: (state) => controls.setHelm(state),
     requestedSailLayer(id) {
       if (F.id === id || spyTarget === id) return 2;

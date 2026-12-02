@@ -10,7 +10,6 @@ type BrowserSite: send {
 }
 
 fn mount_media(mut routes: std.router.Builder[Harbour]) {
-    mount_measure(mut routes)
     result.unwrap(std.router.add(mut routes, "POST", "/ocean/media", std.router.Route(
         handler: media_request, body_max: Some(OFFER_BODY_MAX), upgrade_bytes: None,
         stream_bytes: None, steps: None)))
@@ -64,41 +63,11 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let Ok(take request) = std.json.decode_typed(format, take data, OFFER_DECODE_BYTES) else {
         return Ok(Reply(std.http.response(400, b"", false)?))
     }
-    let joining = match view request.action {
+    match view request.action {
         Join(true, _) => return bare(403),
         GuestJoin(_) => return bare(403),
         Retire => return bare(403),
-        Join(false, _) => true,
-        _ => false,
-    }
-    if let Join(false, Measurement) = view request.action {
-        if measured_captain(req, site) == None {
-            return bare(403)
-        }
-    }
-    if let Some(wanted) = view request.measure {
-        if measured_captain(req, site) == None {
-            return bare(403)
-        }
-        let permitted = match measure_sources(site.private_dir) {
-            Ok(take ids) => take ids,
-            Error(status) => return bare(status),
-        }
-        if list.len(wanted) > 8 {
-            return bare(422)
-        }
-        for ship in wanted {
-            if !list.contains(permitted, ship) {
-                return bare(403)
-            }
-        }
-    }
-    let limit = match view request.action {
-        Join(_, device) => match join_limit(site.private_dir, device) {
-            Ok(n) => n,
-            Error(status) => return Ok(Reply(std.http.response(status, b"", false)?)),
-        },
-        _ => media.seats.MAX_WATCHES,
+        _ => {},
     }
     let image = match ocean.agents.submit(who, Observe(Some(request.generation))) {
         Ok(take s) => take s,
@@ -110,21 +79,14 @@ fn media_request(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
             _ => 503,
         }, b"", false)?)),
     }
-    let mut answer = match exchange_media(site.media, image, take request, limit, false) {
+    let mut answer = match exchange_media(site.media, image, take request, media.seats.MAX_WATCHES,
+        false) {
         Ok(take s) => take s,
         Error(problem) => return media_refusal(problem),
     }
     answer.desktops = desktop_status(site.boats)
     let wire: std.json.Format[media.seats.State] = result.unwrap(std.json.typed())
     let mut response = result.unwrap(std.http.response_typed(200, wire, answer))
-    if joining {
-        for row in image.captains {
-            if row.ship == image.ship {
-                set_measure_cookie(mut response, site, row.name)?
-                break
-            }
-        }
-    }
     std.http.header(mut response, b"Cache-Control", b"no-store")?
     Ok(Reply(take response))
 }

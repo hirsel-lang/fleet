@@ -48,15 +48,12 @@ function snapshot(state) {
     generation: String(state.generation), processed: String(state.processed),
     accepted: String(state.accepted),
     captains: state.captains.map(c => ({ ...c, generation: String(c.generation) })),
-    fleet: state.fleet.map(ship => ({ ...ship, following: ship.following.value ?? null,
-      berth: ship.berth.value ?? null, revision: String(ship.revision) })),
+    fleet: state.fleet.map(ship => ({ ...ship, revision: String(ship.revision) })),
   };
 }
 
 function actionValue(action) {
-  if (action === 'CastOff') return { tag: action };
   const [[tag, value]] = Object.entries(action);
-  if (tag === 'Follow') return { tag, values: [value[0], { tag: value[1] }] };
   return { tag, value };
 }
 
@@ -290,8 +287,8 @@ export class HarbourSession {
   // The UI helm: a changed helm reaches the prediction now and the wire within a frame.
   steer(helm) {
     const link = this.link, last = link?.helm;
-    if (!link || link.opening || link.peer === undefined || this.prediction.self?.berth != null) return;
-    if (last && last.turn === helm.turn && last.sheet === helm.sheet && last.anchored === helm.anchored) return;
+    if (!link || link.opening || link.peer === undefined) return;
+    if (last && last.turn === helm.turn && last.throttle === helm.throttle) return;
     return this.intent({ Steer: helm });
   }
 
@@ -299,7 +296,7 @@ export class HarbourSession {
     const link = this.link;
     if (!link || link.peer === undefined) return Promise.reject(new Refused(409));
     if (action.Steer) {
-      const helm = { turn: action.Steer.turn, sheet: action.Steer.sheet, anchored: action.Steer.anchored };
+      const helm = { turn: action.Steer.turn, throttle: action.Steer.throttle };
       link.helm = helm;
       // One send per animation frame. The first change waits behind nothing; a later one in the
       // same frame goes out on the next. A third unsent change replaces the second, so a tap
@@ -409,9 +406,9 @@ export class HarbourSession {
     return this.prediction.frame(at, sample, at !== undefined);
   }
 
-  async media(admission, action, measure) {
+  async media(admission, action) {
     return this.request('/ocean/media', { generation: String(this.link?.ticket?.generation),
-      admission, action, measure });
+      admission, action });
   }
 
   async request(path, packet) {

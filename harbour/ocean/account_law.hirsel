@@ -596,7 +596,7 @@ fn a_seat_opened_during_a_step_still_gets_its_step(parent: Dir, wall: Clock, ran
         return Error(5u64)
     }
     let context: (berths.Tables, berths.Change) = (store.copy_env(tables), Attach(clone(captain),
-        None, false))
+        None))
     let generation = match store.run(mut db, None, context, world_change) {
         Ok(Committed(done)) => {
             result.unwrap(store.durable(mut db, done.ticket))
@@ -943,12 +943,12 @@ fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir,
     let _ = provision(mut d, watcher, mut sea)
     let closed = provision(mut d, closer, mut sea)
     let kept = provision(mut d, reloader, mut sea)
-    // The reloader sails off its first place and drops anchor.
-    enqueue(kept, b"reloader", 1, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    // The reloader sails off its first place and coasts to a stop.
+    enqueue(kept, b"reloader", 1, 0, Steer(sailing.Helm(turn: 1, throttle: 1)))
     let sailed6 = sail_on(take d, mut sea, 150, list.new(), env)?
     d = take sailed6
-    enqueue(kept, b"reloader", 2, 0, Steer(sailing.Helm(turn: 0, sheet: -1, anchored: true)))
-    let sailed7 = sail_on(take d, mut sea, 30, list.new(), env)?
+    enqueue(kept, b"reloader", 2, 0, Steer(sailing.Helm(turn: 0, throttle: 0)))
+    let sailed7 = sail_on(take d, mut sea, 60, list.new(), env)?
     d = take sailed7
     let Ok(before) = ask(mut sea, b"reloader", None) else {
         return Error(1u64)

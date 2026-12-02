@@ -4,8 +4,7 @@ pkg_v1.Package(
     min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("sailing.hirsel", "sailing")],
-    compute_exports: Some(["sailing.step", "sailing.weather", "sailing.can_moor", "sailing.slot",
-        "sailing.steer_to", "sailing.edge_turn"]),
+    compute_exports: Some(["sailing.step", "sailing.weather", "sailing.edge_turn"]),
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(sources: [("sailing_law.hirsel", "sailing")], grants: [], runs: [])),
 )

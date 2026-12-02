@@ -63,10 +63,9 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Std
         }
     }
     for _ in 0u64 .. 32u64 {
-        let _ = ocean.bridge.intent(mut a, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+        let _ = ocean.bridge.intent(mut a, Steer(sailing.Helm(turn: 1, throttle: 1)))
     }
-    let turn = ocean.bridge.intent(mut b, Steer(sailing.Helm(turn: -1, sheet: -1,
-        anchored: false))) ?=> |_| bad
+    let turn = ocean.bridge.intent(mut b, Steer(sailing.Helm(turn: -1, throttle: 1))) ?=> |_| bad
     if !caught_up(mut b, clock, turn) {
         return Error(bad)
     }
@@ -77,22 +76,21 @@ pub fn main(config: Dir, clock: Clock, random: Random, tasks: Tasks, errors: Std
     if ack.accepted != turn {
         return Error(bad)
     }
-    let anchor = ocean.bridge.intent(mut b, Steer(sailing.Helm(turn: 0, sheet: 0,
-        anchored: true))) ?=> |_| bad
-    if !caught_up(mut b, clock, anchor) {
+    let stop = ocean.bridge.intent(mut b, Steer(sailing.Helm(turn: 0, throttle: 0))) ?=> |_| bad
+    if !caught_up(mut b, clock, stop) {
         return Error(bad)
     }
     let snapshot: Option[ocean.world.Snapshot] = ocean.bridge.image(b)
     let Some(final) = take snapshot else {
         return Error(bad)
     }
-    let mut held = false
+    let mut moved = false
     for ship in final.fleet {
         if ship.hull.id == b.ticket.ship {
-            held = ship.hull.speed == 0 && ship.helm.anchored && ship.hull.heading != lay
+            moved = ship.helm.throttle == 0 && ship.hull.heading != lay
         }
     }
-    if !held {
+    if !moved {
         return Error(bad)
     }
     let old_ship = b.ticket.ship

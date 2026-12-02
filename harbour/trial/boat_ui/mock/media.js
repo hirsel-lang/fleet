@@ -128,7 +128,7 @@ export class SailMedia {
   }
 
   frame(frame) {
-    window.__lastFrame = frame.ships.map(s => ({ id: s.id, owner: s.owner, self: s.isSelf, x: s.x, z: s.z }));
+    window.__lastFrame = frame.ships.map(s => ({ id: s.id, owner: s.owner, self: s.isSelf, x: s.x, z: s.z, heading: s.heading }));
     for (const ship of frame.ships) ship.lod = ship.isSelf || this.watches.get(ship.id)?.last ? 'near' : 'pennant';
   }
 

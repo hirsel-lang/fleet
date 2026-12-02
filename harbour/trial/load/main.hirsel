@@ -140,8 +140,7 @@ fn sail(take job: Job) -> Stats waits {
             }
         }
         if first_tick != None && now >= steer_at {
-            let _ = ocean.bridge.intent(mut member, Steer(sailing.Helm(turn, sheet: -1,
-                anchored: false)))
+            let _ = ocean.bridge.intent(mut member, Steer(sailing.Helm(turn, throttle: 1)))
             turn = 0 - turn
             steer_at = now + 1000000000
         }

@@ -106,27 +106,21 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let a = provision(mut d, north, mut sea)
     let b = provision(mut d, south, mut sea)
     let lay = sea.seats[1].ship.hull.heading
-    let ring = option.unwrap(sailing.mooring(0))
-    // The captain can send helm, never a pose. Both real hulls start at the ring.
-    for i in 0u64 .. 2u64 {
-        sea.seats[i].ship.hull.x = ring.x
-        sea.seats[i].ship.hull.z = ring.z
-    }
     for n in 1u64 .. 9u64 {
-        enqueue(a, b"north", n, 0, Moor(0))
+        enqueue(a, b"north", n, 0, Steer(sailing.Helm(turn: 1, throttle: 1)))
     }
-    enqueue(b, b"north", 90, 0, Moor(0))
-    enqueue(b, b"south", 1, 0, Moor(0))
-    enqueue(b, b"south", 2, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    // Impersonated command for north on south's session must be ignored.
+    enqueue(b, b"north", 90, 0, Steer(sailing.Helm(turn: -1, throttle: -1)))
+    enqueue(b, b"south", 1, 0, Steer(sailing.Helm(turn: 1, throttle: 1)))
+    enqueue(b, b"south", 2, 0, Steer(sailing.Helm(turn: 1, throttle: 1)))
     for _ in 0u64 .. 6u64 {
         let _ = beat(mut d, mut sea)
         commit(mut d)
     }
     let first = latest.read(a.snapshots)
     let second = latest.read(b.snapshots)
-    if first.processed != 8 || first.accepted != 1 || first.fleet[0].berth != Some(0u32) ||
-        first.fleet[0].revision == 0 || second.processed != 2 || second.accepted != 2 ||
-        second.fleet[1].berth != None || second.fleet[1].hull.heading == lay {
+    if first.processed != 8 || first.accepted != 8 || first.fleet[0].revision == 0 ||
+        second.processed != 2 || second.accepted != 2 || second.fleet[1].hull.heading == lay {
         return Error(1)
     }
     let Disk(db: take db, ..) = take d
@@ -139,12 +133,10 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     let mut again_disk = disk(take reopened, recovered)
     let mut fresh_sea = ocean(8004, ocean_route.CAPACITY)
     let again = provision(mut again_disk, north, mut fresh_sea)
-    let after = latest.read(again.snapshots)
-    if again.ship != a.ship || again.generation <= a.generation || after.fleet[0].hull.x !=
-        ring.x || after.fleet[0].berth != Some(0u32) {
+    if again.ship != a.ship || again.generation <= a.generation {
         return Error(2)
     }
-    let stale = persist(mut again_disk.db, recovered, Berth(b"north", a.ship, a.generation, None))
+    let stale = persist(mut again_disk.db, recovered, Vacate(b"north", a.generation))
     if let Error(Stale) = stale {} else {
         return Error(3)
     }
@@ -153,25 +145,21 @@ fn competing_captains_recover(parent: Dir, clock: Clock, random: Random, tasks: 
     Ok(())
 }
 
-// The bug: the world loop made the Store call itself, so one captain's moor commit froze
-// every ship until it returned. Here north's commit takes 500 ms of real time. Through all
-// of it the world must keep its 30 Hz, south must turn on every turn of the loop, and north
-// must not be shown moored; once the commit returns north is moored at the committed row.
+// The bug: the world loop made the Store call itself, so one captain's Store commit froze
+// every ship until it returned. Here north's Attach commit takes 500 ms of real time. Through
+// all of it the world must keep its 30 Hz, south must turn on every turn of the loop, and
+// north must not be seated until the commit returns.
 @test
-fn a_slow_moor_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, random: Random,
+fn a_slow_attach_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, random: Random,
     tasks: Tasks) -> Result[(), u64] waits {
     let (take opened, _) = fresh(parent, clock, random, tasks)
     let mut d = take opened
     let north = store.Caller(issuer: 2, subject: b"north")
     let south = store.Caller(issuer: 2, subject: b"south")
     let mut sea = ocean(8004, ocean_route.CAPACITY)
-    let a = provision(mut d, north, mut sea)
     let b = provision(mut d, south, mut sea)
-    let ring = option.unwrap(sailing.mooring(0))
-    sea.seats[0].ship.hull.x = ring.x
-    sea.seats[0].ship.hull.z = ring.z
-    enqueue(b, b"south", 1, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
-    enqueue(a, b"north", 1, 0, Moor(0))
+    enqueue(b, b"south", 1, 0, Steer(sailing.Helm(turn: 1, throttle: 1)))
+    let _ = board(mut sea, north, Some("north"))
     sea.due = None
     let mut held: Option[Write] = None
     let mut ready = 0u64
@@ -186,8 +174,8 @@ fn a_slow_moor_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, r
             return Error(1)
         }
         let before = sea.tick
-        let heading = sea.seats[1].ship.hull.heading
-        let _ = turn(mut sea, now, now + 1, d.written, d.writer)
+        let heading = sea.seats[0].ship.hull.heading
+        let mut outcomes = turn(mut sea, now, now + 1, d.written, d.writer)
         if let Ok(take write) = channel.try_receive(d.work) {
             held = Some(take write)
             ready = now + 500000000
@@ -195,20 +183,19 @@ fn a_slow_moor_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, r
         if ready == 0 {
             continue
         }
-        if sea.seats[0].ship.berth == None {
-            // The commit is still out. The image north reads must agree.
-            let shown = latest.read(a.snapshots)
-            if shown.fleet[0].berth != None || shown.accepted != 0 || shown.processed != 0 {
-                return Error(2)
-            }
-            if sea.seats[1].ship.hull.heading == heading {
-                return Error(3)
-            }
-            ticks += sea.tick - before
-            turns += 1
-        } else {
+        if let Some(Ok(_)) = seated(mut outcomes) {
             break
         }
+        // The commit is still out. Only south is afloat, and south keeps turning.
+        let shown = latest.read(b.snapshots)
+        if list.len(shown.fleet) != 1 {
+            return Error(2)
+        }
+        if sea.seats[0].ship.hull.heading == heading {
+            return Error(3)
+        }
+        ticks += sea.tick - before
+        turns += 1
         if now >= ready {
             if let Some(take write) = replace(mut held, None) {
                 let saved = result.unwrap(persist(mut d.db, d.tables, write.change))
@@ -221,15 +208,10 @@ fn a_slow_moor_commit_does_not_stop_the_other_ships(parent: Dir, clock: Clock, r
     if ticks < 14 || turns < 2 {
         return Error(5)
     }
-    let _ = turn(mut sea, host.mono_ns(clock), 1, d.written, d.writer)
-    let moored = latest.read(a.snapshots)
-    if moored.fleet[0].berth != Some(0u32) || moored.accepted != 1 || moored.fleet[0].hull.x !=
-        ring.x {
+    let _ = turn(mut sea, host.mono_ns(clock) + TICK_NS, 1, d.written, d.writer)
+    let both = latest.read(b.snapshots)
+    if list.len(both.fleet) != 2 {
         return Error(6)
-    }
-    let row = result.unwrap(persist(mut d.db, d.tables, Attach(b"north", None, false)))
-    if row.0 .occupied != Some(0u32) {
-        return Error(7)
     }
     let Disk(db: take db, ..) = take d
     result.unwrap(store.close(take db))
@@ -251,7 +233,7 @@ fn commands_apply_at_their_tick_and_lost_ticks_are_replayed(parent: Dir, clock: 
     let a = provision(mut d, north, mut sea)
     let lay = sea.seats[0].ship.hull.heading
     let aim = sea.tick + 5
-    enqueue(a, b"north", 1, aim, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
+    enqueue(a, b"north", 1, aim, Steer(sailing.Helm(turn: 1, throttle: 1)))
     for _ in 0u64 .. 5u64 {
         let _ = beat(mut d, mut sea)
         if sea.seats[0].ship.hull.heading != lay || sea.seats[0].processed != 0 {
@@ -263,7 +245,7 @@ fn commands_apply_at_their_tick_and_lost_ticks_are_replayed(parent: Dir, clock: 
         sea.seats[0].early != 5 {
         return Error(2)
     }
-    enqueue(a, b"north", 2, 0, Steer(sailing.Helm(turn: 0, sheet: -1, anchored: true)))
+    enqueue(a, b"north", 2, 0, Steer(sailing.Helm(turn: 0, throttle: 0)))
     let _ = beat(mut d, mut sea)
     if sea.seats[0].accepted != 2 || sea.seats[0].early >= 0 {
         return Error(3)
@@ -332,11 +314,11 @@ fn automatic_captains_do_not_take_a_claimed_unicode_name(parent: Dir, clock: Clo
     let mut declared = result.unwrap(store.declare(db, Migrate))
     let tables = result.unwrap(berths.schema(mut declared))
     let _ = result.unwrap(store.seal(mut db, take declared))
-    let (named, _) = persist(mut db, tables, Attach(b"device/claimed", Some("Ｇｕｅｓｔ ２"),
-        true)) ?=> |_| 1u64
-    let (auto, _) = persist(mut db, tables, Attach(b"device/auto", None, true)) ?=> |_| 2u64
-    let collision = persist(mut db, tables, Attach(b"device/other", Some("guest 2"), true))
-    let (reopened, _) = persist(mut db, tables, Attach(b"device/auto", None, true)) ?=> |_| 3u64
+    let (named, _) = persist(mut db, tables, Attach(b"device/claimed", Some(
+        "Ｇｕｅｓｔ ２"))) ?=> |_| 1u64
+    let (auto, _) = persist(mut db, tables, Attach(b"device/auto", None)) ?=> |_| 2u64
+    let collision = persist(mut db, tables, Attach(b"device/other", Some("guest 2")))
+    let (reopened, _) = persist(mut db, tables, Attach(b"device/auto", None)) ?=> |_| 3u64
     if let Error(NameTaken) = collision {} else {
         return Error(4u64)
     }
@@ -416,13 +398,12 @@ fn hull_of(mut sea: Ocean, owner: Bytes, ship: u32) -> Result[sailing.Hull, u64]
     Error(101)
 }
 
-// A guest who weighs anchor and touches nothing: helm amidships, sail on auto-trim, no other
+// A guest who presses forward and touches nothing else: helm amidships, full throttle, no other
 // hull. Where the ship is once it has sailed 150 m from where it lay, or None when land stops
 // it first (a hull that meets land stops dead, so a speed of zero is aground).
 fn sail_hands_off(seed: u64, from: sailing.Hull) -> Option[sailing.Point] {
-    let helm = sailing.Helm(turn: 0, sheet: -1, anchored: false)
+    let helm = sailing.Helm(turn: 0, throttle: 1)
     let mut hull = from
-    // At the 1.5 m/s floor 150 m takes 100 s, 3000 ticks.
     for tick in 0u64 .. 3100u64 {
         hull = sailing.step(seed, tick, hull, helm, list.new())
         if hull.speed == 0 {
@@ -511,11 +492,6 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
         list.push(mut hulls, hull_of(mut sea, guests[n].subject, seats[n].ship)?)
     }
     for a in 0u64 .. list.len(hulls) {
-        for ring in 0u32 .. 4u32 {
-            if sailing.can_moor(hulls[a], ring) {
-                return Error(1)
-            }
-        }
         let Some(_) = sail_hands_off(sea.seed, hulls[a]) else {
             return Error(6)
         }
@@ -571,11 +547,6 @@ fn new_ships_lie_clear_of_every_hull_and_ring(parent: Dir, clock: Clock, random:
             heading: places[a].heading, speed: 0)
         let Some(end) = sail_hands_off(sea.seed, from) else {
             return Error(8)
-        }
-        for ring in 0u32 .. 4u32 {
-            if !off_the_line(option.unwrap(sailing.mooring(ring)), places[a].at, end) {
-                return Error(9)
-            }
         }
         for b in 0u64 .. list.len(places) {
             if b != a && !off_the_line(places[b].at, places[a].at, end) {

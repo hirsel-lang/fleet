@@ -5,11 +5,7 @@ pub type Sail: key + codec + send {
     publication: u64,
 }
 
-pub type Action: codec + send =
-    Steer(sailing.Helm)
-    | Follow(u32, sailing.Formation)
-    | Moor(u32)
-    | CastOff
+pub type Action: codec + send = Steer(sailing.Helm)
 
 pub type Intent: codec + send {
     captain: Bytes,
@@ -21,17 +17,9 @@ pub type Intent: codec + send {
     action: Action,
 }
 
-pub type FormationSlot: codec + send {
-    leader: u32,
-    shape: sailing.Formation,
-    index: u16,
-}
-
 pub type Ship: codec + send {
     hull: sailing.Hull,
     helm: sailing.Helm,
-    following: Option[FormationSlot],
-    berth: Option[u32],
     revision: u64,
 }
 
@@ -40,7 +28,7 @@ pub type Captain: codec + shareable + send {
     name: String,
     generation: u64,
     attached: bool,
-    agent: bool
+    agent: bool,
 }
 
 pub type Snapshot: codec + shareable + send {
@@ -70,15 +58,6 @@ type Held: send {
     valid: bool,
 }
 
-// Who hears the outcome of a berth commit: the captain's Room sequence, or a gateway call.
-type Asker: send = Sequence(u64, i32) | Reply(Sender[Result[Snapshot, berths.Refusal]])
-
-// A berth change the writer holds. The ship stays as it was until the commit returns.
-type Pending: send {
-    ticket: u64,
-    asker: Asker,
-}
-
 pub type Seat: send {
     owner: Bytes,
     name: String,
@@ -92,7 +71,6 @@ pub type Seat: send {
     ship: Ship,
     inbox: Receiver[Input],
     held: List[Held],
-    pending: Option[Pending],
     // The ticket of the Seated change that tells the Store this seat is held.
     mark: Option[u64],
     snapshots: Latest[Snapshot],
@@ -175,21 +153,7 @@ const HORIZON: u64 = 60
 pub const AWAY_NS: u64 = 10000000000
 
 // New ships appear on two circles around the lighthouse, each facing straight out from it, so
-// a captain who weighs anchor and touches nothing sails away from land. The first lies 60 m
-// due west, then the bearings ARRIVAL_STEP degrees either side in turn: north, south, further
-// north, further south. When the inner circle is taken the outer one, twice as far out, fills
-// the same way on the bearings between the inner ones, so an inner ship's way out passes
-// 12.5 m from the outer places either side of it (120 m x sin 6). A bearing is an arrival only
-// when ARRIVAL_RUN ahead of it is open water for ARRIVAL_BEAM either side. The mooring rings
-// lie inside the inner circle. Every arrival is within 120 m of the lighthouse, in sight of
-// it. An arrival is free when no hull is nearer than SPAWN_CLEAR.
-//
-// How many ships the rule carries: inner neighbours lie 13.6 m apart, so a hull blocks at
-// most two of them; outer neighbours lie 27 m apart, so a hull blocks one, but for the pair
-// either side of due east (21 m). 18 inner and 22 outer bearings are arrivals: blocking all
-// forty takes 10 + 20 hulls, so an ocean of up to 30 ships always has a free arrival for the
-// next one, whether its ships are sailing, moored or held for a captain who is away. The
-// ocean's law counts this from the places themselves.
+// pressing forward sails straight into open water away from land.
 pub const SPAWN_CLEAR: i32 = 12000
 
 const ARRIVAL_RADIUS: i32 = 60000
@@ -205,7 +169,6 @@ const INNER: u64 = 27
 // The bearings 180 ± (6 + 13·k) for k up to 13 go once round the outer one.
 const ARRIVALS: u64 = 55
 
-// More than the 255 m a hands-off ship covers in 30 s at auto-trim's top speed (8.5 m/s).
 const ARRIVAL_RUN: i32 = 300000
 
 const ARRIVAL_BEAM: i32 = 6000
@@ -282,10 +245,6 @@ fn clear_of(hull: sailing.Hull, at: sailing.Point) -> bool {
     dx * dx + dz * dz >= r * r
 }
 
-// The first arrival with no hull within SPAWN_CLEAR of it, so the answer depends only on where
-// the ships in the water are, and ships that appear in one turn, each seeing the one before,
-// get different places. An ocean larger than the rule carries that blocks them all gets the
-// first.
 fn spawn(sea: Ocean) -> Arrival {
     for k in 0u64 .. ARRIVALS {
         let Some(place) = arrival(k) else {
@@ -306,14 +265,10 @@ fn spawn(sea: Ocean) -> Arrival {
 }
 
 fn restored(sea: Ocean, vessel: berths.Ownership, revision: u64) -> Ship {
-    let place = match vessel.occupied {
-        Some(ring) => Arrival(at: option.unwrap(sailing.mooring(ring)), heading: 0),
-        None => spawn(sea),
-    }
+    let place = spawn(sea)
     let at = place.at
     Ship(hull: sailing.Hull(id: vessel.ship, x: at.x, z: at.z, heading: place.heading, speed: 0),
-        helm: sailing.Helm(turn: 0, sheet: -1, anchored: true), following: None,
-        berth: vessel.occupied, revision)
+        helm: sailing.Helm(turn: 0, throttle: 0), revision)
 }
 
 // What a save that did not return a committed row means for the caller.
@@ -322,9 +277,8 @@ pub type Unsaved: send = Settled(berths.Refusal) | Unsettled
 
 pub fn detach(mut seat: Seat, until: u64) {
     seat.detached_until = Some(until)
-    seat.ship.helm.anchored = true
+    seat.ship.helm = sailing.Helm(turn: 0, throttle: 0)
     seat.ship.hull.speed = 0
-    seat.ship.following = None
 }
 
 fn issue(mut sea: Ocean, take change: berths.Change) -> u64 {
@@ -407,8 +361,7 @@ pub fn admit(mut sea: Ocean, caller: runner.Caller, name: Option[String], now: u
 // Asks the writer to open or renew a captain's seat and returns the ticket. Nothing about
 // the captain changes until `settle` hears the commit.
 pub fn board(mut sea: Ocean, caller: runner.Caller, name: Option[String]) -> u64 {
-    let recovering = seat_of(sea, caller.subject) == None
-    let ticket = issue(mut sea, Attach(clone(caller.subject), clone(name), recovering))
+    let ticket = issue(mut sea, Attach(clone(caller.subject), clone(name)))
     list.push(mut sea.opens, Opening(ticket, caller: clone(caller), ended: 0))
     ticket
 }
@@ -428,8 +381,6 @@ pub fn presence(mut sea: Ocean, ship: u32, present: bool, now: u64) {
 
 // Asks the Store to end every seat whose captain has stayed away for AWAY_NS. The seat stays
 // as it is: the commit raises the captain's generation and its trigger comes back as `leave`.
-// A captain who opened again in the meantime holds a newer generation and the Store refuses.
-// The wait starts over, so a change that did not commit is asked again.
 fn vacate(mut sea: Ocean, now: u64) {
     for i in 0u64 .. list.len(sea.seats) {
         let gone = match sea.seats[i].away {
@@ -458,20 +409,15 @@ pub fn leave(mut sea: Ocean, owner: Bytes, generation: u64) -> Option[u32] {
     if sea.seats[i].generation >= generation {
         return None
     }
-    let Seat(ship, pending: take pending, ..) = list.remove(mut sea.seats, i)
-    if let Some(Pending(asker: Reply(take to), ..)) = take pending {
-        let _ = channel.try_send(to, Error(Stale))
-    }
+    let Seat(ship, ..) = list.remove(mut sea.seats, i)
     sea.changed = true
     Some(ship.hull.id)
 }
 
 // Applies one answer from the writer. A committed Attach seats the captain from exactly the
-// row it returned; a committed berth change moors or casts off the ship. A refused commit
-// leaves the ship as it was and tells whoever asked. When the outcome is unknown the stored
-// row may already be ahead of the seat, so the seat is detached until `release`: its Room
-// peer leaves, and the captain's next open reads the committed row. A seat whose Seated
-// change did not commit is detached the same way, so the next open commits a new one.
+// row it returned. When the outcome is unknown the stored row may already be ahead of the
+// seat, so the seat is detached until `release`: its Room peer leaves, and the captain's
+// next open reads the committed row.
 pub fn settle(mut sea: Ocean, take wrote: Wrote, release: u64) -> Outcome {
     let Wrote(ticket, outcome: take outcome) = take wrote
     for o in 0u64 .. list.len(sea.opens) {
@@ -512,71 +458,7 @@ pub fn settle(mut sea: Ocean, take wrote: Wrote, release: u64) -> Outcome {
             return Adrift(sea.seats[i].ship.hull.id)
         }
     }
-    for i in 0u64 .. list.len(sea.seats) {
-        let waiting = match sea.seats[i].pending {
-            Some(pending) => pending.ticket == ticket,
-            None => false,
-        }
-        if waiting {
-            return berthed(mut sea, i, take outcome, release)
-        }
-    }
     Quiet
-}
-
-fn berthed(mut sea: Ocean, i: u64, take outcome: Result[(berths.Ownership, u64), Unsaved],
-    release: u64) -> Outcome {
-    let Some(take pending) = replace(mut sea.seats[i].pending, None) else {
-        return Quiet
-    }
-    let Pending(asker: take asker, ..) = take pending
-    sea.changed = true
-    match take outcome {
-        Ok((owner, revision)) => {
-            sea.seats[i].ship.berth = owner.occupied
-            sea.seats[i].ship.revision = revision
-            sea.seats[i].ship.following = None
-            sea.seats[i].ship.helm.anchored = true
-            sea.seats[i].ship.hull.speed = 0
-            if let Some(id) = owner.occupied {
-                let position = option.unwrap(sailing.mooring(id))
-                sea.seats[i].ship.hull.x = position.x
-                sea.seats[i].ship.hull.z = position.z
-            }
-            match take asker {
-                Sequence(n, early) => {
-                    sea.seats[i].processed = n
-                    sea.seats[i].accepted = n
-                    sea.seats[i].early = early
-                },
-                Reply(take to) => {
-                    let _ = channel.try_send(to, Ok(snapshot(sea, sea.seats[i].ship.hull.id,
-                        sea.seats[i].generation, sea.seats[i].processed, sea.seats[i].accepted,
-                        sea.seats[i].early, image(sea))))
-                },
-            }
-            Quiet
-        },
-        Error(Settled(problem)) => {
-            match take asker {
-                Sequence(n, early) => {
-                    sea.seats[i].processed = n
-                    sea.seats[i].early = early
-                },
-                Reply(take to) => {
-                    let _ = channel.try_send(to, Error(problem))
-                },
-            }
-            Quiet
-        },
-        Error(Unsettled) => {
-            detach(mut sea.seats[i], release)
-            if let Reply(take to) = take asker {
-                let _ = channel.try_send(to, Error(Storage))
-            }
-            Adrift(sea.seats[i].ship.hull.id)
-        },
-    }
 }
 
 // The committed row is the authority for the seat. Store gives each captain
@@ -585,10 +467,9 @@ fn berthed(mut sea: Ocean, i: u64, take outcome: Result[(berths.Ownership, u64),
 fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revision: u64) ->
     Session {
     let index = ship_index(sea, vessel.ship)
-    // A ship at sea keeps its pose. One whose berth differs from the row is replaced by the row.
     let ship = match index {
-        Some(i) if sea.seats[i].ship.berth == vessel.occupied => sea.seats[i].ship,
-        _ => restored(sea, vessel, revision),
+        Some(i) => sea.seats[i].ship,
+        None => restored(sea, vessel, revision),
     }
     let mark = if berths.account_captain(caller.subject) {
         Some(issue(mut sea, Seated(clone(caller.subject), vessel.generation)))
@@ -602,7 +483,7 @@ fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revis
         snapshots: latest.handle(latest_image))
     let seat = Seat(owner: clone(caller.subject), name: clone(vessel.name), detached_until: None,
         away: None, generation: vessel.generation, processed: 0, accepted: 0, early: 0, ship,
-        inbox: take inbox, held: list.new(), pending: None, mark, snapshots: take latest_image)
+        inbox: take inbox, held: list.new(), mark, snapshots: take latest_image)
     if let Some(i) = index {
         sea.seats[i] = take seat
     } else {
@@ -613,141 +494,35 @@ fn attach(mut sea: Ocean, caller: runner.Caller, vessel: berths.Ownership, revis
     take session
 }
 
-fn same_formation(a: sailing.Formation, b: sailing.Formation) -> bool {
-    match (a, b) {
-        (Line, Line) => true,
-        (Vee, Vee) => true,
-        (Grid, Grid) => true,
-        _ => false,
+fn perform(mut seat: Seat, action: Action) -> bool {
+    let Steer(helm) = action
+    if helm.turn < -1 || helm.turn > 1 || helm.throttle < -1 || helm.throttle > 1 {
+        return false
     }
-}
-
-fn free_slot(ships: List[Ship], ship: u32, leader: u32, shape: sailing.Formation) -> Option[
-    FormationSlot] {
-    let mut next = leader
-    for _ in 0u64 .. list.len(ships) {
-        if next == ship {
-            return None
-        }
-        let mut seen = false
-        let mut parent: Option[u32] = None
-        for candidate in ships {
-            if candidate.hull.id == next {
-                seen = true
-                if let Some(slot) = candidate.following {
-                    parent = Some(slot.leader)
-                }
-                break
-            }
-        }
-        if !seen {
-            return None
-        }
-        let Some(id) = parent else {
-            break
-        }
-        next = id
-    }
-    for i in 0u64 .. list.len(ships) {
-        let mut used = false
-        for candidate in ships {
-            if let Some(slot) = candidate.following {
-                if candidate.hull.id != ship && slot.leader == leader && same_formation(slot.shape,
-                    shape) && (int.widen(slot.index) : u64) == i {
-                    used = true
-                }
-            }
-        }
-        if !used {
-            return Some(FormationSlot(leader, shape, index: int.narrow(i)))
-        }
-    }
-    None
-}
-
-// What a command does to its ship: nothing, a change made now, or a berth change that must
-// commit before the ship shows it.
-type Act: send = Refused | Done | Save(berths.Change)
-
-fn perform(mut seat: Seat, ships: List[Ship], action: Action) -> Act {
-    let ship_id = seat.ship.hull.id
-    match action {
-        Steer(helm) => {
-            if seat.ship.berth != None || helm.turn < -1 || helm.turn > 1 || helm.sheet < -1 ||
-                helm.sheet > 100 {
-                return Refused
-            }
-            seat.ship.helm = helm
-            seat.ship.following = None
-            Done
-        },
-        Follow(leader, shape) => {
-            if seat.ship.berth != None {
-                return Refused
-            }
-            let Some(slot) = free_slot(ships, ship_id, leader, shape) else {
-                return Refused
-            }
-            seat.ship.following = Some(slot)
-            seat.ship.helm.anchored = false
-            Done
-        },
-        _ => {
-            let ring = match action {
-                Moor(id) => Some(id),
-                _ => None
-            }
-            if let Some(_) = seat.pending {
-                return Refused
-            }
-            if ring == seat.ship.berth {
-                return Refused
-            }
-            if let Some(id) = ring {
-                if !sailing.can_moor(seat.ship.hull, id) {
-                    return Refused
-                }
-            }
-            Save(Berth(clone(seat.owner), ship_id, seat.generation, ring))
-        },
-    }
+    seat.ship.helm = helm
+    true
 }
 
 // Applies one due command. Returns whether the ship changed.
-fn apply(mut sea: Ocean, i: u64, ships: List[Ship], take held: Held) -> bool {
+fn apply(mut sea: Ocean, i: u64, take held: Held) -> bool {
     let Held(intent: take intent, early, valid) = take held
     if sea.seats[i].owner != intent.captain || sea.seats[i].ship.hull.id != intent.ship ||
         sea.seats[i].generation != intent.generation || intent.sequence <= sea.seats[i].processed {
         return false
     }
-    let step = if valid {
-        perform(mut sea.seats[i], ships, intent.action)
+    if valid && perform(mut sea.seats[i], intent.action) {
+        sea.seats[i].processed = intent.sequence
+        sea.seats[i].accepted = intent.sequence
+        sea.seats[i].early = early
+        true
     } else {
-        Refused
-    }
-    match take step {
-        Refused => {
-            sea.seats[i].processed = intent.sequence
-            sea.seats[i].early = early
-            false
-        },
-        Done => {
-            sea.seats[i].processed = intent.sequence
-            sea.seats[i].accepted = intent.sequence
-            sea.seats[i].early = early
-            true
-        },
-        Save(take change) => {
-            // The sequence is neither processed nor accepted until the commit returns.
-            let ticket = issue(mut sea, take change)
-            sea.seats[i].pending = Some(Pending(ticket, asker: Sequence(intent.sequence, early)))
-            false
-        },
+        sea.seats[i].processed = intent.sequence
+        sea.seats[i].early = early
+        false
     }
 }
 
-// Answers a gateway call for one captain. A berth change keeps `reply` until its commit
-// returns; everything else answers now.
+// Answers a gateway call for one captain.
 pub fn access(mut sea: Ocean, owner: Bytes, generation: Option[u64], action: Option[Action],
     take reply: Sender[Result[Snapshot, berths.Refusal]]) {
     let Some(i) = seat_of(sea, owner) else {
@@ -760,21 +535,11 @@ pub fn access(mut sea: Ocean, owner: Bytes, generation: Option[u64], action: Opt
         return
     }
     if let Some(command) = action {
-        let fleet = image(sea)
-        match perform(mut sea.seats[i], fleet, command) {
-            Refused => {
-                let _ = channel.try_send(reply, Error(Invalid))
-                return
-            },
-            Done => {
-                sea.changed = true
-            },
-            Save(take change) => {
-                let ticket = issue(mut sea, take change)
-                sea.seats[i].pending = Some(Pending(ticket, asker: Reply(take reply)))
-                return
-            },
+        if !perform(mut sea.seats[i], command) {
+            let _ = channel.try_send(reply, Error(Invalid))
+            return
         }
+        sea.changed = true
     } else if generation != None {
         let _ = channel.try_send(reply, Ok(clone(latest.read(sea.seats[i].snapshots))))
         return
@@ -808,8 +573,7 @@ fn gather(mut seat: Seat, tick: u64) {
 }
 
 // One simulation tick. Each captain's commands apply in sequence order, each at the tick it
-// aimed for or at once when that tick has passed. A seat waiting on a berth commit holds its
-// later commands until the commit returns. Only the final accepted helm is integrated.
+// aimed for or at once when that tick has passed. Only the final accepted helm is integrated.
 fn advance(mut sea: Ocean) {
     let mut ships = image(sea)
     let tick = sea.tick
@@ -819,9 +583,6 @@ fn advance(mut sea: Ocean) {
         }
         gather(mut sea.seats[i], tick)
         loop {
-            if let Some(_) = sea.seats[i].pending {
-                break
-            }
             if list.len(sea.seats[i].held) == 0 {
                 break
             }
@@ -829,7 +590,7 @@ fn advance(mut sea: Ocean) {
                 break
             }
             let next = list.remove(mut sea.seats[i].held, 0)
-            if apply(mut sea, i, ships, take next) {
+            if apply(mut sea, i, take next) {
                 ships[i] = sea.seats[i].ship
             }
         }
@@ -840,24 +601,7 @@ fn advance(mut sea: Ocean) {
     }
     for i in 0u64 .. list.len(ships) {
         let ship = ships[i]
-        let mut helm = ship.helm
-        if let Some(slot) = ship.following {
-            let mut found = false
-            for hull in hulls {
-                if hull.id == slot.leader {
-                    helm = sailing.steer_to(ship.hull, sailing.slot(hull, slot.shape, slot.index),
-                        helm.sheet)
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                sea.seats[i].ship.following = None
-                helm.turn = 0
-            }
-        }
-        sea.seats[i].ship.helm = helm
-        sea.seats[i].ship.hull = sailing.step(sea.seed, sea.tick, ship.hull, helm, hulls)
+        sea.seats[i].ship.hull = sailing.step(sea.seed, sea.tick, ship.hull, ship.helm, hulls)
     }
     sea.tick += 1
 }
@@ -873,8 +617,6 @@ pub fn due(sea: Ocean, now: u64) -> u64 {
 // One turn of the world, and it never waits. It applies the writer's answers, steps every
 // tick due by `now` (a stall is caught up, at most CATCH_UP ticks), hands new durable
 // changes to the writer and publishes an image every third tick or after a settled change.
-// A change the writer has no room for is refused as Storage; it never reached the Store.
-// The writer is gone only if its task ended, and the world cannot work without it.
 pub fn turn(mut sea: Ocean, now: u64, release: u64, answers: Receiver[Wrote], writer: Sender[
     Write]) -> List[Outcome] {
     let mut outcomes: List[Outcome] = list.new()
@@ -884,8 +626,6 @@ pub fn turn(mut sea: Ocean, now: u64, release: u64, answers: Receiver[Wrote], wr
         }
         list.push(mut outcomes, settle(mut sea, take wrote, release))
     }
-    // The first tick is due at once and the next on the grid; the grid then hands back at
-    // most CATCH_UP - 1 more overdue ticks after a stall.
     let mut pulse = match replace(mut sea.due, None) {
         Some(kept) => kept,
         None => Beat(grid: option.unwrap(std.time.ticker(now - now % TICK_NS, TICK_NS, CATCH_UP -

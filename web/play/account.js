@@ -125,6 +125,7 @@ export class Account {
     return data;
   }
 
+  connect() { return this.send('POST', '/boat/connect', {}); }
   attach(org, sandboxId) { return this.send('POST', '/boat/attach', { org, id: sandboxId }); }
   create(org, environment) {
     return this.send('POST', '/boat/create', environment ? { org, environment } : { org });

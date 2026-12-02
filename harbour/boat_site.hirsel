@@ -519,7 +519,7 @@ fn boat_guest(mut tickets: List[BoatTicket], service: BoatService, digest: Bytes
     }
     boat_due(mut tickets[i], now)
     let state = exchange_media(service.media, image, media.seats.Request(
-        generation: member.generation, admission, action: take request, measure: None), 0,
+        generation: member.generation, admission, action: take request), 0,
         true) ?=> |take failure| media.seats.status(failure)
     if leaving {
         let _ = list.remove(mut tickets, i)

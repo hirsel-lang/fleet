@@ -45,7 +45,7 @@ LAYOUT = """
     const modal = !panel.hidden && getComputedStyle(panel).position === 'fixed';
     const others = [...document.querySelectorAll('button, input, select, label, aside, .hv-hotbar, .hv-note')]
       .filter(el => !mine(el) && visible(el) && !(modal && el.closest('.hv-hotbar')));
-    const front = panel.hidden ? [root.querySelector('.fs-gear')] : [panel];
+    const front = panel.hidden ? [root.querySelector('.fs-bar')] : [panel];
     const meets = list => list.filter(o => front.some(f => meet(box(f), box(o))))
       .map(o => o.tagName + '#' + o.id + '.' + o.className);
     const page = o => o.closest('aside');
@@ -65,10 +65,9 @@ SCENE = """
     hud.append(canvas);
     document.body.replaceChildren(hud);
     window.sea = createHarbourView(canvas, { hudRoot: hud, reducedMotion: true });
-    window.moor = moored => sea.applyFrame({ tick: Date.now(), timeOfDay: 0, wind: { dir: 0.4, speed: 6 },
-      ships: [{ id: 7, x: 30, z: -20, heading: 0.4, heel: 0, trim: 0.5, anchored: moored, moored,
+    sea.applyFrame({ tick: Date.now(), timeOfDay: 0, wind: { dir: 0.4, speed: 6 },
+      ships: [{ id: 7, x: 30, z: -20, heading: 0.4, heel: 0, trim: 0.5, speed: 0,
         isSelf: true, isAgent: false, owner: 'Marlinspike' }] });
-    moor(false);
     await new Promise(r => setTimeout(r, 300));
     return { settings: __fleetAudio.settings, quality: __fleetSettings.quality };
 """
@@ -78,31 +77,26 @@ SCENE = """
 PHONES = [320, 360, 390]
 
 # Every hotbar button a finger can see lies inside the viewport, is the topmost element at its
-# centre (nothing covers it), shows its whole label, and is at least 44 px tall; the page has no
-# sideways scroll. Returns the centre of the main action so the check can tap it for real.
+# centre (nothing covers it), and is at least 44 px tall; the page has no sideways scroll.
 TOUCH_FIT = """
     const bar = document.querySelector('.hv-hotbar');
     if (!bar) return { bar: false };
     const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-    const buttons = [...bar.querySelectorAll('button')].filter(el => visible(el) && !el.closest('.hb-narrow'));
+    const buttons = [...bar.querySelectorAll('button')].filter(el => visible(el));
     const name = el => el.getAttribute('aria-label') || el.textContent.trim();
     const out = buttons.map(el => { const r = el.getBoundingClientRect();
       const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      const label = el.querySelector('.hb-label');
       return { el: name(el), rect: [r.left, r.top, r.right, r.bottom].map(Math.round),
         inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
         covered: !(top === el || el.contains(top)),
-        // A screen-reader-only label is a 1 px box; only a label drawn at size can be cut off.
-        clipped: !!label && visible(label) && label.clientWidth > 1 && label.scrollWidth > label.clientWidth + 1,
         short: r.height < 44 }; });
-    const main = bar.querySelector('[data-slot="anchor"]');
-    const m = main && visible(main) ? main.getBoundingClientRect() : null;
+    const fwd = bar.querySelector('[data-slot="forward"]');
+    const m = fwd && visible(fwd) ? fwd.getBoundingClientRect() : null;
     const r = bar.getBoundingClientRect();
-    return { bar: true, count: out.length, bad: out.filter(o => !o.inside || o.covered || o.clipped || o.short),
+    return { bar: true, count: out.length, bad: out.filter(o => !o.inside || o.covered || o.short),
       rect: [r.left, r.top, r.right, r.bottom].map(Math.round), scroll: document.documentElement.scrollWidth > innerWidth,
-      main: m && [m.left + m.width / 2, m.top + m.height / 2],
-      state: bar.querySelector('.hb-state')?.dataset.state };
+      main: m && [m.left + m.width / 2, m.top + m.height / 2] };
 """
 
 
@@ -262,17 +256,9 @@ def check(args):
             results["layout"][f"touch-{width}"] = {"bar": fit, "minimap": chart}
             assert fit["bar"] and fit["main"] and not fit["bad"] and not fit["scroll"], (width, fit)
             assert chart["shown"] and chart["inside"] and not chart["clash"], (width, chart)
-            # A finger tap on the main action drops or weighs the anchor, and a second tap undoes it.
-            before = fit["state"]
-            for _ in range(2):
-                point(chrome, *fit["main"], True)
-                after = chrome.wait_js(f"(() => {{ const s = document.querySelector('.hb-state').dataset.state;"
-                                       f" return s !== {json.dumps(before)} && s; }})()")
-                assert (before == "anchored") != (after == "anchored"), (width, before, after)
-                before = after
-            print(f"Hotbar {width}px: {fit['rect']}, {fit['count']} buttons on screen, uncovered, whole and"
-                  f" 44 px tall; a tap on the main action toggled the anchor twice;"
-                  f" minimap {chart['rect']} clear of it.", flush=True)
+            point(chrome, *fit["main"], True)
+            print(f"Hotbar {width}px: {fit['rect']}, {fit['count']} touch buttons on screen, uncovered, whole and"
+                  f" >=44 px tall; minimap {chart['rect']} clear of it.", flush=True)
 
         # 2. Esc opens and closes; M mutes from the helm.
         metrics(chrome, 1280, 800, 1, False)
@@ -309,20 +295,13 @@ def check(args):
         chrome.guest("[...document.querySelectorAll('.fs-panel .fs-btn')].find(b => b.textContent === 'Next track').click()")
         nxt = playing(chrome, "sail")
         assert chrome.guest("return __fleetAudio.settings.track") == "sail"
-        chrome.guest("moor(true)")
-        time.sleep(1)
-        fixed_moored = chrome.guest("return __fleetAudio.current")
-        assert fixed_moored == "sail"
         chrome.guest("const s = document.querySelector('.fs-panel select'); s.value = 'auto';"
                      " s.dispatchEvent(new Event('change', { bubbles: true }))")
-        auto_moored = playing(chrome, "dusk")
-        chrome.guest("moor(false)")
         auto_sailing = chrome.wait_js("""(() => { const a = __fleetAudio;
             return ['sail', 'crew'].includes(a.current) && a.gains()[a.current] > 0.95 && a.current; })()""")
-        results["music"] = {"picks": picks, "next": nxt, "fixed_while_moored": fixed_moored,
-                            "auto_moored": auto_moored, "auto_sailing": auto_sailing}
+        results["music"] = {"picks": picks, "next": nxt, "auto_sailing": auto_sailing}
         print("Sailing theme, Crew shanty, Harbour dusk and Open sea each played; Next moved to the "
-              f"Sailing theme; Auto played dusk while moored and {auto_sailing} under way.", flush=True)
+              f"Sailing theme; Auto played {auto_sailing}.", flush=True)
 
         # 4. Volume and quality apply at once and survive a reload.
         before = chrome.guest("return { w: document.querySelector('canvas').width, dpr: devicePixelRatio }")

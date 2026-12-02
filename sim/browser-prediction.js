@@ -3,7 +3,7 @@ const { Prediction } = await import('/net/prediction.js');
 const { load } = await import('/net/sailing/index.js');
 const wasm = await (await fetch('/net/sailing/compute.wasm')).arrayBuffer();
 const tickMs = 1000 / 30;
-const straight = { turn: 0, sheet: -1, anchored: false };
+const straight = { turn: 0, throttle: 1 };
 
 // A predictor whose sailing steps are recorded by the world tick each one starts from.
 async function predictor() {
@@ -16,22 +16,17 @@ async function predictor() {
 }
 
 // A scripted world and link. World tick k happens at k * tickMs and every third tick is
-// published. The hull sails due east into the wind: seed 0 keeps the wind within 20° of east,
-// so sailing.step holds the paddling floor of 1500 mm/s, exactly 50 mm per tick. A command
-// takes `up` ms to the world, which takes it on its next tick, holds it until the tick it aims
-// at, and reports how early it came. An image takes `down` ms back, and the first one a
-// further `stale` ms (a seat is admitted with the image already published). `hold(from, until)`
-// withholds every image due in that window and delivers them together at its end.
+// published. Under full throttle at top speed (9000 mm/s), the hull travels 300 mm per tick.
 function voyage(view, link) {
-  const sent = [], x0 = 40000;
+  const sent = [], x0 = -350000;
   let next = 0, sequence = 0, hold = null, last;
   const image = tick => {
     const done = sent.findLast(c => Math.max(c.aim, c.taken) <= tick);
     return { seed: '0', tick: String(tick), processed: String(done?.sequence ?? 0),
       accepted: String(done?.sequence ?? 0), early: done ? done.aim - done.taken : 0, generation: '1', ship: 1,
       captains: [{ ship: 1, name: 'First', generation: '1', agent: false }],
-      fleet: [{ hull: { id: 1, x: x0 + 50 * tick, z: 40000, heading: 0, speed: 1500 },
-        helm: straight, berth: null, following: null }] };
+      fleet: [{ hull: { id: 1, x: x0 + 300 * tick, z: 40000, heading: 0, speed: 9000 },
+        helm: straight }] };
   };
   const due = tick => {
     const at = tick * tickMs + link.down + (tick ? 0 : link.stale ?? 0);
@@ -40,21 +35,17 @@ function voyage(view, link) {
   const voyage = {
     link,
     hold(from, until) { hold = [from, until]; },
-    // Sends a command that leaves the helm as it is.
     steer(at, up = link.up) {
       const aim = Number(view.helm(BigInt(++sequence), straight, at));
       sent.push({ sequence, aim, taken: Math.ceil((at + up) / tickMs) });
     },
-    // Delivers every image due by `at`, then renders one frame there.
     frame(at) {
       for (; due(next) <= at; next += 3) view.correct(image(next), due(next));
       const own = view.frame(at).ships[0], mm = own.x * 1000;
-      // Ticks the own ship is drawn ahead of the world as on-time images show it.
-      const lead = (mm - x0) / 50 - (at - link.down) / tickMs;
+      const lead = (mm - x0) / 300 - (at - link.down) / tickMs;
       const moved = last ? mm - last.mm : 0;
       return last = { at, mm, lead, moved, bend: last ? moved - last.moved : 0 };
     },
-    // Renders 60 Hz frames from the first image up to `until`, steering every `every` ms when given.
     run(until, every) {
       const frames = [];
       for (let at = last ? last.at + 1000 / 60 : due(0); at <= until; at += 1000 / 60) {
@@ -75,15 +66,14 @@ for (const [want, trip] of [[2, 0], [8, 100], [24, 370]]) laws['gap at lead ' + 
   sea.run(40000, 500);
   const before = sea.run(45000).at(-1);
   if (Math.abs(before.lead - want) > 2) throw Error(`lead ${before.lead} is not near ${want}`);
-  // The gap ends as the image of tick 1440 arrives, so the newest image released is on time.
   const end = 1440 * tickMs + trip;
   sea.hold(end - 1500, end);
   const frames = sea.run(end + 1000);
-  // 50 mm per tick is 1.5 mm/ms.
+  // 300 mm per tick is 9.0 mm/ms.
   const speed = frames.map(f => f.moved / (1000 / 60));
   const seen = { lead: before.lead, slowest: Math.min(...speed), fastest: Math.max(...speed),
     correction: Math.max(...frames.map(f => Math.abs(f.bend))) };
-  if (seen.slowest < 1.35 || seen.fastest > 1.65 || seen.correction > 4) throw Error(JSON.stringify(seen));
+  if (seen.slowest < 8.1 || seen.fastest > 9.9 || seen.correction > 12) throw Error(JSON.stringify(seen));
   return seen;
 };
 
@@ -112,7 +102,6 @@ laws['stale first image'] = async () => {
 laws['22 images in one frame'] = async () => {
   const { view, stepped } = await predictor(), sea = voyage(view, { up: 10, down: 10 });
   const before = sea.run(5000, 500).at(-1);
-  // The images of ticks 153 to 216 arrive together as the last of them is due.
   const end = 216 * tickMs + 10;
   sea.hold(end - 2190, end);
   sea.run(end - 1000 / 60);
@@ -127,7 +116,7 @@ laws['22 images in one frame'] = async () => {
 };
 
 // A frame gap of 5 s (a hidden tab) picks the ship up from the newest image without
-// simulating the time in between. That image is up to 3 ticks old when the frame comes.
+// simulating the time in between.
 laws['5 s between frames'] = async () => {
   const { view, stepped } = await predictor(), sea = voyage(view, { up: 10, down: 10 });
   const before = sea.run(5000, 500).at(-1);
@@ -135,14 +124,11 @@ laws['5 s between frames'] = async () => {
   const back = sea.frame(before.at + 5000), steps = stepped.length - from;
   const next = sea.frame(back.at + 1000 / 60);
   const seen = { steps, lead: [before.lead, back.lead], moved: next.moved };
-  if (steps > before.lead + 5 || Math.abs(back.lead - before.lead) > 1 || Math.abs(next.moved - 25) > 2.5)
+  if (steps > before.lead + 5 || Math.abs(back.lead - before.lead) > 1 || Math.abs(next.moved - 150) > 15)
     throw Error(JSON.stringify(seen));
   return seen;
 };
 
-// The replay a burst or a command causes, for the allocation law check-session.py runs under
-// the heap sampler: a warm predictor on the unwrapped binding re-steps its own ship from the
-// newest image `times` times and returns how many steps each replay took.
 {
   const view = new Prediction(await load(wasm)), sea = voyage(view, { up: 10, down: 10 });
   sea.run(5000, 500);
@@ -165,44 +151,42 @@ for (const [name, law] of Object.entries(laws)) {
 }
 if (failed.length) throw Error(failed.join('\n'));
 
-// Port and starboard formation slots project to the matching sides of the screen.
+// Port and starboard ships project to the matching sides of the screen at every cardinal heading.
 const { view } = await predictor();
-const ship = (id, x) => ({ hull: { id, x, z: 40000, heading: 0, speed: 6000 }, helm: straight,
-  berth: null, following: null });
+const ship = (id, x, z = 40000, heading = 0, speed = 6000) => ({
+  hull: { id, x, z, heading, speed }, helm: straight,
+});
 const first = { seed: '8004', tick: '10', processed: '0', accepted: '0', early: 0, generation: '1', ship: 1,
   fleet: [ship(1, 40000), ship(2, 80000)],
   captains: [{ ship: 1, name: 'north', generation: '1', agent: false },
     { ship: 2, name: 'south', generation: '1', agent: false }] };
 for (const heading of [0, 90, 180, 270]) {
-  const leader = { ...first.fleet[0].hull, heading };
-  const limits = { bytes: 1048576n, steps: 1000000n };
-  const followers = [0, 1].map(index => {
-    const slot = view.compute.sailing.slot(leader, { tag: 'Vee' }, index, limits).value;
-    return { ...ship(index + 2, slot.x), hull: { ...leader, ...slot, id: index + 2 } };
-  });
+  const rad = heading * Math.PI / 180;
+  // Port is +90 deg in model (cos, sin) -> (-sin, cos); starboard is (sin, -cos).
+  const port = ship(2, Math.round(40000 - Math.sin(rad) * 20000), Math.round(40000 + Math.cos(rad) * 20000), heading);
+  const starboard = ship(3, Math.round(40000 + Math.sin(rad) * 20000), Math.round(40000 - Math.cos(rad) * 20000), heading);
   view.reset();
-  view.correct({ ...first, fleet: [{ ...first.fleet[0], hull: leader }, ...followers],
+  view.correct({ ...first, fleet: [ship(1, 40000, 40000, heading), port, starboard],
     captains: [...first.captains, { ship: 3, name: 'third', generation: '1', agent: false }] }, 100);
-  const [bow, port, starboard] = view.frame(100).ships;
+  const [bow, left, right] = view.frame(100).ships;
   const screenX = p => -(p.x - bow.x) * Math.cos(bow.heading) + (p.z - bow.z) * Math.sin(bow.heading);
-  if (!(screenX(port) < 0 && screenX(starboard) > 0))
+  if (!(screenX(left) < 0 && screenX(right) > 0))
     throw Error('Port projects to screen right at chart heading ' + heading);
 }
 
-// An anchor dropped locally holds from the tick its command aims at, through an image that
-// has not processed it, and lifts when the world says it processed a different helm.
+// A local turn command predicts immediately, survives an image that has not processed it,
+// and reconciles once the world processes it with a different helm.
 view.reset();
-view.correct(first, 100);
-view.helm(1n, { ...straight, anchored: true }, 100);
-const held = view.frame(171).ships[0].x;
-if (view.frame(195).ships[0].x !== held) throw Error('unacknowledged anchor drifted');
-const next = { ...first, tick: '13', fleet: [ship(1, 41000), ship(2, 81000)] };
-view.correct(next, 200);
-if (view.frame(200).ships[0].x !== held) throw Error('correction snapped at receipt');
-for (let i = 1; i <= 8; i++) view.correct({ ...next, tick: String(13 + 3 * i) }, 200 + 100 * i);
-const settled = view.frame(1050).ships[0];
-if (Math.abs(settled.x - 41) > .01 || !settled.anchored) throw Error('replay lost the predicted anchor');
-view.correct({ ...next, tick: '40', processed: '1', accepted: '1' }, 1100);
-const released = view.frame(1250).ships[0];
-if (released.anchored || released.x <= 41) throw Error('acknowledged anchor was replayed');
+view.correct({ ...first, fleet: [ship(1, 40000, 40000, 0, 0), ship(2, 80000)] }, 100);
+const beforeH = view.frame(100).ships[0].heading;
+view.helm(1n, { turn: 1, throttle: 0 }, 100);
+const turnedH = view.frame(260).ships[0].heading;
+if (turnedH === beforeH) throw Error('unacknowledged turn was not predicted');
+const next = { ...first, tick: '13', fleet: [ship(1, 40000, 40000, 0, 0), ship(2, 80000)] };
+view.correct(next, 260);
+if (Math.abs(view.frame(260).ships[0].heading - turnedH) > 0.01) throw Error('correction snapped at receipt');
+view.correct({ ...next, tick: '20', processed: '1', accepted: '1',
+  fleet: [{ hull: { id: 1, x: 40000, z: 40000, heading: 0, speed: 0 }, helm: { turn: 0, throttle: 0 } }, ship(2, 80000)] }, 400);
+const settled = view.frame(1100).ships[0];
+if (settled.turn !== 0) throw Error('acknowledged helm was replayed');
 return report;

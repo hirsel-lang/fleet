@@ -147,12 +147,12 @@ def deployed_room(origin, prior_profile):
             browsers.append((browser, browser.guest(bootstrap)))
         for index, (captain, opening) in enumerate(browsers):
             await_move = browsers[1 - index][0]
-            captain.guest("await session.intent({Steer: {turn: -1, sheet: -1, anchored: false}})")
+            captain.guest("await session.intent({Steer: {turn: -1, throttle: 1}})")
             await_move.wait_js(f"""(() => {{
                 const ship = session.prediction.current?.fleet.find(s => s.hull.id === {opening["ship"]});
                 return ship && (ship.hull.x !== {opening["x"]} || ship.hull.z !== {opening["z"]});
             }})()""")
-            captain.guest("await session.intent({Steer: {turn: 0, sheet: -1, anchored: true}})")
+            captain.guest("await session.intent({Steer: {turn: 0, throttle: 0}})")
         print("PASS two fresh guests each observed the other ship move", flush=True)
         if prior_profile is not None:
             previous = Chrome(port, args, work, prior_profile, netlog=False)

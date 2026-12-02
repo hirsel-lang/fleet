@@ -1,115 +1,84 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light"><meta name="theme-color" content="#FCF6EA">
-<title>Fleet · Ocean</title><link rel="stylesheet" href="./harbour.css"></head>
+<title>Fleet</title><link rel="stylesheet" href="./harbour.css"></head>
 <body>
 <main id="harbour">
 <canvas id="water"></canvas>
 
 <section id="deck" class="deck" aria-label="Your ship">
-  <div class="deck-top">
   <header class="deck-head">
     <svg class="pennant" viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 21V3"/><path d="M5.5 4h12.5l-3.5 4.5 3.5 4.5H5.5"/></svg>
     <div class="who">
-      <span id="captain" class="deck-name">Joining the ocean…</span>
+      <span id="captain" class="deck-name">Joining…</span>
       <span id="kind" class="deck-kind">Guest</span>
     </div>
-    <button id="rename-open" class="icon" type="button" aria-expanded="false" aria-controls="rename" title="Rename your ship">
+    <button id="rename-open" class="icon" type="button" aria-expanded="false" aria-controls="rename" title="Rename">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13 7l4 4"/></svg>
       <span class="sr-only">Rename your ship</span></button>
-    <button id="desk-toggle" class="icon" type="button" aria-expanded="false" aria-controls="desk" title="Ship's desk">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
-      <span class="sr-only">Ship's desk</span></button>
   </header>
-  <p id="status" class="deck-status" role="status" aria-live="polite"></p>
+
+  <div id="notice" class="notice" role="status" hidden>
+    <span id="notice-text"></span>
+    <button id="notice-close" class="icon small" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/></svg><span class="sr-only">Dismiss</span></button>
   </div>
-  <div id="notice" class="notice" role="alert" hidden><span id="notice-text"></span>
-    <button id="notice-close" class="icon small" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/></svg><span class="sr-only">Dismiss</span></button></div>
+
+  <form id="rename" class="rename" hidden novalidate>
+    <label for="name">Ship name</label>
+    <div class="row">
+      <input id="name" autocomplete="off" spellcheck="false" aria-describedby="rename-error">
+      <button class="secondary small" type="submit">Save</button>
+      <button id="rename-cancel" class="ghost small" type="button">Cancel</button>
+    </div>
+    <p id="rename-error" class="error" role="alert"></p>
+  </form>
 
   <form id="signin" class="cta" method="post" action="/auth/boat/start">
     <input type="hidden" name="csrf" id="signin-csrf" value="">
     <button id="signin-button" class="primary" type="submit">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15.5h18l-3 4.5H6z"/><path d="M11 3.5v9H5.5z"/><path d="M13.5 6.5l5 6h-5z"/></svg>
-      Sign in with boat</button>
-    <span class="cta-note">Put your boat desktop on your sail.</span>
+      Sign in with Boat</button>
+    <span class="cta-note">Put your desktop on your sail</span>
   </form>
 
-  <form id="rename" class="rename" hidden novalidate>
-    <label for="name">Ship name</label>
-    <div class="row"><input id="name" autocomplete="off" spellcheck="false" aria-describedby="rename-help rename-error">
-      <button class="secondary" type="submit">Save</button><button id="rename-cancel" class="ghost" type="button">Cancel</button></div>
-    <p id="rename-help" class="hint">1 to 24 characters. Names are unique on the ocean.</p>
-    <p id="rename-error" class="error" role="alert"></p>
-  </form>
-
-  <div id="desk" class="desk" hidden>
-    <section id="desktop" class="panel" aria-labelledby="desktop-h" hidden>
-      <h2 id="desktop-h">Desktop</h2>
-      <div id="phase" class="phase" role="status" aria-live="polite" hidden>
-        <span class="dot" aria-hidden="true"></span><span id="phase-text"></span>
-        <button id="phase-retry" class="ghost small" type="button" hidden>Retry</button>
+  <div id="boat-panel" class="stack" hidden>
+    <div id="phase" class="phase" role="status" aria-live="polite" hidden>
+      <span class="dot" aria-hidden="true"></span>
+      <span id="phase-text"></span>
+      <button id="phase-retry" class="ghost small" type="button" hidden>Try again</button>
+    </div>
+    <p id="missing" class="hint warn" hidden></p>
+    <button id="focus-desktop" class="primary" type="button" hidden>Open desktop</button>
+    <div id="control" class="control" hidden>
+      <p id="control-state" class="control-state" hidden></p>
+      <div id="grant-row" class="row" hidden>
+        <label for="controller" class="sr-only">Nearby captain</label>
+        <select id="controller"></select>
+        <button id="grant" class="secondary small" type="button">Share control</button>
       </div>
-      <p id="missing" class="hint warn" hidden></p>
-
-      <form id="attach" class="stack" hidden>
-        <label for="org">Boat place</label>
-        <select id="org"></select>
-        <fieldset id="targets"><legend>Running sandboxes</legend><div id="target-list" class="choices"></div></fieldset>
-        <button id="attach-button" class="secondary" type="submit" disabled>Use this running sandbox</button>
-        <p class="hint">Attaching uses a sandbox that is already running. Fleet starts nothing new.</p>
-      </form>
-
-      <form id="create" class="stack create" hidden>
-        <h3>New desktop</h3>
-        <label id="env-label" for="env" hidden>Environment</label>
-        <input id="env" autocomplete="off" spellcheck="false" hidden>
-        <ul id="terms" class="terms"></ul>
-        <button id="create-button" class="primary" type="submit">Create desktop</button>
-      </form>
-
-      <div id="live" class="stack" hidden>
-        <button id="focus-desktop" class="primary" type="button">Open my desktop</button>
-        <div id="control" class="control">
-          <p id="control-state" class="control-state"></p>
-          <div id="grant-row" class="row">
-            <label for="controller" class="sr-only">Nearby captain</label>
-            <select id="controller"></select>
-            <button id="grant" class="secondary" type="button">Give control</button>
-          </div>
-          <button id="takeback" class="secondary" type="button" hidden>Take back control</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="driving" class="panel" aria-labelledby="driving-h" hidden>
-      <h2 id="driving-h">Shared with you</h2>
-      <p id="driving-text"></p>
-      <button id="driving-open" class="primary" type="button">Open their desktop</button>
-    </section>
-
-    <section id="nearby" class="panel" aria-labelledby="nearby-h" hidden>
-      <h2 id="nearby-h">Desktops nearby</h2>
-      <div id="nearby-list" class="stack"></div>
-    </section>
-
-    <details class="panel fold" id="link-panel">
-      <summary><h2 id="link-h">Connection</h2><span id="media-state" class="meta" role="status"></span></summary>
-      <div class="stack">
-        <div class="row"><button id="rejoin" class="ghost" type="button">Reconnect media</button>
-          <label class="check"><input type="checkbox" id="tcp"> TCP relay only</label></div>
-        <p><a href="/measure">Measure this device</a></p>
-      </div>
-    </details>
-
-    <section id="account" class="panel" aria-labelledby="account-h" hidden>
-      <div class="panel-head"><h2 id="account-h">Boat account</h2>
-        <button id="disconnect" class="danger small" type="button" aria-describedby="disconnect-help">Disconnect boat</button></div>
-      <p id="cleanup" class="hint" role="status"></p>
-      <p id="disconnect-help" class="hint">Returns you to this device's guest ship. A desktop Fleet created is deleted; an attached one keeps running.</p>
-    </section>
+      <button id="takeback" class="secondary small" type="button" hidden>Take back control</button>
+    </div>
+    <p id="cleanup" class="hint" role="status" hidden></p>
+    <div class="boat-foot">
+      <button id="disconnect" class="ghost small" type="button">Sign out</button>
+    </div>
   </div>
-  <button id="reconnect" class="secondary" type="button" hidden>Reconnect now</button>
-  <button id="reload" class="secondary" type="button" hidden>Reload page</button>
+
+  <section id="driving" class="panel" aria-labelledby="driving-h" hidden>
+    <h2 id="driving-h">Shared with you</h2>
+    <p id="driving-text"></p>
+    <button id="driving-open" class="primary small" type="button">Open desktop</button>
+  </section>
+
+  <section id="nearby" class="panel" aria-labelledby="nearby-h" hidden>
+    <h2 id="nearby-h">Nearby desktops</h2>
+    <div id="nearby-list" class="stack"></div>
+  </section>
 </section>
+
+<div id="offline" class="offline" role="status" aria-live="polite" hidden>
+  <span id="offline-text">Reconnecting…</span>
+  <button id="reload" class="primary small" type="button" hidden>Reload</button>
+</div>
 </main>
 <script type="module" src="./harbour.js"></script></body></html>
