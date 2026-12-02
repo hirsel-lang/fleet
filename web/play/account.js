@@ -23,7 +23,8 @@ async function readJson(reply) {
 function project(raw) {
   const s = raw ?? {};
   const caps = s.capabilities ?? s;
-  const phase = { bound: 'starting', deleting: 'cleanup' }[s.phase] ?? s.phase ?? 'none';
+  const phase = s.standing === 'needs_consent' ? 'blocked' :
+    ({ bound: 'starting', deleting: 'cleanup' }[s.phase] ?? s.phase ?? 'none');
   const missing = ['sandbox.read', 'desktop', 'exec', 'sandbox.create', 'sandbox.delete-own']
     .filter(scope => !s.scopes?.includes(scope));
   return {
@@ -125,7 +126,7 @@ export class Account {
     return data;
   }
 
-  connect() { return this.send('POST', '/boat/connect', {}); }
+  connect(retry = false) { return this.send('POST', '/boat/connect', { retry }); }
   attach(org, sandboxId) { return this.send('POST', '/boat/attach', { org, id: sandboxId }); }
   create(org, environment) {
     return this.send('POST', '/boat/create', environment ? { org, environment } : { org });

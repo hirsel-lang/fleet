@@ -160,7 +160,8 @@ export class HarbourSession {
           }
         },
         onPublication: unit => {
-          if (link.account && unit.handle === link.account.id) return this.readAccount(link);
+          if (link.account && unit.tag === 'Batch' &&
+            unit.content.some(change => change.handle === link.account.id)) return this.readAccount(link);
           if (!link.room || unit.tag !== 'Ended' || unit.handle !== link.room.id) return;
           const reason = unit.reason;
           this.refuse(link, new Refused(undefined,

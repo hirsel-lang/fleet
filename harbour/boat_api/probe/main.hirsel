@@ -27,6 +27,7 @@ pub fn main(argv: Args, vars: Env, net: Net, clock: Clock, tasks: Tasks, fixture
         Transport(Http(InvalidRequest)) => "discovery request was invalid",
         Transport(_) => "discovery transport failed",
         Response => "discovery response rejected",
+        BadResponse(_) => "discovery response rejected",
         Refused(_, _) => "discovery HTTP refused",
         Config => "discovery configuration refused",
     }

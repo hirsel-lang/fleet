@@ -13,6 +13,21 @@ const REPLAY_CUTOFF_MS: u64 = 45000
 
 const CREATE_HORIZON_MS: u64 = 82800000
 
+const CREATE_FAILED: String = "create failed"
+
+const CAPTURE_FAILED: String = "capture failed"
+
+pub const TARGET_STALE: String = "desktop target stale"
+
+// Namespaces the frozen create key for the single automatic replacement.
+pub const REPLACEMENT_KEY_PREFIX: String = "replace-"
+
+pub type CreatePlan: codec + send {
+    intent: String,
+    key: String,
+    body: Bytes,
+}
+
 const NAME_PREFIX: String = "Captain"
 
 // A step holds its chain for this long. The lease trigger is committed with the
@@ -64,6 +79,8 @@ pub type Step: codec + send =
     | Released
     | Hold(String)
     | PauseCapture
+    | CaptureFailed(u64, bool, Option[CreatePlan])
+    | CreateFailed(u64)
 
 // The argument of a chain's trigger.
 pub type Wake: codec + send {
@@ -77,6 +94,7 @@ pub type Task: codec + send {
     user: String,
     lane: u8,
     serial: u64,
+    tries: u64,
     work: Work,
 }
 
@@ -92,6 +110,7 @@ pub type Op: codec + send =
     | Disconnect(Credential, Fresh)
     | Attach(Credential, String, String, u64)
     | Create(Credential, String, Option[String], String, String, Bytes, u64)
+    | RetryDesktop(Credential, Option[CreatePlan])
     | Load(String)
     | RefreshBegin(String, u64, Option[u64])
     | RefreshDone(String, u64, berths.Staged)
@@ -663,18 +682,29 @@ fn fence_all(mut tx: store.Tx, tables: berths.Tables, user: String) -> Result[()
     quiet(mut tx, tables, user, EXPIRY)?
     if let Some(take found_binding) = store.fetch(tx, t.bindings, user) ?=> |_| Storage {
         let mut binding = take found_binding
-        match bphase(binding.phase) {
-            0 => {
+        let phase: berths.BindingPhase = clone(binding.phase)
+        match take phase {
+            Unresolved(reason) if reason == CAPTURE_FAILED => {
+                binding.phase = Retiring
+                store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+                let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
+            },
+            Unresolved(reason) if reason == TARGET_STALE => {
+                release_target(mut tx, t, binding)?
+                let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
+                quiet(mut tx, tables, user, BIND)?
+            },
+            Planned => {
                 // Never sent: cancel without any provider effect.
                 let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
                 quiet(mut tx, tables, user, BIND)?
             },
-            1 => {
+            Issued => {
                 binding.phase = Unresolved(string.from("create outcome unknown at disconnect"))
                 store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
                 quiet(mut tx, tables, user, BIND)?
             },
-            2 => {
+            Bound => {
                 binding.phase = Retiring
                 store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
                 let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
@@ -703,6 +733,54 @@ fn capture_allowed(grant: berths.Grant, at: u64) -> bool {
     }
     at < grant.fleet_expires && has(grant.scopes, "sandbox.read") && has(grant.scopes, "desktop") &&
         has(grant.scopes, "exec")
+}
+
+fn create_allowed(grant: berths.Grant, at: u64) -> bool {
+    capture_allowed(grant, at) && has(grant.scopes, "sandbox.create") && has(grant.scopes,
+        "sandbox.delete-own")
+}
+
+fn planned(take org: String, take environment: Option[String], take plan: CreatePlan, epoch: u64,
+    at: u64) -> Result[berths.Binding, Fault] {
+    if string.byte_len(plan.intent) < 16 || string.byte_len(plan.key) < 32 || list.len(plan.body) ==
+        0 || list.len(plan.body) > 4096 {
+        return Error(Invalid)
+    }
+    let CreatePlan(intent: take intent, key: take key, body: take body) = take plan
+    Ok(berths.Binding(phase: Planned, intent: take intent, provenance: Owned, org: take org,
+        environment: take environment, body: take body, key: take key, target: None, epoch,
+        created_at: at, deadline: at + CREATE_HORIZON_MS, operation: None))
+}
+
+fn release_target(mut tx: store.Tx, t: berths.Private, binding: berths.Binding) -> Result[(),
+    Fault] {
+    if let Some(id) = view binding.target {
+        let _ = store.delete(mut tx, t.targets, target_key(binding.org, id)) ?=> |_| Storage
+    }
+    Ok(())
+}
+
+fn replacement_org(binding: berths.Binding) -> String {
+    if binding.environment == None {
+        string.from("personal")
+    } else {
+        clone(binding.org)
+    }
+}
+
+fn replace_binding(mut tx: store.Tx, t: berths.Private, binding: berths.Binding,
+    take plan: CreatePlan, epoch: u64, at: u64) -> Result[berths.Binding, Fault] {
+    let next = planned(replacement_org(binding), clone(binding.environment), take plan, epoch, at)?
+    release_target(mut tx, t, binding)?
+    Ok(take next)
+}
+
+fn binding_lease(tx: store.Tx, t: berths.Private, user: String, serial: u64) -> Result[bool,
+    Fault] {
+    match store.fetch(tx, t.chains, berths.Slot(user: clone(user), lane: BIND)) ?=> |_| Storage {
+        Some(chain) => Ok(chain.leased && chain.serial == serial),
+        None => Ok(false),
+    }
 }
 
 fn current_publication(tx: store.Tx, tables: berths.Tables, ship: u32, row: berths.Publication,
@@ -787,7 +865,12 @@ fn phase_text(p: berths.BindingPhase) -> String {
         Bound => "bound",
         Retiring => "retiring",
         Deleting => "deleting",
-        Unresolved(_) => "unresolved",
+        Unresolved(reason) => if reason == CREATE_FAILED || reason == CAPTURE_FAILED || reason ==
+            TARGET_STALE {
+            "retry"
+        } else {
+            "unresolved"
+        },
     })
 }
 
@@ -1052,20 +1135,57 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             if grant.epoch != epoch {
                 return Error(Stale)
             }
-            for wanted in["sandbox.create", "sandbox.delete-own", "sandbox.read", "desktop",
-                "exec"] {
-                if !has(grant.scopes, wanted) {
-                    return Error(Forbidden)
-                }
+            if !create_allowed(grant, at) {
+                return Error(Forbidden)
             }
-            if string.byte_len(intent) < 16 || string.byte_len(key) < 32 || list.len(body) == 0 ||
-                list.len(body) > 4096 {
-                return Error(Invalid)
+            let binding = planned(take org, take environment, CreatePlan(intent: take intent,
+                key: take key, body: take body), epoch, at)?
+            store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
+            let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
+            Ok(Viewed(view_of(tx, tables, row)?))
+        },
+        RetryDesktop(take c, take plan) => {
+            let row = cookie_row(tx, t, c)?
+            let Some(user) = view row.user else {
+                return Error(Unauthorized)
             }
-            let binding = berths.Binding(phase: Planned, intent: take intent, provenance: Owned,
-                org: take org, environment: take environment, body: take body, key: take key,
-                target: None, epoch, created_at: at, deadline: at + CREATE_HORIZON_MS,
-                operation: None)
+            let Some(grant) = store.fetch(tx, t.grants, user) ?=> |_| Storage else {
+                return Error(Unauthorized)
+            }
+            if !capture_allowed(grant, at) {
+                return Error(Forbidden)
+            }
+            let Some(take found) = store.fetch(tx, t.bindings, user) ?=> |_| Storage else {
+                return Error(Stale)
+            }
+            let mut binding = take found
+            let phase: berths.BindingPhase = clone(binding.phase)
+            match take phase {
+                Unresolved(reason) if reason == TARGET_STALE => {
+                    let Some(take frozen) = take plan else {
+                        return Error(Stale)
+                    }
+                    if !create_allowed(grant, at) {
+                        return Error(Forbidden)
+                    }
+                    binding = replace_binding(mut tx, t, binding, take frozen, grant.epoch, at)?
+                },
+                Unresolved(reason) if reason == CAPTURE_FAILED => {
+                    binding.phase = Bound
+                },
+                Unresolved(reason) if reason == CREATE_FAILED => {
+                    if !create_allowed(grant, at) {
+                        return Error(Forbidden)
+                    }
+                    if at >= binding.deadline {
+                        return Error(Expired)
+                    }
+                    // Replay the original frozen create, which may have reached Boat.
+                    binding.phase = Issued
+                    binding.epoch = grant.epoch
+                },
+                _ => return Ok(Viewed(view_of(tx, tables, row)?)),
+            }
             store.put(mut tx, t.bindings, user, binding) ?=> |_| Storage
             let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
             Ok(Viewed(view_of(tx, tables, row)?))
@@ -1273,10 +1393,7 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                         4 => {},
                         _ => return Error(Stale),
                     }
-                    if let Some(id) = view binding.target {
-                        let _ = store.delete(mut tx, t.targets, target_key(binding.org,
-                            id)) ?=> |_| Storage
-                    }
+                    release_target(mut tx, t, binding)?
                     let _ = store.delete(mut tx, t.bindings, user) ?=> |_| Storage
                     quiet(mut tx, tables, user, BIND)?
                     settle(mut tx, tables, user)?
@@ -1291,6 +1408,40 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
                     }
                     retire_publication(mut tx, t, account.ship)?
                     return Ok(Done)
+                },
+                CaptureFailed(serial, stale, take plan) => {
+                    if bphase(binding.phase) != 2 || !binding_lease(tx, t, user, serial)? {
+                        return Error(Stale)
+                    }
+                    let Some(account) = store.fetch(tx, t.accounts, user) ?=> |_| Storage else {
+                        return Error(Missing)
+                    }
+                    retire_publication(mut tx, t, account.ship)?
+                    if stale && !string.starts_with(binding.key, REPLACEMENT_KEY_PREFIX) {
+                        if let (Some(take frozen), Some(grant)) = (take plan, store.fetch(tx,
+                            t.grants, user) ?=> |_| Storage) {
+                            if create_allowed(grant, at) {
+                                let next = replace_binding(mut tx, t, binding, take frozen,
+                                    grant.epoch, at)?
+                                store.put(mut tx, t.bindings, user, next) ?=> |_| Storage
+                                let _ = arm(mut tx, tables, user, BIND, AfterCommit, 0, false)?
+                                return Ok(Done)
+                            }
+                        }
+                    }
+                    binding.phase = Unresolved(string.from(if stale {
+                        TARGET_STALE
+                    } else {
+                        CAPTURE_FAILED
+                    }))
+                    quiet(mut tx, tables, user, BIND)?
+                },
+                CreateFailed(serial) => {
+                    if bphase(binding.phase) > 1 || !binding_lease(tx, t, user, serial)? {
+                        return Error(Stale)
+                    }
+                    binding.phase = Unresolved(string.from(CREATE_FAILED))
+                    quiet(mut tx, tables, user, BIND)?
                 },
                 Hold(take reason) => {
                     binding.phase = Unresolved(take reason)
@@ -1342,8 +1493,8 @@ pub fn change(mut tx: store.Tx, tables: berths.Tables, caller: runner.Caller, ta
             let serial = arm(mut tx, tables, slot.user, slot.lane, At(at + lease), tries + 1, true)?
             let grant = store.fetch(tx, t.grants, slot.user) ?=> |_| Storage
             let binding = store.fetch(tx, t.bindings, slot.user) ?=> |_| Storage
-            Ok(Taken(Task(user: clone(slot.user), lane: slot.lane, serial, work: Work(now: at,
-                grant, binding))))
+            Ok(Taken(Task(user: clone(slot.user), lane: slot.lane, serial, tries: tries + 1,
+                work: Work(now: at, grant, binding))))
         },
         Retry(take user, lane, serial) => {
             let slot = berths.Slot(user: clone(user), lane)

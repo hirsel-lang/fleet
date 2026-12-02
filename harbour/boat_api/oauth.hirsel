@@ -15,6 +15,7 @@ pub type Error =
     Config
     | Transport(std.http_client.FetchError)
     | Response
+    | BadResponse(u16)
     | Refused(u16, Option[String])
 
 pub type Endpoints: codec + send {
@@ -149,7 +150,9 @@ pkg fn object(status: u16, take body: Bytes, expected: u16) -> Result[String, Er
                         for known in["invalid_client", "invalid_grant", "idempotency_in_progress",
                             "idempotency_key_reused", "org_required", "scope_forbidden",
                             "insufficient_scope", "not_found", "sandbox_not_found", "rate_limited",
-                            "quota_exceeded"] {
+                            "quota_exceeded", "machine_not_running", "desktop_not_ready",
+                            "boat_starting", "sandbox_starting", "sandbox_not_ready",
+                            "sandbox_resuming", "browser_not_ready"] {
                             if code == known {
                                 reason = Some(string.from(known))
                                 break
@@ -161,7 +164,7 @@ pkg fn object(status: u16, take body: Bytes, expected: u16) -> Result[String, Er
         }
         return Error(Refused(status, take reason))
     }
-    Ok(string.from_utf8(take body) ?=> |_| Response)
+    Ok(string.from_utf8(take body) ?=> |_| BadResponse(status))
 }
 
 fn allowed(p: Provider, endpoints: Endpoints) -> bool {
@@ -357,6 +360,11 @@ pkg fn api_base(p: Provider) -> String {
 
 pkg fn api(p: Provider, token: Bytes, method: String, url: String, body: Bytes, take extra: List[
     std.http_client.Header]) -> Result[(u16, Bytes), Error] waits {
+    api_until(p, token, method, url, body, take extra, 8000)
+}
+
+fn api_until(p: Provider, token: Bytes, method: String, url: String, body: Bytes, take extra: List[
+    std.http_client.Header], deadline_ms: u64) -> Result[(u16, Bytes), Error] waits {
     let mut headers = take extra
     list.push(mut headers, std.http_client.Header(name: "Authorization", value: Protected(
         b"Bearer ", unwrap(p, token)?)))
@@ -365,7 +373,7 @@ pkg fn api(p: Provider, token: Bytes, method: String, url: String, body: Bytes, 
         list.push(mut headers, header("Content-Type", b"application/json"))
         list.push(mut segments, Plain(clone(body)))
     }
-    request(p, method, url, take headers, take segments, 8000)
+    request(p, method, url, take headers, take segments, deadline_ms)
 }
 
 pub fn identity(p: Provider, token: Bytes) -> Result[Identity, Error] waits {
@@ -394,6 +402,7 @@ pub type Sandbox: codec + send {
     name: String,
     state: String,
     intent: Option[String],
+    desktop: bool,
 }
 
 pub type Page: codec + send {
@@ -401,7 +410,7 @@ pub type Page: codec + send {
     next: Option[String],
 }
 
-pub type Created: codec + send = Ready(String) | InProgress | Later(u64)
+pub type Desktop = Ready | Provisioning(u16)
 
 pub type Deletion: codec + send = Deleting(String)
 
@@ -438,39 +447,31 @@ fn sandbox_of(value: View[std.json.Json]) -> Result[Sandbox, Error] {
         },
         Error(_) => None,
     }
-    Ok(Sandbox(id: take id, name: take name, state: read_text(value, "state")?,
-        intent: take intent))
+    Ok(Sandbox(id: take id, name: take name, state: read_text(value, "state")?, intent: take intent,
+        desktop: if let Ok(True) = field(value, "desktopAvailable") {
+        true
+    } else {
+        false
+    }))
 }
 
-/// Sends one create with the frozen body and Idempotency-Key. A replayed key returns the
-/// original sandbox; an in-flight key asks the caller to wait.
-pub fn create(p: Provider, token: Bytes, org: String, key: String, body: Bytes) -> Result[Created,
+// A replayed key returns the original sandbox. Only its ID is required while it starts.
+pub fn create(p: Provider, token: Bytes, org: String, key: String, body: Bytes) -> Result[String,
     Error] waits {
     let mut extra: List[std.http_client.Header] = list.new()
     list.push(mut extra, header("Idempotency-Key", string.as_bytes(key)))
     let url = org_url(p, "/sandboxes", org)?
     let (status, take reply) = api(p, token, "POST", url, body, take extra)?
-    if status == 429 || status == 503 {
-        return Ok(Later(5000))
-    }
-    if status == 409 {
-        return match object(status, take reply, 202) {
-            Error(Refused(_, Some(code))) if code == "idempotency_in_progress" => Ok(InProgress),
-            Error(take e) => Error(take e),
-            Ok(_) => Error(Response),
-        }
-    }
-    let ok = if status == 200 {
-        200u16
+    let text = object(status, take reply, if status == 200 {
+        200
     } else {
-        202u16
-    }
-    let text = object(status, take reply, ok)?
+        202
+    })?
     region r {
-        let value = std.json.parse(r, text) ?=> |_| Response
-        let Sandbox(id: take id, name: _, state: _, intent: _) = sandbox_of(field(value,
-            "sandbox")?)?
-        Ok(Ready(take id))
+        let value = std.json.parse(r, text) ?=> |_| BadResponse(status)
+        let row = field(value, "sandbox") ?=> |_| BadResponse(status)
+        let id = read_text(row, "id") ?=> |_| BadResponse(status)
+        Ok(path_id(id) ?=> |_| BadResponse(status))
     }
 }
 
@@ -486,13 +487,13 @@ pub fn sandboxes(p: Provider, token: Bytes, org: String, cursor: Option[String])
         list.new())?
     let text = object(status, take reply, 200)?
     region r {
-        let value = std.json.parse(r, text) ?=> |_| Response
-        let Arr(items) = field(value, "sandboxes")? else {
-            return Error(Response)
+        let value = std.json.parse(r, text) ?=> |_| BadResponse(status)
+        let Arr(items) = field(value, "sandboxes") ?=> |_| BadResponse(status) else {
+            return Error(BadResponse(status))
         }
         let mut out: List[Sandbox] = list.new()
         for item in items {
-            list.push(mut out, sandbox_of(item)?)
+            list.push(mut out, sandbox_of(item) ?=> |_| BadResponse(status))
             if list.len(out) >= 200 {
                 break
             }
@@ -563,25 +564,32 @@ pub fn sandbox_receipt(text: String) -> Result[Sandbox, Error] {
 pub fn sandbox(p: Provider, token: Bytes, org: String, id: String) -> Result[Sandbox, Error] waits {
     let url = org_url(p, join("/sandboxes/", path_id(id)?), org)?
     let (status, take body) = api(p, token, "GET", url, b"", list.new())?
-    let found = sandbox_receipt(object(status, take body, 200)?)?
+    let found = sandbox_receipt(object(status, take body, 200)?) ?=> |_| BadResponse(status)
     if found.id != id {
-        return Error(Response)
+        return Error(BadResponse(status))
     }
     Ok(found)
 }
 
-pub fn desktop_ready(p: Provider, token: Bytes, org: String, id: String) -> Result[bool,
+pub fn desktop_ready(p: Provider, token: Bytes, org: String, id: String) -> Result[Desktop,
     Error] waits {
     let path = join(join("/sandboxes/", path_id(id)?), "/desktop?vnc=1")
     let (status, take body) = api(p, token, "POST", org_url(p, path, org)?, b"{}", list.new())?
-    let text = object(status, take body, 200)?
+    let text = object(status, take body, if status == 202 {
+        202
+    } else {
+        200
+    })?
     region r {
-        let value = std.json.parse(r, text) ?=> |_| Response
+        let value = std.json.parse(r, text) ?=> |_| BadResponse(status)
         if let Ok(True) = field(value, "provisioning") {
-            return Ok(false)
+            return Ok(Provisioning(status))
         }
-        let url = read_text(value, "desktopUrl")?
-        Ok(string.starts_with(url, "https://"))
+        let url = read_text(value, "desktopUrl") ?=> |_| BadResponse(status)
+        if status != 200 || !string.starts_with(url, "https://") {
+            return Error(BadResponse(status))
+        }
+        Ok(Ready)
     }
 }
 
@@ -598,21 +606,21 @@ pub fn capture_digest(p: Provider, token: Bytes, org: String, id: String, comman
     std.json.push_typed(mut text, fmt, Command(command: clone(command), timeoutSeconds: 30),
         mut scratch) ?=> |_| Response
     let path = join(join("/sandboxes/", path_id(id)?), "/commands")
-    let (status, take body) = api(p, token, "POST", org_url(p, path, org)?, string.as_bytes(text),
-        list.new())?
+    let (status, take body) = api_until(p, token, "POST", org_url(p, path, org)?, string.as_bytes(
+        text), list.new(), 40000)?
     let reply = object(status, take body, 200)?
     region r {
-        let value = std.json.parse(r, reply) ?=> |_| Response
-        let exit = field(value, "exitCode")?
+        let value = std.json.parse(r, reply) ?=> |_| BadResponse(status)
+        let exit = field(value, "exitCode") ?=> |_| BadResponse(status)
         if std.json.as_u64(exit) != Some(0) {
-            return Error(Response)
+            return Error(BadResponse(status))
         }
-        let output = read_text(value, "stdout")?
-        let row = std.json.parse(r, std.string.trim_ascii(output)) ?=> |_| Response
-        if read_text(row, "helper")? != artifact {
-            return Error(Response)
+        let output = read_text(value, "stdout") ?=> |_| BadResponse(status)
+        let row = std.json.parse(r, std.string.trim_ascii(output)) ?=> |_| BadResponse(status)
+        if read_text(row, "helper") ?=> |_| BadResponse(status) != artifact {
+            return Error(BadResponse(status))
         }
-        Ok(read_text(row, "ticket")?)
+        Ok(read_text(row, "ticket") ?=> |_| BadResponse(status))
     }
 }
 

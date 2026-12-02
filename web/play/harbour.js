@@ -484,6 +484,7 @@ function phaseView(st) {
   if (connectingBoat) return ['busy', 'Starting your desktop…'];
   if (connectError) return ['bad', connectError, true];
   const b = st.binding;
+  if (b.phase === 'retry') return ['bad', 'Could not start your desktop.', true];
   if (ownLive) return ['live', 'Desktop on your sail'];
   switch (b.phase) {
     case 'none':
@@ -516,8 +517,9 @@ function phaseView(st) {
 
 function maybeAutoConnect(force = false) {
   const st = account.state;
-  if (!st.signedIn || ownLive || connectingBoat) return;
-  if (st.binding.phase !== 'none') {
+  if (!st.signedIn || connectingBoat) return;
+  const retryBinding = force && st.binding.phase === 'retry';
+  if (!retryBinding && (ownLive || st.binding.phase !== 'none')) {
     connectError = null;
     return;
   }
@@ -527,7 +529,7 @@ function maybeAutoConnect(force = false) {
   connectingBoat = true;
   connectError = null;
   renderAccount();
-  void account.connect().then(async () => {
+  void account.connect(force).then(async () => {
     connectingBoat = false;
     connectError = null;
     await applyAccount();

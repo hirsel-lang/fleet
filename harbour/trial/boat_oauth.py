@@ -71,6 +71,7 @@ class Boat:
         self.idempotency = {}
         self.operations = {}
         self.capture = None
+        self.desktop_cases = {}
         self.modes = {}
         self.next_user = None
         self.authorizations = []
@@ -126,6 +127,11 @@ class MockServer(http.server.ThreadingHTTPServer):
         if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError)):
             return
         super().handle_error(request, client_address)
+
+
+def sandbox_receipt(sandbox):
+    return {**{k: sandbox[k] for k in ("id", "name", "state", "labels")},
+            "desktopAvailable": sandbox.get("desktopAvailable", True)}
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -222,17 +228,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.boat.count(user, "sandbox")
             sandbox = self.boat.sandboxes.get(target.group(1))
             org = query.get("org", [""])[0]
-            if not sandbox or user not in sandbox["visible"] or sandbox["org"] != org:
+            if (not sandbox or sandbox["state"] == "deleted" or user not in sandbox["visible"]
+                    or sandbox["org"] != org):
                 return self.fail(404, "not_found")
-            return self.reply(200, {"sandbox": {k: sandbox[k] for k in ("id", "name", "state", "labels")}})
+            return self.reply(200, {"sandbox": sandbox_receipt(sandbox)})
         if url.path == "/api/v1/sandboxes":
             self.boat.count(user, "list")
             org = query.get("org", [""])[0]
             rows = [s for s in self.boat.sandboxes.values()
                     if s["org"] == org and user in s["visible"] and s["state"] != "deleted"]
             return self.reply(200, {"sandboxes": [
-                {"id": s["id"], "name": s["name"], "state": s["state"], "labels": s["labels"]}
-                for s in rows], "pageInfo": {"nextCursor": None}})
+                sandbox_receipt(s) for s in rows], "pageInfo": {"nextCursor": None}})
         match = re.fullmatch(r"/api/v1/deletion-operations/(bdop_\w+)", url.path)
         if match:
             self.boat.count(user, "poll")
@@ -310,13 +316,30 @@ class Provider(http.server.BaseHTTPRequestHandler):
             target, operation = desktop.groups()
             sandbox = self.boat.sandboxes.get(target)
             org = urllib.parse.parse_qs(url.query).get("org", [""])[0]
-            if (not self.boat.capture or not sandbox or user != "u-alice"
+            fixture = self.boat.desktop_cases.get(user)
+            if (not (fixture or (self.boat.capture and user == "u-alice")) or not sandbox
                     or user not in sandbox["visible"] or sandbox["org"] != org):
                 return self.fail(403, "forbidden")
             if operation == "desktop":
                 self.boat.count(user, "desktop")
-                return self.reply(200, {"desktopUrl": "https://desktop.invalid"})
+                check(urllib.parse.parse_qs(url.query).get("vnc") == ["1"], "wrong desktop mode")
+                if fixture:
+                    if sandbox.get("desktop_refusal"):
+                        return self.fail(sandbox["desktop_refusal"], "desktop_unavailable")
+                    for status in (200, 202):
+                        if self.boat.once(f"provision-{status}"):
+                            self.boat.count(user, f"provision-{status}")
+                            return self.reply(status, {"ok": True, "type": "desktop.provisioning",
+                                                       "provisioning": True})
+                return self.reply(200, {"ok": True, "type": "desktop.url", "success": True,
+                                        "mode": "vnc", "desktopUrl": "https://desktop.invalid"})
             self.boat.count(user, "capture")
+            if fixture:
+                check(self.boat.n(user, "provision-200") == self.boat.n(user, "provision-202") == 1,
+                      "guest bootstrap ran while Boat was still provisioning")
+                return self.reply(200, {"ok": True, "type": "command.finished", "success": True,
+                                        "timedOut": False, "exitCode": 0, "stderr": "",
+                                        "stdout": json.dumps({"helper": fixture, "ticket": "23" * 32})})
             return self.reply(200, self.boat.capture(json.loads(raw)))
         if url.path == "/api/v1/sandboxes":
             org = urllib.parse.parse_qs(url.query).get("org", [""])[0]
@@ -341,6 +364,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
                     sid = f"sbx_{self.boat.serial}"
                     sandbox = {"id": sid, "name": body["name"], "state": "running", "org": org,
                                "labels": body.get("labels", {}), "visible": {user}, "owner": user}
+                    if user in self.boat.desktop_cases and self.boat.counts[user]["charged"] == 2:
+                        sandbox["desktop_refusal"] = 422
                     self.boat.sandboxes[sid] = sandbox
                     self.boat.idempotency[(user, org, key)] = {"id": sid, "body": raw}
             self.boat.hold_create.wait(60)
@@ -763,7 +788,7 @@ def pushed_sign_out(chrome, origin, account):
 
 
 def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=None, revoked=None,
-              harbour_port=0, page=None):
+              harbour_port=0, page=None, desktop_browser=None):
     boat = Boat()
     boat.capture = capture
     boat.users = {
@@ -776,6 +801,7 @@ def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=N
         "u-grace": {"login": "grace", "display": "Grace", "scopes": SCOPES, "lifetime": 3600},
         "u-heidi": {"login": "heidi", "display": "Heidi", "scopes": SCOPES, "lifetime": 3600},
         "u-iris": {"login": "iris", "display": "Iris", "scopes": SCOPES, "lifetime": 3600},
+        "u-jane": {"login": "jane", "display": "Jane", "scopes": SCOPES, "lifetime": 3600},
     }
     server_tls, client_tls, pem = tls_contexts(root)
     httpd = MockServer(("127.0.0.1", 0), Provider)
@@ -1045,6 +1071,12 @@ def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=N
             revoked[1]()
 
         # POST /boat/connect re-attaches an existing Fleet sandbox directly, or auto-creates one.
+        boat.sandboxes["sbx_runner"] = {
+            "id": "sbx_runner", "name": "hirsel-runner-base", "state": "running",
+            "desktopAvailable": False, "org": "personal",
+            "labels": {"fleet.intent": "leftover"}, "visible": {"u-bob", "u-jane"},
+            "owner": "u-bob",
+        }
         boat.sandboxes["sbx_fleet_existing"] = {
             "id": "sbx_fleet_existing", "name": "fleet-existing", "state": "running",
             "org": "personal", "labels": {"fleet.intent": "existing"}, "visible": {"u-bob"},
@@ -1052,12 +1084,52 @@ def lifecycle(root, origin, started=None, signed_in=None, capture=None, pixels=N
         }
         status, body = bob.json("POST", "/boat/connect", {})
         check(status == 200 and body["target"] == "sbx_fleet_existing" and body["provenance"] == "borrowed",
-              f"bob /boat/connect did not reattach existing Fleet sandbox: {status} {body}")
+              f"bob /boat/connect did not reattach existing Fleet sandbox: {status}")
         status2, body2 = bob.json("POST", "/boat/connect", {})
         check(status2 == 200 and body2["target"] == "sbx_fleet_existing",
-              f"repeated /boat/connect changed binding: {status2} {body2}")
+              f"repeated /boat/connect changed binding: {status2}")
         check(boat.n("u-bob", "charged") == 0, "reattaching existing Fleet sandbox charged a create")
         law("POST /boat/connect reattaches an existing Fleet sandbox idempotently without creating")
+
+        jane = sign_in("u-jane")
+        status, _ = jane.json("POST", "/boat/connect", {})
+        check(status == 202, f"connect attached a runner without a desktop ({status})")
+        first = wait_for(lambda: bound_view(jane), "connect never created a desktop")["target"]
+        check(first != "sbx_runner" and boat.sandboxes[first]["labels"].get("fleet.intent"),
+              "connect did not create a Fleet sandbox")
+        law("connect skips a running headless sandbox even when it carries a Fleet label")
+
+        if desktop_browser is not None:
+            boat.desktop_cases["u-jane"] = hashlib.sha256(
+                (root / "web/guest/desktop.py").read_bytes()).hexdigest()
+            boat.sandboxes[first]["state"] = "deleted"
+            desktop_browser.go(origin + "/blank.html")
+            for name, value in jane.cookies.items():
+                desktop_browser.call("POST", "/cookie", {"cookie": {
+                    "name": name, "value": value, "path": "/", "httpOnly": True}})
+            desktop_browser.go(origin + "/")
+            failed = wait_for(lambda: (v := jane.session())["phase"] == "retry" and v,
+                              "the second stale target never reached Retry")
+            replacement = failed["target"]
+            check(replacement and replacement != first, "deleted binding never re-provisioned")
+            desktop_browser.wait_js("!document.getElementById('phase-retry').hidden")
+            log = (procs.logs / "harbour.log").read_text()
+            check(f"sandbox={first} refused http 404" in log
+                  and f"sandbox={replacement} refused http 422" in log,
+                  "desktop failures lost the sandbox or provider HTTP status")
+            check(boat.n("u-jane", "charged") == 2, "stale binding charged more than one replacement")
+            law("deleted binding is replaced once and a second stale target offers Retry")
+
+            boat.arm("provision-200")
+            boat.arm("provision-202")
+            desktop_browser.evaluate("document.getElementById('phase-retry').click()")
+            wait_for(lambda: boat.n("u-jane", "capture") > 0, "Retry never reached guest bootstrap")
+            last = jane.session()["target"]
+            check(last not in (first, replacement) and boat.n("u-jane", "charged") == 3,
+                  "Retry did not provision exactly one fresh desktop")
+            check(f"sandbox={last} provisioning http 202" in (procs.logs / "harbour.log").read_text(),
+                  "accepted provisioning response lost its HTTP status")
+            law("Retry starts a new desktop and both provisioning responses reach capture")
 
         # Near-expiry tokens rotate once; a reduced scope stops paid actions.
         dave = sign_in("u-dave")
@@ -1124,8 +1196,11 @@ def main():
             chrome = Chrome(driver, SimpleNamespace(chrome=str(browsers / "chrome"), chrome_arg=[]),
                             root / "logs", root / "chrome-profile", netlog=False)
             stack.callback(chrome.quit)
-            lifecycle(root, origin, started=lambda procs: site.route(procs.ocean_address),
-                      harbour_port=harbour_port,
+            private = root / "ocean-volume/harbour-private"
+            private_file(private / "mock-capture-origin", b"https://localhost:443")
+            private_file(private / "mock-capture-ca", str(root / "tls/ca.pem").encode())
+            lifecycle(root, origin, started=lambda procs: site.route_ocean(procs.ocean_address),
+                      harbour_port=harbour_port, desktop_browser=chrome,
                       page=lambda account: pushed_sign_out(chrome, origin, account))
         status = 0
     except Fail as error:

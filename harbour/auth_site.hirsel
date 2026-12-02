@@ -70,6 +70,10 @@ type CreateRequest: codec + send {
     environment: Option[String],
 }
 
+type ConnectRequest: codec {
+    retry: Option[bool],
+}
+
 type CreateOffer: codec + send {
     allowed: bool,
     environmentRequired: bool,
@@ -645,6 +649,21 @@ fn create_body(name: String, intent: String, environment: Option[String]) -> Byt
     string.into_bytes(take body)
 }
 
+fn fresh_plan(random: Random, environment: Option[String], replacement: bool) ->
+    ocean.accounts.CreatePlan {
+    let mut intent = string.new()
+    std.hex.encode(mut intent, random_bytes(random, 16))
+    let mut key = string.new()
+    if replacement {
+        string.push(mut key, ocean.accounts.REPLACEMENT_KEY_PREFIX)
+    }
+    string.push(mut key, url64(random_bytes(random, 32)))
+    let mut name = string.from("fleet-")
+    string.push(mut name, string.slice(intent, 0, 12))
+    let body = create_body(name, intent, clone(environment))
+    ocean.accounts.CreatePlan(intent: take intent, key: take key, body: take body)
+}
+
 fn create_route(req: std.http.Request, _scratch: Region, mut out: std.http.Responder,
     state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Some(site) = account_site(state) else {
@@ -688,12 +707,8 @@ fn create_route(req: std.http.Request, _scratch: Region, mut out: std.http.Respo
         return bare(status)
     }
     // The intent, idempotency key and body are frozen before any provider send.
-    let mut intent = string.new()
-    std.hex.encode(mut intent, random_bytes(site.random, 16))
-    let key = url64(random_bytes(site.random, 32))
-    let mut name = string.from("fleet-")
-    string.push(mut name, string.slice(intent, 0, 12))
-    let frozen = create_body(name, intent, clone(request.environment))
+    let ocean.accounts.CreatePlan(intent: take intent, key: take key, body: take frozen) =
+        fresh_plan(site.random, request.environment, false)
     let id: String = clone(c.id)
     let next = match viewed(ledger(site.ledger, Create(take c, clone(request.org), clone(
         request.environment), take intent, take key, take frozen, v.epoch))) {
@@ -708,7 +723,7 @@ fn connect_route(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
     let Some(site) = account_site(state) else {
         return bare(503)
     }
-    let _ = match body_of(mut out) {
+    let body = match body_of(mut out) {
         Ok(take b) => take b,
         Error(s) => return bare(s),
     }
@@ -720,13 +735,18 @@ fn connect_route(req: std.http.Request, _scratch: Region, mut out: std.http.Resp
         Ok(take u) => take u,
         Error(s) => return bare(s),
     }
+    let format: std.json.Format[ConnectRequest] = result.unwrap(std.json.typed())
+    let Ok(request) = std.json.decode_typed(format, take body, FORM_MAX) else {
+        return bare(400)
+    }
+    let retry = request.retry == Some(true)
     let id: String = clone(c.id)
-    if ocean.accounts.page(v).phase != None {
+    if ocean.accounts.page(v).phase != None && !retry {
         return json_reply(200, take id, v, None)
     }
     let (reply, from): (Sender[Result[ocean.accounts.View, u16]], Receiver[Result[
         ocean.accounts.View, u16]]) = channel.new(1)
-    match ask(site.worker, Connect(take c, take user, take reply), from) {
+    match ask(site.worker, Connect(take c, take user, retry, take reply), from) {
         Ok(take updated) => {
             let status: u16 = if ocean.accounts.page(updated).phase == Some("planned") {
                 202
