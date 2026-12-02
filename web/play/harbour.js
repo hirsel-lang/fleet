@@ -11,7 +11,7 @@ const account = new Account();
 // Ocean link.
 let session = null, media = null, ship = null, generation = null, captain = '';
 let principal = null, openedSignedIn = false, opening = null;
-let helm, course = null, timer = 0, mediaRetry = 0;
+let helm, course = null, mediaRetry = 0;
 let desk = { ok: false, reason: 'Sign in with Boat to open your desktop' };
 let pendingName = null, retryTimer = 0, retryIn = 1000;
 let build, wireChanged = false;
@@ -19,31 +19,44 @@ let build, wireChanged = false;
 let input = null, ownLive = false, takeBack = null;
 let autoConnectSession = null, connectingBoat = false, connectError = null;
 let endedSession = null;
+let lastHelmKey = '', lastEdge = false;
 
 const AOI_M = 250;
 const LIMITS = { steps: 1000000n, bytes: 1048576n };
 
+function setHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+function setDisabled(node, disabled) {
+  if (node.disabled !== disabled) node.disabled = disabled;
+}
+function setClass(node, name) {
+  if (node.className !== name) node.className = name;
+}
+function setClassFlag(node, cls, on) {
+  if (node.classList.contains(cls) !== !!on) node.classList.toggle(cls, !!on);
+}
+
 // ---------------------------------------------------------------- banners & notices
 
 function offline(text, showReload = false) {
-  el('offline-text').textContent = text || '';
-  el('reload').hidden = !showReload;
-  el('offline').hidden = !text;
+  const next = text || '';
+  if (el('offline-text').textContent !== next) el('offline-text').textContent = next;
+  setHidden(el('reload'), !showReload);
+  setHidden(el('offline'), !text);
 }
 
 function notice(text, tone = '') {
-  el('notice-text').textContent = text;
-  el('notice').className = 'notice' + (tone ? ' ' + tone : '');
-  el('notice').hidden = !text;
+  if (el('notice-text').textContent !== text) el('notice-text').textContent = text;
+  setClass(el('notice'), 'notice' + (tone ? ' ' + tone : ''));
+  setHidden(el('notice'), !text);
 }
-el('notice-close').onclick = () => { el('notice').hidden = true; };
+el('notice-close').onclick = () => { setHidden(el('notice'), true); };
 
 // ---------------------------------------------------------------- ocean session
 
 function stopSailing() {
-  clearInterval(timer);
   clearTimeout(mediaRetry);
-  timer = 0;
   mediaRetry = 0;
   dropInput(true);
   const oldMedia = media;
@@ -51,6 +64,8 @@ function stopSailing() {
   oldMedia?.close();
   const old = session;
   session = null;
+  lastHelmKey = '';
+  lastEdge = false;
   return old?.close().catch(() => {});
 }
 
@@ -89,6 +104,7 @@ async function enter(reconnecting = false) {
       credential: async (signal, id) => account.placeCredential(await deviceProof(), signal, id),
       onQueue: ahead => { if (opening === attempt) offline(`Ocean full · ${ahead} ahead of you`); },
       onError: error => lost(error),
+      onFrame: frame => { if (session === next) onOceanFrame(frame); },
     });
   } catch (error) {
     if (opening !== attempt) return;
@@ -116,9 +132,8 @@ async function enter(reconnecting = false) {
   helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
   renderAccount();
   maybeAutoConnect();
-  await tick();
+  onOceanFrame(initial);
   if (session !== next) return;
-  timer = setInterval(() => void tick().catch(() => {}), 100);
   void openMedia();
 }
 
@@ -154,27 +169,29 @@ el('reload').onclick = () => location.reload();
 
 // ---------------------------------------------------------------- media (silent background receive)
 
-async function openMedia(backoff = 3000) {
+function openMedia(backoff = 3000) {
   clearTimeout(mediaRetry);
   mediaRetry = 0;
   media?.close();
   const current = session;
   if (!current) return;
   const m = new SailMedia(current, view, updated => {
-    if (updated === media && !updated.active && session === current) {
-      clearTimeout(mediaRetry);
-      mediaRetry = setTimeout(() => void openMedia(Math.min(10000, backoff * 2)), backoff);
+    if (updated === media && session === current) {
+      if (!updated.active) {
+        clearTimeout(mediaRetry);
+        mediaRetry = setTimeout(() => void openMedia(Math.min(10000, backoff * 2)), backoff);
+      } else if (session.prediction.current) {
+        onOceanFrame(session.prediction.current);
+      }
     }
   });
   media = m;
-  try {
-    await m.start(null, false);
-  } catch {
+  return m.start(null, false).catch(() => {
     if (media === m && session === current) {
       clearTimeout(mediaRetry);
       mediaRetry = setTimeout(() => void openMedia(Math.min(10000, backoff * 2)), backoff);
     }
-  }
+  });
 }
 
 // ---------------------------------------------------------------- helm (pure WASD / Arrows)
@@ -208,6 +225,7 @@ view.onIntent(it => {
       }
       break;
   }
+  syncHelm();
   steer();
 });
 
@@ -234,18 +252,22 @@ function sampleFrame(at) {
   return frame;
 }
 
-async function tick() {
-  const frame = session?.snapshot();
-  if (!frame) return;
-  view.applyAuthority(session.prediction.current);
-  authority(frame);
-  const hull = session.prediction.current.fleet.find(s => s.hull.id === ship)?.hull;
-  view.setHelm({
-    course: course != null,
-    desk,
-    edge: !!hull && session.prediction.compute.sailing.edge_turn(hull, LIMITS).value !== 0,
-  });
-  fitDeck();
+function syncHelm(edge = lastEdge) {
+  lastEdge = edge;
+  const key = `${course != null}|${edge}|${desk.ok}|${desk.reason || ''}`;
+  if (key === lastHelmKey) return;
+  lastHelmKey = key;
+  view.setHelm({ course: course != null, desk, edge });
+}
+
+function onOceanFrame(current) {
+  if (!session || !current) return;
+  view.applyAuthority(current);
+  authority(current);
+  const hull = current.fleet.find(s => s.hull.id === ship)?.hull;
+  const edge = !!hull && (Math.abs(hull.x) >= 395000 || Math.abs(hull.z) >= 395000) &&
+    session.prediction.compute.sailing.edge_turn(hull, LIMITS).value !== 0;
+  syncHelm(edge);
 }
 
 function fitDeck() {
@@ -260,6 +282,10 @@ function fitDeck() {
   const height = `${Math.max(140, Math.floor(floor - box.top))}px`;
   if (deck.style.maxHeight !== height) deck.style.maxHeight = height;
 }
+// Layout size changes only trigger fitDeck via ResizeObserver (never polled on a timer).
+const deckObserver = new ResizeObserver(fitDeck);
+deckObserver.observe(el('harbour'));
+for (const node of document.querySelectorAll('.mm-root, .hv-hotbar')) deckObserver.observe(node);
 addEventListener('resize', fitDeck);
 
 // ---------------------------------------------------------------- desktop authority
@@ -282,8 +308,7 @@ function nameOf(rows, id) {
   return rows.get(id)?.name ?? `ship ${id}`;
 }
 
-function authority(frame) {
-  const current = session?.prediction.current;
+function authority(current = session?.prediction.current) {
   if (!current) return;
   const st = account.state;
   const rows = new Map(current.captains.filter(c => c.attached).map(c => [c.ship, c]));
@@ -325,7 +350,7 @@ function authority(frame) {
   if (takeBack && !mine.releasing && mine.controller == null) {
     takeBack = null;
   }
-  renderControl(rows, mine, ownerLive, driving, frame);
+  renderControl(rows, mine, ownerLive, driving, current);
 }
 
 function dropInput(release) {
@@ -339,7 +364,7 @@ function dropInput(release) {
 function inputError(error) {
   if (error.status === 403) notice('You no longer have control of that desktop.');
 }
-view.onFocusChange(() => { const frame = session?.snapshot(); if (frame) authority(frame); });
+view.onFocusChange(() => { if (session?.prediction.current) authority(session.prediction.current); });
 window.addEventListener('blur', () => input?.focus(false));
 window.addEventListener('focus', () => input?.focus(true));
 document.addEventListener('visibilitychange', () => {
@@ -365,7 +390,7 @@ function setText(node, html) {
 }
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
-function renderControl(rows, mine, ownerLive, driving, frame) {
+function renderControl(rows, mine, ownerLive, driving, current) {
   const focused = view.focused;
   let line = '', pending = false, canTakeBack = false;
   if (focused === ship && ownerLive) {
@@ -378,49 +403,53 @@ function renderControl(rows, mine, ownerLive, driving, frame) {
       d.controller != null && d.controller !== focused ? `View only · <b>${esc(nameOf(rows, d.controller))}</b>` : 'View only';
   }
   setText(chip, line);
-  chip.classList.toggle('pending', pending);
-  chip.hidden = !line;
-  chipTakeBack.hidden = !canTakeBack;
+  setClassFlag(chip, 'pending', pending);
+  setHidden(chip, !line);
+  setHidden(chipTakeBack, !canTakeBack);
 
-  el('focus-desktop').hidden = !ownerLive;
+  setHidden(el('focus-desktop'), !ownerLive);
   const ctrlBox = el('control');
   if (ownerLive) {
-    const nearCount = nearbyCaptains(rows, frame);
+    const nearCount = nearbyCaptains(rows, current);
     const shared = mine.controller != null && mine.controller !== ship && !takeBack;
     const releasing = !!(takeBack || mine.releasing);
     const canGrant = !shared && !releasing && account.state.capabilities.control && nearCount > 0;
-    ctrlBox.hidden = !(shared || releasing || canGrant);
+    setHidden(ctrlBox, !(shared || releasing || canGrant));
     const state = el('control-state');
     if (releasing) {
       setText(state, `Taking back control from <b>${esc(nameOf(rows, takeBack?.from ?? mine.controller))}</b>…`);
-      state.classList.add('pending');
-      state.hidden = false;
+      setClassFlag(state, 'pending', true);
+      setHidden(state, false);
     } else if (shared) {
       setText(state, `<b>${esc(nameOf(rows, mine.controller))}</b> has control.`);
-      state.classList.remove('pending');
-      state.hidden = false;
+      setClassFlag(state, 'pending', false);
+      setHidden(state, false);
     } else {
-      state.hidden = true;
+      setHidden(state, true);
     }
-    el('takeback').hidden = !shared;
-    el('grant-row').hidden = !canGrant;
+    setHidden(el('takeback'), !shared);
+    setHidden(el('grant-row'), !canGrant);
   } else {
-    ctrlBox.hidden = true;
+    setHidden(ctrlBox, true);
   }
 
-  el('driving').hidden = !driving;
+  setHidden(el('driving'), !driving);
   if (driving) setText(el('driving-text'), `<b>${esc(driving.name)}</b> shared their desktop with you.`);
   el('driving-open').onclick = () => driving && view.focusSail(driving.ship);
-  nearbyDesktops(rows, frame, driving);
+  nearbyDesktops(rows, current, driving);
 }
 
-function nearbyDesktops(rows, frame, driving) {
-  const own = frame.ships.find(s => s.isSelf);
-  const near = frame.ships.filter(s => !s.isSelf && deskOf(rows.get(s.id)).live &&
-    Math.hypot(s.x - own.x, s.z - own.z) <= AOI_M).sort((a, b) => a.owner.localeCompare(b.owner));
+function nearbyDesktops(rows, current, driving) {
+  const own = current.fleet.find(s => s.hull.id === ship)?.hull;
+  if (!own) return;
+  const maxMm = AOI_M * 1000;
+  const near = current.fleet.filter(s => s.hull.id !== ship && deskOf(rows.get(s.hull.id)).live &&
+    Math.hypot(s.hull.x - own.x, s.hull.z - own.z) <= maxMm)
+    .map(s => ({ id: s.hull.id, owner: nameOf(rows, s.hull.id) }))
+    .sort((a, b) => a.owner.localeCompare(b.owner));
   const key = near.map(s => `${s.id}:${s.owner}:${driving?.ship === s.id}`).join(',');
   const list = el('nearby-list');
-  el('nearby').hidden = !near.length;
+  setHidden(el('nearby'), !near.length);
   if (list.dataset.key === key) return;
   list.dataset.key = key;
   list.replaceChildren(...near.map(s => {
@@ -439,10 +468,16 @@ function nearbyDesktops(rows, frame, driving) {
   }));
 }
 
-function nearbyCaptains(rows, frame) {
-  const own = frame.ships.find(s => s.isSelf);
-  const near = frame.ships.filter(s => !s.isSelf && !s.isAgent && rows.has(s.id) &&
-    Math.hypot(s.x - own.x, s.z - own.z) <= AOI_M).sort((a, b) => a.owner.localeCompare(b.owner));
+function nearbyCaptains(rows, current) {
+  const own = current.fleet.find(s => s.hull.id === ship)?.hull;
+  if (!own) return 0;
+  const maxMm = AOI_M * 1000;
+  const near = current.fleet.filter(s => {
+    if (s.hull.id === ship) return false;
+    const row = rows.get(s.hull.id);
+    return row && !row.agent && Math.hypot(s.hull.x - own.x, s.hull.z - own.z) <= maxMm;
+  }).map(s => ({ id: s.hull.id, owner: nameOf(rows, s.hull.id) }))
+    .sort((a, b) => a.owner.localeCompare(b.owner));
   const select = el('controller');
   const key = near.map(s => s.id + ':' + s.owner).join(',');
   if (select.dataset.key !== key) {
@@ -451,7 +486,8 @@ function nearbyCaptains(rows, frame) {
     select.replaceChildren(...near.map(s => new Option(s.owner, String(s.id))));
     if (near.some(s => String(s.id) === chosen)) select.value = chosen;
   }
-  select.disabled = el('grant').disabled = !near.length;
+  setDisabled(select, !near.length);
+  setDisabled(el('grant'), !near.length);
   return near.length;
 }
 
@@ -740,7 +776,7 @@ void start();
 
 window.addEventListener('pagehide', () => {
   dropInput(true);
-  clearInterval(timer);
+  deckObserver.disconnect();
   clearTimeout(mediaRetry);
   clearTimeout(refreshAccount.timer);
   clearTimeout(renderCleanup.timer);

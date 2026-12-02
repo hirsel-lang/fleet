@@ -24,7 +24,7 @@
 import { bakeCoast, chartView, toChart, shipLen, hex } from './chart.js';
 
 const STORE = 'fleet.minimap';
-const MIN_MS = 1000 / 15;
+const MIN_MS = 100;
 
 function load() {
   try {
@@ -107,12 +107,21 @@ export function createMinimap({ root, worker, isles, land, bound, ships, wind, c
     }
     const c = camera();
     const w = wind();
-    const paint = { size, dpr, view, ships: others, self, headingUp: settings.headingUp,
-      cam: c && c.eye ? { eye: c.eye.slice(), at: c.at.slice(), fov: c.fov, aspect: c.aspect } : null,
-      wind: { dir: w.dir, speed: w.speed } };
+    const camYaw = c && c.eye ? Math.round(Math.atan2(c.at[0] - c.eye[0], c.at[2] - c.eye[2]) * 100) : 0;
+    let key = `${size}|${dpr}|${settings.headingUp ? 1 : 0}|${Math.round(view.cx * 10)},${Math.round(view.cz * 10)},${Math.round(view.rot * 100)}|${camYaw}|${Math.round(w.dir * 100)}|${others.length}`;
+    if (self) key += `|S${Math.round(self.x)},${Math.round(self.y)},${Math.round(self.heading * 100)}`;
+    for (let i = 0; i < others.length; i++) {
+      const p = others[i];
+      key += `|${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.heading * 50)}`;
+    }
     // The chart is repainted only when what it shows has changed.
-    const key = JSON.stringify(paint);
-    if (key !== painted) { painted = key; worker.postMessage({ paint }); }
+    if (key !== painted) {
+      painted = key;
+      const paint = { size, dpr, view, ships: others, self, headingUp: settings.headingUp,
+        cam: c && c.eye ? { eye: c.eye.slice(), at: c.at.slice(), fov: c.fov, aspect: c.aspect } : null,
+        wind: { dir: w.dir, speed: w.speed } };
+      worker.postMessage({ paint });
+    }
     const next = `Minimap, ${settings.headingUp ? 'heading up' : 'north up'}: ${list.length} ship${list.length === 1 ? '' : 's'}`;
     if (next !== label) canvas.setAttribute('aria-label', label = next);
     refreshTip();
@@ -121,8 +130,9 @@ export function createMinimap({ root, worker, isles, land, bound, ships, wind, c
   function tick() {
     const want = settings.show && !hidden();
     if (want !== shown) {
-      shown = want; box.hidden = !want;
-      if (want) dodge(); else { pinned = null; pointer = null; tip.hidden = true; }
+      shown = want;
+      if (box.hidden !== !want) box.hidden = !want;
+      if (want) dodge(); else { pinned = null; pointer = null; if (!tip.hidden) tip.hidden = true; }
     }
     post();
   }
@@ -143,12 +153,15 @@ export function createMinimap({ root, worker, isles, land, bound, ships, wind, c
   function refreshTip() {
     let m = pinned != null ? marks.find((k) => k.key === pinned) : null;
     if (!m && pointer) m = nearest(pointer.x, pointer.y, 12);
-    if (!m) { tip.hidden = true; return; }
-    tip.textContent = m.self ? `${m.name} (you)` : m.name;
-    tip.hidden = false;
+    if (!m) { if (!tip.hidden) tip.hidden = true; return; }
+    const text = m.self ? `${m.name} (you)` : m.name;
+    if (tip.textContent !== text) tip.textContent = text;
+    if (tip.hidden) tip.hidden = false;
     // Keep the tag on screen when the ship sits near the chart's left edge.
-    tip.style.left = `${canvas.clientLeft + Math.max(m.x, tip.offsetWidth / 2 - 12)}px`;
-    tip.style.top = `${canvas.clientTop + m.y}px`;
+    const left = `${canvas.clientLeft + Math.max(m.x, tip.offsetWidth / 2 - 12)}px`;
+    const top = `${canvas.clientTop + m.y}px`;
+    if (tip.style.left !== left) tip.style.left = left;
+    if (tip.style.top !== top) tip.style.top = top;
   }
   // Pointer position in the chart's content box (inside the border), in CSS pixels.
   const local = (e) => {

@@ -123,7 +123,7 @@ layout(location=0) in vec2 aGrid;
 uniform vec4 uLevels[8]; uniform int uLevel;
 uniform mat4 uViewProj; uniform vec3 uCamPos; uniform float uTime;
 uniform vec4 uWaves[3]; uniform float uWaveScale;
-out vec3 vWorld; out float vH; out vec2 vBase;
+out vec3 vWorld; out float vH; out vec2 vBase; out vec3 vNormal;
 void main(){
   vec4 L = uLevels[uLevel];
   vec2 b = L.xy + aGrid * L.z;
@@ -134,21 +134,27 @@ void main(){
   b -= mod(aGrid, 2.0) * L.z * m;
   vec3 p = vec3(b.x, 0.0, b.y);
   float fade = 1.0 - smoothstep(140.0, 380.0, length(b - uCamPos.xz));
+  float dhx = 0.0, dhz = 0.0;
   for (int i = 0; i < 3; i++) {
     vec4 w = uWaves[i];
     float k = 6.2831853 / w.w; float c = sqrt(9.8 / k);
     float f = k * (dot(w.xy, b) - c * uTime);
     float a = w.z * uWaveScale * fade;
-    p.xz += w.xy * (0.55 * a * cos(f));
-    p.y += a * sin(f);
+    float cf = cos(f), sf = sin(f);
+    p.xz += w.xy * (0.55 * a * cf);
+    p.y += a * sf;
+    float ak = a * k * cf;
+    dhx += w.x * ak;
+    dhz += w.y * ak;
   }
   vH = p.y; vWorld = p; vBase = b;
+  vNormal = normalize(vec3(-dhx, 1.0, -dhz));
   gl_Position = uViewProj * vec4(p, 1.0);
 }`;
 
 export const WATER_FS = `#version 300 es
 precision highp float;
-in vec3 vWorld; in float vH; in vec2 vBase;
+in vec3 vWorld; in float vH; in vec2 vBase; in vec3 vNormal;
 uniform vec3 uCamPos; uniform float uTime; uniform float uMotion;
 uniform vec3 uDeep, uMid, uShoal, uFoam, uShade, uSunDir, uSunCol;
 uniform float uGolden; uniform vec2 uWindDir;
@@ -160,24 +166,38 @@ float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); 
 void main(){
   vec3 vv = uCamPos - vWorld; float dist = length(vv); vec3 v = vv / dist;
   float sd = 1e5;
-  for (int i = 0; i < 12; i++) { if (i >= uIsleCount) break; vec4 s = uIsles[i]; sd = min(sd, length(vWorld.xz - s.xy) - s.z); }
+  for (int i = 0; i < 12; i++) {
+    if (i >= uIsleCount) break;
+    vec4 s = uIsles[i];
+    vec2 id = vWorld.xz - s.xy;
+    float reach = s.z + 23.0;
+    if (abs(id.x) > reach || abs(id.y) > reach) continue;
+    sd = min(sd, length(id) - s.z);
+  }
   vec3 col = vH > 0.32 ? uMid : uDeep;
   col = mix(col, mix(uMid, uShoal, 0.55), step(sd, 22.0));
   col = mix(col, uShoal, step(sd, 10.0));
   float foam = step(sd, 1.4);
-  float ring = fract((sd - uTime * 1.1 * uMotion) / 5.5);
-  foam = max(foam, step(0.84, ring) * (1.0 - step(13.0, sd)) * step(0.0, sd));
-  // crest ticks: short strokes across the wind on rising crests
-  vec2 wd = uWindDir; vec2 q = vec2(dot(vBase, wd), dot(vBase, vec2(-wd.y, wd.x)));
-  vec2 cs = vec2(2.6, 6.0); vec2 cell = floor(q / cs); vec2 f = fract(q / cs); float r = hash(cell);
-  float tick = step(abs(f.x - 0.5), 0.07) * step(abs(f.y - (0.3 + r * 0.4)), 0.16) * step(0.5, r) * step(0.12, vH);
-  foam = max(foam, tick * (1.0 - smoothstep(45.0, 110.0, dist)));
+  if (sd > 0.0 && sd < 13.0) {
+    float ring = fract((sd - uTime * 1.1 * uMotion) / 5.5);
+    foam = max(foam, step(0.84, ring));
+  }
+  // crest ticks: short strokes across the swell on rising crests
+  if (dist < 110.0 && vH > 0.12) {
+    vec2 wd = uWindDir; vec2 q = vec2(dot(vBase, wd), dot(vBase, vec2(-wd.y, wd.x)));
+    vec2 cs = vec2(2.6, 6.0); vec2 cell = floor(q / cs); vec2 f = fract(q / cs); float r = hash(cell);
+    float tick = step(abs(f.x - 0.5), 0.07) * step(abs(f.y - (0.3 + r * 0.4)), 0.16) * step(0.5, r);
+    foam = max(foam, tick * (1.0 - smoothstep(45.0, 110.0, dist)));
+  }
   // hull shadows, contact rings and wakes
   float shadow = 0.0;
   for (int i = 0; i < 48; i++) {
     if (i >= uShipCount) break;
     vec4 s = uShips[i];
-    vec2 d = vWorld.xz - s.xy; vec2 fw = vec2(sin(s.z), cos(s.z));
+    vec2 d = vWorld.xz - s.xy;
+    float lim = 7.0 + s.w * 5.0;
+    if (abs(d.x) > lim || abs(d.y) > lim) continue;
+    vec2 fw = vec2(sin(s.z), cos(s.z));
     float al = dot(d, fw); float si = dot(d, vec2(fw.y, -fw.x));
     float e = (al / 3.3) * (al / 3.3) + (si / 2.0) * (si / 2.0);
     shadow = max(shadow, 1.0 - step(1.0, e));
@@ -194,10 +214,12 @@ void main(){
   }
   col = mix(col, col * uShade * 0.95, shadow * 0.55);
   col = mix(col, uFoam, foam);
-  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld))); if (n.y < 0.0) n = -n;
-  vec3 rf = reflect(-v, n);
-  float g = smoothstep(0.93, 0.975, dot(rf, uSunDir)) * step(0.5, fract(dist * 0.12 + hash(floor(vWorld.xz * 0.25)) * 0.3));
-  col = mix(col, uSunCol, g * uGolden);
+  if (uGolden > 0.001) {
+    vec3 n = normalize(vNormal);
+    vec3 rf = reflect(-v, n);
+    float g = smoothstep(0.93, 0.975, dot(rf, uSunDir)) * step(0.5, fract(dist * 0.12 + hash(floor(vWorld.xz * 0.25)) * 0.3));
+    col = mix(col, uSunCol, g * uGolden);
+  }
   o = vec4(fogged(col, dist), 1.0);
 }`;
 
@@ -341,11 +363,11 @@ precision highp float;
 layout(location=0) in vec2 aS;      // along [0,1], side -1/+1
 layout(location=5) in vec4 iA;      // origin xyz, length
 layout(location=6) in vec4 iB;      // phase, drift speed, width, alpha
-uniform mat4 uViewProj; uniform vec3 uCamPos; uniform vec2 uWind; uniform float uTime; uniform float uSpan; uniform float uMotion;
+uniform mat4 uViewProj; uniform vec3 uCamPos; uniform vec2 uWind; uniform vec2 uRibbonDrift; uniform float uTime; uniform float uSpan; uniform float uMotion;
 out float vS; out float vL; flat out vec4 vB; out vec3 vWorld;
 void main(){
   vec3 wd = vec3(uWind.x, 0.0, uWind.y); vec3 sd = vec3(-uWind.y, 0.0, uWind.x);
-  vec3 o = iA.xyz + wd * (uTime * iB.y * uMotion);
+  vec3 o = iA.xyz + vec3(uRibbonDrift.x, 0.0, uRibbonDrift.y) * iB.y;
   vec2 rel = o.xz - uCamPos.xz; rel = mod(rel + uSpan * 0.5, uSpan) - uSpan * 0.5; o.xz = uCamPos.xz + rel;
   float s = aS.x; float L = iA.w;
   float ph = iB.x + uTime * 0.35 * uMotion;

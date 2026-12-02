@@ -126,20 +126,36 @@ const historyTicks = 8;
 
 // The lead a command needs: the usual trip plus an allowance for a slow one that fades with
 // time. A trip is the lead a command would have needed to arrive exactly on its tick.
+// Before any helm command has returned (or after a quiet spell), Hirsel's link-level
+// `room.roundTrip` seeds the baseline so the first keypress on a high-RTT link arrives on time.
 class Lead {
   constructor() {
     this.trips = [];
     this.usual = leadStart;
+    this.link = null;
     this.slow = 0;
     this.at = 0;
   }
 
+  observeRoundTrip(rt, at) {
+    if (!rt || !rt.samples) return;
+    const trip = clamp((rt.srttUs + 2 * rt.rttvarUs) / 1000 / tickMs + 1.0, 0, leadCeiling - leadMargin);
+    this.link = trip;
+    if (!this.trips.length) {
+      this.usual = Math.max(leadStart, trip);
+    } else if (at - this.at > 3000) {
+      const target = Math.max(leadStart, trip);
+      this.usual += (target - this.usual) * 0.2;
+    }
+  }
+
   heard(trip, at) {
+    const bounded = clamp(trip, 0, leadCeiling - leadMargin);
     const trips = this.trips, slow = this.allowance(at);
-    trips.push(trip);
+    trips.push(bounded);
     if (trips.length > 5) trips.shift();
     this.usual = trips.toSorted((a, b) => a - b)[(trips.length - 1) >> 1];
-    this.slow = Math.max(slow, trip - this.usual);
+    this.slow = Math.max(slow, bounded - this.usual);
     this.at = at;
   }
 
@@ -148,7 +164,8 @@ class Lead {
   }
 
   ticks(at) {
-    return clamp(this.usual + this.allowance(at) + leadMargin, leadFloor, leadCeiling);
+    const base = Math.max(this.usual + this.allowance(at), this.link ?? 0);
+    return clamp(base + leadMargin, leadFloor, leadCeiling);
   }
 }
 
@@ -164,7 +181,7 @@ class Clock {
 
   // Own time shortly after the last frame, without moving the clock.
   read(at) {
-    return this.own + clamp(at - this.at, 0, easeLimitMs) * this.rate / tickMs;
+    return this.own + clamp(at - this.at, 0, 500) * this.rate / tickMs;
   }
 
   run(at, lead) {
@@ -188,10 +205,15 @@ export class Prediction {
     this.compute = binding.call;
     this.args = new StepFrame(binding.rawInto);
     // The render loop's frame and ship objects are rewritten in place on every timed read.
-    this.out = { tick: 0, timeOfDay: 0, wind: { dir: 0, speed: 0 }, ships: [] };
+    this.out = { tick: 0, timeOfDay: 0, wind: { dir: 0, speed: 0, swell: 0 }, ships: [] };
     this.shown = pose();
     this.rawPose = pose();
+    this.errorBuf = { at: 0, x: 0, z: 0, heading: 0, vx: 0, vz: 0, yaw: 0 };
     this.reset();
+  }
+
+  observeRoundTrip(rt, at = performance.now()) {
+    this.lead.observeRoundTrip(rt, at);
   }
 
   reset() {
@@ -236,7 +258,8 @@ export class Prediction {
     this.tickNumber = Number(tick);
     this.seed = BigInt(frame.seed);
     this.current = frame;
-    this.captains = new Map(frame.captains.map(c => [c.ship, c]));
+    this.captains.clear();
+    for (const c of frame.captains) this.captains.set(c.ship, c);
     this.indexed.clear();
     this.fresh = true;
     this.arrived = at;
@@ -261,24 +284,34 @@ export class Prediction {
       clock.run(at, lead);
       if (!this.fresh) return;
       // An on-time image arrives when the clock is `ahead` of its tick. One that arrives with
-      // the clock closer than that came sooner than any before it: the clock was set from a
-      // later one and is that much behind.
+      // the clock closer than that came sooner than any before it (e.g. after a stale first
+      // image): lower `clock.ahead` so `Clock.run` trims smoothly back up at ±5% without ever
+      // jumping `clock.own` or injecting a fake position correction.
       const since = Math.max(0, at - this.arrived) * clock.rate / tickMs;
-      const behind = Math.max(0, clock.ahead - (clock.own - since - this.tickNumber));
-      const past = clock.own + behind - this.tickNumber;
-      if (past < since) set = true;
+      const actualAhead = clock.own - since - this.tickNumber;
+      const past = clock.own - this.tickNumber;
+      if (past < 0) set = true;
       else if (past > replayLimit) {
         this.stale ??= this.arrived;
         set = at - this.stale > staleMs;
       } else {
-        const shown = gap <= easeLimitMs ? this.displayed(this.shown) : null;
-        if (behind > .25) clock.own += behind;
+        if (actualAhead < clock.ahead) clock.ahead = Math.max(0, actualAhead);
+        const shown = gap <= 500 ? this.displayed(this.shown) : null;
         this.rebase();
         if (shown) {
           const raw = this.raw(this.rawPose);
-          this.error = { at: clock.at, x: shown.x - raw.x, z: shown.z - raw.z,
-            heading: turnBetween(raw.heading, shown.heading),
-            vx: shown.vx - raw.vx, vz: shown.vz - raw.vz, yaw: shown.yaw - raw.yaw };
+          const dx = shown.x - raw.x, dz = shown.z - raw.z;
+          const dh = turnBetween(raw.heading, shown.heading);
+          const dvx = shown.vx - raw.vx, dvz = shown.vz - raw.vz, dyaw = shown.yaw - raw.yaw;
+          if (Math.hypot(dx, dz) < 0.05 && Math.abs(dh) < 0.005 &&
+              Math.hypot(dvx, dvz) < 0.01 && Math.abs(dyaw) < 0.001) {
+            this.error = null;
+          } else {
+            const err = this.errorBuf;
+            err.at = clock.at; err.x = dx; err.z = dz; err.heading = dh;
+            err.vx = dvx; err.vz = dvz; err.yaw = dyaw;
+            this.error = err;
+          }
         } else this.error = null;
       }
     }
@@ -295,7 +328,7 @@ export class Prediction {
   // A read with a time is a frame and moves the clock. One without reads the last frame, and
   // moves the clock itself only when no frame has (a page that is not rendering).
   settle(at, now = at ?? performance.now()) {
-    if (at !== undefined || !this.clock || now - this.clock.at > easeLimitMs) this.advance(now);
+    if (at !== undefined || !this.clock || now - this.clock.at > 500) this.advance(now);
   }
 
   // Steps before the input's tick keep their poses; later ones are replayed.
@@ -494,6 +527,7 @@ export class Prediction {
     out.timeOfDay = (1 - Math.cos((tick % 54000) * 2 * Math.PI / 54000)) / 2;
     out.wind.dir = (270 + wind.from) * radians;
     out.wind.speed = wind.strength / 100;
+    out.wind.swell = (270 + Number(this.seed % 360n)) * radians;
     out.ships.length = 0;
     const scratch = this.rawPose;
     for (const ship of frame.fleet) {

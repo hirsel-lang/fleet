@@ -133,11 +133,13 @@ export class HarbourSession {
     await this.detach();
     // `steers` are Steers not yet on the wire, at most two; `queue` holds other actions in order;
     // `inflight` maps each sent sequence to its command; `discrete` is the non-Steer action
-    // on the wire, which holds back later sends so its own outcome stays exact. `frame` is the
-    // pending animation frame and `sent` says a command already left during this one.
+    // on the wire, which holds back later sends so its own outcome stays exact. `sendTimes`
+    // bounds sends to at most 4 per 33 ms world tick (server allows 8), so simultaneous W+D
+    // leaves immediately without waiting for the next animation frame.
     const link = { opening: true, csrf: this.csrf, controller: new AbortController(), sequence: 0n,
       principal: this.principal, steers: [], queue: [], inflight: new Map(), discrete: undefined,
-      frame: 0, sent: false, helm: undefined };
+      flushTimer: 0, sendTimes: [], helm: undefined, pendingRoom: false, pendingArrival: 0,
+      readRaf: 0, readTimer: 0 };
     this.link = link;
     const signal = link.controller.signal;
     const refusal = Promise.withResolvers();
@@ -206,7 +208,15 @@ export class HarbourSession {
           // The SDK reports state arrival before it finishes applying the roster Part.
           const arrived = stateArrival;
           stateArrival = undefined;
-          if (this.readRoom(link, arrived)) opening.resolve();
+          if (link.opening) {
+            if (this.readRoom(link, arrived)) opening.resolve();
+            return;
+          }
+          // Coalesce burst snapshots: keep the latest arrival timestamp and decode at most once
+          // per animation frame (dropping stale burst states undecoded in the SDK).
+          link.pendingRoom = true;
+          link.pendingArrival = arrived ?? performance.now();
+          this.scheduleRead(link);
         },
         onSeat: self => {
           if (self !== undefined) return;
@@ -266,8 +276,30 @@ export class HarbourSession {
     this.onError?.(error);
   }
 
+  scheduleRead(link) {
+    if (this.link !== link || link.readRaf || link.readTimer) return;
+    const drain = () => {
+      link.readRaf = 0;
+      if (link.readTimer) { clearTimeout(link.readTimer); link.readTimer = 0; }
+      if (this.link !== link || !link.pendingRoom) return;
+      link.pendingRoom = false;
+      this.readRoom(link, link.pendingArrival);
+    };
+    if (typeof document !== 'undefined' && document.hidden) {
+      link.readTimer = setTimeout(drain, 0);
+    } else {
+      link.readRaf = requestAnimationFrame(drain);
+      link.readTimer = setTimeout(drain, 50);
+    }
+  }
+
   readRoom(link, arrived = performance.now()) {
     if (this.link !== link || link.room?.self === undefined || link.room.revision === undefined) return false;
+    link.pendingRoom = false;
+    if (link.readRaf) { cancelAnimationFrame(link.readRaf); link.readRaf = 0; }
+    if (link.readTimer) { clearTimeout(link.readTimer); link.readTimer = 0; }
+    const rt = link.room.roundTrip;
+    if (rt) this.prediction.observeRoundTrip(rt, arrived);
     for (const [id, peer] of link.room.peers()) {
       if (peer.caller.issuer !== 2 || decoder.decode(peer.caller.subject) !== 'fleet.world') continue;
       const state = peer.state;
@@ -285,7 +317,7 @@ export class HarbourSession {
     return false;
   }
 
-  // The UI helm: a changed helm reaches the prediction now and the wire within a frame.
+  // The UI helm: a changed helm reaches the prediction now and the wire immediately.
   steer(helm) {
     const link = this.link, last = link?.helm;
     if (!link || link.opening || link.peer === undefined) return;
@@ -299,9 +331,9 @@ export class HarbourSession {
     if (action.Steer) {
       const helm = { turn: action.Steer.turn, throttle: action.Steer.throttle };
       link.helm = helm;
-      // One send per animation frame. The first change waits behind nothing; a later one in the
-      // same frame goes out on the next. A third unsent change replaces the second, so a tap
-      // shorter than a frame still reaches the wire and the backlog never grows.
+      // Up to 4 steers per 33 ms world tick go straight onto the wire (server allows 8), so
+      // pressing W+D together or tapping A/D never waits for the next animation frame. Beyond
+      // that, at most two unsent steers wait and a third replaces the second so backlog stays bounded.
       let command = link.steers.length === 2 ? link.steers[1] : undefined;
       if (command) command.action.value = helm;
       else {
@@ -325,28 +357,35 @@ export class HarbourSession {
 
   flush(link) {
     if (this.link !== link || link.peer === undefined || link.discrete) return;
-    if (link.sent) return this.nextFrame(link);
-    // Steers hold lower sequences than any queued action, so they leave first.
-    const steer = link.steers.shift();
-    if (steer) this.send(link, steer);
-    else {
+    const now = performance.now();
+    while (link.sendTimes.length && now - link.sendTimes[0] >= 34) link.sendTimes.shift();
+    while (link.steers.length && link.sendTimes.length < 4) {
+      const steer = link.steers.shift();
+      // Re-stamp a deferred steer right before send so it never leaves with a stale tick.
+      steer.tick = this.prediction.helm(steer.sequence, steer.action.value, now);
+      this.send(link, steer);
+      link.sendTimes.push(now);
+    }
+    if (link.steers.length) return this.nextFlush(link, now);
+    if (link.queue.length && link.sendTimes.length < 4) {
       const next = link.queue.shift();
-      if (!next) return;
       next.sequence = ++link.sequence;
-      next.tick = this.prediction.stamp(next.sequence);
+      next.tick = this.prediction.stamp(next.sequence, now);
       link.discrete = next;
       this.send(link, next);
+      link.sendTimes.push(now);
+    } else if (link.queue.length) {
+      this.nextFlush(link, now);
     }
-    link.sent = true;
-    this.nextFrame(link);
   }
 
-  nextFrame(link) {
-    link.frame ||= requestAnimationFrame(() => {
-      link.frame = 0;
-      link.sent = false;
+  nextFlush(link, now) {
+    if (link.flushTimer) return;
+    const wait = link.sendTimes.length ? Math.max(4, Math.ceil(34 - (now - link.sendTimes[0]))) : 4;
+    link.flushTimer = setTimeout(() => {
+      link.flushTimer = 0;
       this.flush(link);
-    });
+    }, wait);
   }
 
   send(link, command) {
@@ -385,14 +424,16 @@ export class HarbourSession {
   }
 
   fail(link, error) {
-    cancelAnimationFrame(link.frame);
-    link.frame = 0;
+    if (link.flushTimer) { clearTimeout(link.flushTimer); link.flushTimer = 0; }
+    if (link.readRaf) { cancelAnimationFrame(link.readRaf); link.readRaf = 0; }
+    if (link.readTimer) { clearTimeout(link.readTimer); link.readTimer = 0; }
+    link.pendingRoom = false;
     const commands = [...link.inflight.values(), ...link.queue, ...link.steers];
     link.inflight.clear();
     link.queue = [];
     link.steers = [];
     link.discrete = undefined;
-    link.sent = false;
+    link.sendTimes.length = 0;
     for (const command of commands) {
       clearTimeout(command.timer);
       command.reject(error);
@@ -401,6 +442,12 @@ export class HarbourSession {
 
   snapshot(at) {
     const link = this.link;
+    if (link?.pendingRoom) {
+      link.pendingRoom = false;
+      this.readRoom(link, link.pendingArrival);
+    }
+    const rt = link?.room?.roundTrip;
+    if (rt) this.prediction.observeRoundTrip(rt, at ?? performance.now());
     // Only the frame callback advances Room playout. Untimed reads serve the helm.
     const sample = at === undefined || link?.peer === undefined ? undefined :
       link.room.sample(link.peer, Math.floor(at * 1000));

@@ -423,6 +423,63 @@ void main(){
     if (bad.length) throw Error(`${bad.length} frames look through land, first: ${bad[0]}`);
     if (nearest < 6) throw Error(`the eye settled ${nearest.toFixed(1)} m from the ship`);
   });
+
+  // 10. Wind gust steps never teleport the ocean surface or boat waves: stepping wind.dir by
+  //     1 degree every 5 frames while sailing at x = -200 m leaves the wave directions uploaded
+  //     to WATER_VS constant (0 cm surface jump), and uses simulated hull speed for wakes with
+  //     0 forced layout reads inside rAF.
+  await law('waveSmoothWind', async () => {
+    const { hud, canvas } = stage(320, 240);
+    let t = 0, i = 0, layoutInFrame = 0;
+    const origRect = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function (...a) {
+      if (inFrame) layoutInFrame++;
+      return origRect.apply(this, a);
+    };
+    const seenWaves = [], seenShipSpeeds = [];
+    const origU4fv = G.uniform4fv;
+    G.uniform4fv = function (loc, data, ...rest) {
+      if (data instanceof Float32Array && data.length === 12) seenWaves.push(Float32Array.from(data));
+      else if (data instanceof Float32Array && data.length === 192) seenShipSpeeds.push(data[3]);
+      return origU4fv.call(this, loc, data, ...rest);
+    };
+    try {
+      const view = createHarbourView(canvas, { hudRoot: hud, reducedMotion: false, sampleFrame: () => ({
+        tick: i, timeOfDay: 0,
+        wind: { dir: 1.1 + Math.floor(i / 5) * (Math.PI / 180), speed: 6, swell: 1.1 },
+        ships: [ship(1, 'Self', -200 - i * 0.15, 0, -Math.PI / 2, { isSelf: true, speed: 9000 })],
+      }) });
+      for (i = 0; i < 60; i++) {
+        // Alternate jittery frame dt (10 ms / 40 ms) to verify simulated velocity does not spike.
+        t += i % 2 === 0 ? 10 : 40;
+        pump(t);
+      }
+      view.dispose();
+    } finally {
+      Element.prototype.getBoundingClientRect = origRect;
+      G.uniform4fv = origU4fv;
+    }
+    const waveH = (u, x, z, sec) => {
+      let h = 0;
+      for (let k = 0; k < 3; k++) {
+        const dx = u[4 * k], dz = u[4 * k + 1], amp = u[4 * k + 2], len = u[4 * k + 3];
+        const wn = (Math.PI * 2) / len, c = Math.sqrt(9.8 / wn);
+        h += amp * Math.sin(wn * (dx * x + dz * z - c * sec));
+      }
+      return h;
+    };
+    let maxJumpCm = 0;
+    for (let k = 1; k < seenWaves.length; k++) {
+      const dh = Math.abs(waveH(seenWaves[k], -200, 0, 12.5) - waveH(seenWaves[k - 1], -200, 0, 12.5)) * 100;
+      if (dh > maxJumpCm) maxJumpCm = dh;
+    }
+    const maxSpeedErr = seenShipSpeeds.slice(2).reduce((m, v) => Math.max(m, Math.abs(v - 9)), 0);
+    report.waveSmoothWind = { maxJumpCm: +maxJumpCm.toFixed(3), maxSpeedErr: +maxSpeedErr.toFixed(3), layoutInFrame };
+    if (seenWaves.length < 10) throw Error('no water waves uploaded');
+    if (maxJumpCm >= 2) throw Error(`water surface jumped ${maxJumpCm.toFixed(1)} cm on wind steps`);
+    if (maxSpeedErr > 0.05) throw Error(`wake velocity deviated ${maxSpeedErr.toFixed(2)} m/s under jittery dt`);
+    if (layoutInFrame !== 0) throw Error(`${layoutInFrame} layout reads inside rAF`);
+  });
 } finally {
   window.requestAnimationFrame = realRaf;
   window.cancelAnimationFrame = realCancel;

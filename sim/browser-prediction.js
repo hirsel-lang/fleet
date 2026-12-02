@@ -129,6 +129,107 @@ laws['5 s between frames'] = async () => {
   return seen;
 };
 
+// Seeding lead from Hirsel's link-level room.roundTrip ensures the very first WASD/W+D steers
+// on a 150 ms RTT link arrive on time (early >= 0) with 0 mm / 0 deg steady-state correction.
+laws['room roundTrip seeds lead before first steer'] = async () => {
+  const binding = await load(wasm);
+  const view = new Prediction(binding);
+  const serverStep = (tick, hull, helm) => binding.call.sailing.step(8004n, BigInt(tick), hull, helm, [], { bytes: 1048576n, steps: 1000000n }).value;
+  let serverTick = 0, serverHull = { id: 1, x: -60000, z: 0, heading: 180, speed: 0 };
+  let serverHelm = { turn: 0, throttle: 0 }, processed = 0n, accepted = 0n, lastEarly = 0;
+  const held = [], snapshots = [];
+  const up = 75, down = 75;
+  const snap = () => ({
+    seed: '8004', tick: String(serverTick), processed: String(processed), accepted: String(accepted),
+    early: lastEarly, generation: '1', ship: 1,
+    captains: [{ ship: 1, name: 'First', generation: '1', agent: false }],
+    fleet: [{ hull: { ...serverHull }, helm: { ...serverHelm } }],
+  });
+  snapshots.push({ at: down, img: snap() });
+  let seq = 0n, maxErrMm = 0, maxErrDeg = 0, minEarly = Infinity, seededLead = 0;
+  const sendSteer = (at, helm) => {
+    const s = ++seq;
+    const aim = Number(view.helm(s, helm, at));
+    held.push({ seq: s, helm, aim, arriveAt: at + up });
+  };
+  const stepServerTo = targetTick => {
+    while (serverTick < targetTick) {
+      const tickTime = serverTick * tickMs;
+      while (held.length && held[0].arriveAt <= tickTime) {
+        const cmd = held[0];
+        if (cmd.aim > serverTick) break;
+        held.shift();
+        const early = cmd.aim - serverTick;
+        if (early < minEarly) minEarly = early;
+        lastEarly = early;
+        processed = accepted = cmd.seq;
+        serverHelm = cmd.helm;
+      }
+      serverHull = serverStep(serverTick, serverHull, serverHelm);
+      serverTick++;
+      if (serverTick % 3 === 0) snapshots.push({ at: serverTick * tickMs + down, img: snap() });
+    }
+  };
+  let steered = false, turned = false, tapped = false;
+  for (let at = down; at <= 6000; at += 1000 / 60) {
+    stepServerTo(Math.floor(at / tickMs));
+    while (snapshots.length && snapshots[0].at <= at) {
+      const s = snapshots.shift();
+      view.observeRoundTrip({ srttUs: 150000, rttvarUs: 10000, minUs: 140000, samples: 4 }, s.at);
+      view.correct(s.img, s.at);
+    }
+    view.frame(at, undefined, true);
+    if (view.error) {
+      maxErrMm = Math.max(maxErrMm, Math.hypot(view.error.x, view.error.z));
+      maxErrDeg = Math.max(maxErrDeg, Math.abs(view.error.heading));
+    }
+    if (!steered && at >= 500) {
+      seededLead = view.lead.ticks(at);
+      sendSteer(at, { turn: 0, throttle: 1 });
+      steered = true;
+    }
+    if (!turned && at >= 2000) {
+      sendSteer(at, { turn: -1, throttle: 1 });
+      turned = true;
+    }
+    if (!tapped && at >= 3500) {
+      sendSteer(at, { turn: 1, throttle: 1 });
+      sendSteer(at + 120, { turn: 0, throttle: 1 });
+      tapped = true;
+    }
+  }
+  const seen = { seededLead: +seededLead.toFixed(2), minEarly, maxErrMm: +maxErrMm.toFixed(2), maxErrDeg: +maxErrDeg.toFixed(2) };
+  if (seededLead < 5 || minEarly < 0 || maxErrMm > 5 || maxErrDeg > 0.1) throw Error(JSON.stringify(seen));
+  return seen;
+};
+
+// Snapshot arrival jitter (+-20 ms) while sailing straight must never jump clock.own or inject
+// fake rubber-band corrections.
+laws['no clock jump on arrival jitter'] = async () => {
+  const { view } = await predictor(), sea = voyage(view, { up: 30, down: 30 });
+  const x0 = -350000;
+  let next = 0, maxErrMm = 0;
+  for (let at = 30; at <= 6000; at += 1000 / 60) {
+    const jitter = ((next * 17) % 41) - 20;
+    const dueAt = next * tickMs + 30 + jitter;
+    while (next * tickMs + 30 + (((next * 17) % 41) - 20) <= at) {
+      const arrival = next * tickMs + 30 + (((next * 17) % 41) - 20);
+      view.correct({
+        seed: '0', tick: String(next), processed: '0', accepted: '0', early: 0, generation: '1', ship: 1,
+        captains: [{ ship: 1, name: 'First', generation: '1', agent: false }],
+        fleet: [{ hull: { id: 1, x: x0 + 300 * next, z: 40000, heading: 0, speed: 9000 }, helm: straight }],
+      }, arrival);
+      next += 3;
+    }
+    void dueAt;
+    view.frame(at, undefined, true);
+    if (view.error) maxErrMm = Math.max(maxErrMm, Math.hypot(view.error.x, view.error.z));
+  }
+  const seen = { maxErrMm: +maxErrMm.toFixed(2) };
+  if (maxErrMm > 1) throw Error(JSON.stringify(seen));
+  return seen;
+};
+
 {
   const view = new Prediction(await load(wasm)), sea = voyage(view, { up: 10, down: 10 });
   sea.run(5000, 500);

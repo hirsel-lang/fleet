@@ -106,29 +106,34 @@ export function createHotbar({ root, press }) {
   function mark(id, cls, on) {
     const node = slots.get(id);
     if (!node) return;
-    node.classList.toggle(cls, on);
-    if (cls === 'on') node.setAttribute('aria-pressed', String(on));
+    if (node.classList.contains(cls) !== !!on) node.classList.toggle(cls, !!on);
+    if (cls === 'on') {
+      const val = String(!!on);
+      if (node.getAttribute('aria-pressed') !== val) node.setAttribute('aria-pressed', val);
+    }
   }
 
   let mode = 'helm';
   let helmState = {};
   function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+  function setHidden(node, hidden) { if (node.hidden !== hidden) node.hidden = hidden; }
 
   function helm(st) {
     helmState = st || {};
     const inDesk = mode === 'desk';
     const hasCourse = !!helmState.course;
     const atEdge = !!helmState.edge;
-    deskBtn.hidden = inDesk || !helmState.desk?.ok;
-    course.hidden = inDesk || !hasCourse;
-    edge.hidden = inDesk || hasCourse || !atEdge;
-    hint.hidden = inDesk || hasCourse || atEdge;
+    setHidden(deskBtn, inDesk || !helmState.desk?.ok);
+    setHidden(course, inDesk || !hasCourse);
+    setHidden(edge, inDesk || hasCourse || !atEdge);
+    setHidden(hint, inDesk || hasCourse || atEdge);
   }
 
   function desk(info) {
     setText(deskWho, info.who);
     setText(deskLive, info.live);
-    deskLive.classList.toggle('stale', !!info.stale);
+    const stale = !!info.stale;
+    if (deskLive.classList.contains('stale') !== stale) deskLive.classList.toggle('stale', stale);
   }
 
   function setMode(m) {

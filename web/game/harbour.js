@@ -218,6 +218,11 @@ export function createHarbourView(canvas, opts = {}) {
   // ---- world state ----
   const ships = new Map();
   let wind = { dir: 0, speed: 6 };
+  // Ocean swell direction stays constant for the whole ocean (matching sailing.weather's fixed
+  // prevailing bearing), so wave phase k*(dot(dir, worldPos) - c*t) never snaps or whips when
+  // gusts shift by 1 degree. Visual wind (sails, flags, clouds, ribbons, vane) eases smoothly.
+  let swellDir = null, smoothWind = null;
+  const cloudDrift = [0, 0], ribbonDrift = [0, 0];
   let timeOfDay = 0;
   let lastFrameAt, frameStamp = 0;
   const intentCbs = new Set(), focusCbs = new Set();
@@ -244,13 +249,26 @@ export function createHarbourView(canvas, opts = {}) {
   function applyFrame(frame, now = performance.now()) {
     const dt = lastFrameAt == null ? 0 : (now - lastFrameAt) / 1000;
     lastFrameAt = now;
-    if (frame.wind) wind = frame.wind;
+    if (frame.wind) {
+      wind = frame.wind;
+      if (swellDir == null) swellDir = typeof frame.wind.swell === 'number' ? frame.wind.swell : frame.wind.dir;
+      if (smoothWind == null) smoothWind = frame.wind.dir;
+    }
     if (typeof frame.timeOfDay === 'number') timeOfDay = frame.timeOfDay;
     const stamp = ++frameStamp;
     for (const s of frame.ships || []) {
       const st = shipState(s);
       st.stamp = stamp;
-      if (dt > 0) {
+      // Use the simulated hull velocity directly for wakes and apparent wind (no noisy
+      // finite-difference spikes from frame dt jitter or playout holds).
+      if (typeof s.speed === 'number' && s.speed !== 0) {
+        const sp = s.speed / 1000;
+        st.vx = sp * Math.sin(s.heading);
+        st.vz = sp * Math.cos(s.heading);
+      } else if (typeof s.speed === 'number') {
+        st.vx = 0;
+        st.vz = 0;
+      } else if (dt > 0) {
         const vx = (s.x - st.x) / dt, vz = (s.z - st.z) / dt;
         if (Math.hypot(vx, vz) < 40) {
           const k = 1 - Math.exp(-Math.LN2 * dt / .1);
@@ -357,10 +375,11 @@ export function createHarbourView(canvas, opts = {}) {
   const dirs = WAVES.map(([, amp, len]) => [0, 0, amp, len]);
   const waveU = new Float32Array(WAVES.length * 4);
   function waveDirs() {
+    const base = swellDir ?? wind.dir;
     for (let i = 0; i < WAVES.length; i++) {
       const off = WAVES[i][0], d = dirs[i];
-      d[0] = waveU[4 * i] = Math.sin(wind.dir + off);
-      d[1] = waveU[4 * i + 1] = Math.cos(wind.dir + off);
+      d[0] = waveU[4 * i] = Math.sin(base + off);
+      d[1] = waveU[4 * i + 1] = Math.cos(base + off);
       waveU[4 * i + 2] = d[2];
       waveU[4 * i + 3] = d[3];
     }
@@ -473,6 +492,16 @@ export function createHarbourView(canvas, opts = {}) {
   const BOOM_MIN = 9, BOOM_TOP = 1.45, TIP_STEP = 0.09, PIVOT = 3, BOOM_RATE = 6;
   const boom = { frac: 1, tip: 0 };
   let rigEye = cam.eye;
+  let camYaw = null, camPitch = 0, camY = 0;
+  const angleDelta = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+  function nearAnyIsle(x, z) {
+    for (let i = 0; i < renderIsles.length; i++) {
+      const s = renderIsles[i], r = s.r + 34;
+      const dx = x - s.x, dz = z - s.z;
+      if (dx * dx + dz * dz <= r * r) return true;
+    }
+    return false;
+  }
   function onBoom(P, eye, tip) {
     const d = sub(eye, P), h = Math.hypot(d[0], d[2]);
     const e = Math.min(BOOM_TOP, Math.atan2(d[1], h) + tip);
@@ -488,8 +517,13 @@ export function createHarbourView(canvas, opts = {}) {
     }
   }
   function boomEye(self, rig, want, dt) {
-    const P = [self.x, self.y + PIVOT, self.z];
     const k = 1 - Math.exp(-dt * BOOM_RATE);
+    if (!nearAnyIsle(self.x, self.z)) {
+      if (boom.tip !== 0) { boom.tip *= 1 - k; if (Math.abs(boom.tip) < 1e-4) boom.tip = 0; }
+      if (boom.frac < 1) { boom.frac += (1 - boom.frac) * k; if (boom.frac > 0.999) boom.frac = 1; }
+      if (boom.tip === 0 && boom.frac === 1) return rig;
+    }
+    const P = [self.x, self.y + PIVOT, self.z];
     boom.tip += (Math.max(tipFor(P, rig), tipFor(P, want)) - boom.tip) * k;
     const b = onBoom(P, rig, boom.tip), w = onBoom(P, want, boom.tip);
     if (!b.len) return rig;
@@ -497,14 +531,14 @@ export function createHarbourView(canvas, opts = {}) {
     const ahead = w.len ? clearRun(LAND, P, w.end) / w.len : 1;
     boom.frac = Math.min(reach, boom.frac + (Math.min(reach, ahead) - boom.frac) * k);
     if (boom.frac > 0.999 && reach === 1 && ahead === 1) boom.frac = 1;
-    return P.map((v, i) => lerp(v, b.end[i], boom.frac));
+    return [lerp(P[0], b.end[0], boom.frac), lerp(P[1], b.end[1], boom.frac), lerp(P[2], b.end[2], boom.frac)];
   }
 
   function updateCamera(dt, now) {
     const self = selfShip();
     const chase = !!self && !controls.spyglass && (F.mode === 'helm' || F.mode === 'leaving');
     // Off the boom, the eye is where the camera is.
-    if (!chase) { rigEye = cam.eye; boom.frac = 1; boom.tip = 0; }
+    if (!chase) { rigEye = cam.eye; boom.frac = 1; boom.tip = 0; camYaw = null; }
     let want;
     if (self) want = chasePose(self, now);
     else {
@@ -520,15 +554,38 @@ export function createHarbourView(canvas, opts = {}) {
     if (F.mode === 'entering' || F.mode === 'leaving') {
       F.t = reducedMotion ? 1 : Math.min(1, F.t + dt / 0.65);
       const e = smooth(F.t);
-      rigEye = F.camFrom.eye.map((v, i) => lerp(v, want.eye[i], e));
-      cam.at = F.camFrom.at.map((v, i) => lerp(v, want.at[i], e));
+      rigEye = [lerp(F.camFrom.eye[0], want.eye[0], e), lerp(F.camFrom.eye[1], want.eye[1], e), lerp(F.camFrom.eye[2], want.eye[2], e)];
+      cam.at = [lerp(F.camFrom.at[0], want.at[0], e), lerp(F.camFrom.at[1], want.at[1], e), lerp(F.camFrom.at[2], want.at[2], e)];
       cam.fov = lerp(F.camFrom.fov, want.fov, e);
       if (F.t >= 1) {
         if (F.mode === 'entering') { F.mode = 'focused'; controls.showFocus(F.id); }
-        else F.mode = 'helm';
+        else {
+          F.mode = 'helm';
+          if (self) { camYaw = self.heading + controls.orbitYaw; camPitch = controls.orbitPitch; camY = self.y * 0.2; }
+        }
       }
     } else if (F.mode === 'focused') {
       rigEye = want.eye; cam.at = want.at; cam.fov = want.fov;
+    } else if (chase && self) {
+      // Anchor the chase camera to the own ship's horizontal pose and ease only yaw/pitch/bob
+      // smoothly: eliminates dt-dependent world-space lag jiggle while sailing straight and
+      // keeps turns on a clean circular arc around the hull.
+      const wantYaw = self.heading + controls.orbitYaw;
+      if (camYaw == null) {
+        camYaw = wantYaw;
+        camPitch = controls.orbitPitch;
+        camY = self.y * 0.2;
+      } else {
+        const ky = 1 - Math.exp(-dt * 6);
+        camYaw += angleDelta(camYaw, wantYaw) * ky;
+        camPitch += (controls.orbitPitch - camPitch) * ky;
+        camY += (self.y * 0.2 - camY) * (1 - Math.exp(-dt * 2));
+      }
+      const dist = 21, height = 9.5 + camPitch * 14;
+      const sx = Math.sin(camYaw), cz = Math.cos(camYaw);
+      rigEye = [self.x - sx * dist, camY + height, self.z - cz * dist];
+      cam.at = [self.x + sx * 9, camY + 3.8, self.z + cz * 9];
+      cam.fov = lerp(cam.fov, want.fov, k);
     } else {
       // Under the glass the camera first moves with the ship, so the ship's own speed never eases
       // the eye back into its rig.
@@ -536,8 +593,8 @@ export function createHarbourView(canvas, opts = {}) {
         const d = [self.x - camBase[0], self.y - camBase[1], self.z - camBase[2]];
         rigEye = add(rigEye, d); cam.at = add(cam.at, d);
       }
-      rigEye = rigEye.map((v, i) => lerp(v, want.eye[i], k));
-      cam.at = cam.at.map((v, i) => lerp(v, want.at[i], k));
+      rigEye = [lerp(rigEye[0], want.eye[0], k), lerp(rigEye[1], want.eye[1], k), lerp(rigEye[2], want.eye[2], k)];
+      cam.at = [lerp(cam.at[0], want.at[0], k), lerp(cam.at[1], want.at[1], k), lerp(cam.at[2], want.at[2], k)];
       cam.fov = lerp(cam.fov, want.fov, controls.spyglass ? 1 - Math.exp(-dt * 8) : k);
     }
     cam.eye = chase ? boomEye(self, rigEye, want.eye, dt) : rigEye;
@@ -596,7 +653,7 @@ export function createHarbourView(canvas, opts = {}) {
   const minimap = createMinimap({
     root, worker: hudWorker, isles: renderIsles, land: HARBOUR_MESH, bound: OCEAN_HALF,
     ships: () => ships.values(),
-    wind: () => wind,
+    wind: () => ({ dir: smoothWind ?? wind.dir, speed: wind.speed }),
     camera: () => cam,
     hidden: () => F.mode !== 'helm',
   });
@@ -611,7 +668,8 @@ export function createHarbourView(canvas, opts = {}) {
 
   // ---- per-frame ship dynamics ----
   function stepShips(dt, now, dirs) {
-    const wv = [Math.sin(wind.dir) * wind.speed, Math.cos(wind.dir) * wind.speed];
+    const wd = smoothWind ?? wind.dir;
+    const wvx = Math.sin(wd) * wind.speed, wvz = Math.cos(wd) * wind.speed;
     const self = selfShip();
     const vx = self ? self.x : cam.eye[0], vz = self ? self.z : cam.eye[2];
     for (const st of ships.values()) {
@@ -619,7 +677,7 @@ export function createHarbourView(canvas, opts = {}) {
       const tier = st.tier = tierOf(st, vx, vz);
       st.lod = st.lod == null ? tier : st.lod + clamp(tier - st.lod, -LOD_RATE * dt, LOD_RATE * dt);
       // Apparent wind in the hull frame (direction it blows toward).
-      const ax = wv[0] - st.vx, az = wv[1] - st.vz;
+      const ax = wvx - st.vx, az = wvz - st.vz;
       const lx = ax * Math.cos(st.heading) - az * Math.sin(st.heading);
       const lz = ax * Math.sin(st.heading) + az * Math.cos(st.heading);
       st.awa = Math.atan2(lx, lz);
@@ -707,6 +765,8 @@ export function createHarbourView(canvas, opts = {}) {
   readInset();
   const sized = new ResizeObserver(([e]) => { cssW = e.contentRect.width; cssH = e.contentRect.height; readInset(); });
   sized.observe(canvas);
+  const projM = new Float32Array(16), viewM = new Float32Array(16), vpM = new Float32Array(16), invM = new Float32Array(16);
+  const upVec = [0, 1, 0], palBuf = {}, tagPt = [0, 0, 0], tagClip = [0, 0, 0, 0];
   function render(now) {
     raf = requestAnimationFrame(render);
     const t0 = performance.now();
@@ -720,15 +780,22 @@ export function createHarbourView(canvas, opts = {}) {
 
     const frame = opts.sampleFrame?.(now);
     if (frame) applyFrame(frame, now);
+    if (smoothWind == null) smoothWind = wind.dir;
+    else smoothWind += angleDelta(smoothWind, wind.dir) * (1 - Math.exp(-dt * 2));
+    const swx = Math.sin(smoothWind), swz = Math.cos(smoothWind);
+    cloudDrift[0] = (cloudDrift[0] + swx * 1.2 * motion * dt) % 1400;
+    cloudDrift[1] = (cloudDrift[1] + swz * 1.2 * motion * dt) % 1400;
+    ribbonDrift[0] += swx * motion * dt;
+    ribbonDrift[1] += swz * motion * dt;
     controls.update(dt);
-    const pal = paletteAt(timeOfDay);
+    const pal = paletteAt(timeOfDay, palBuf);
     const dirs = waveDirs();
     stepShips(dt, now, dirs);
     updateCamera(dt, now);
-    const proj = perspective(cam.fov, cam.aspect, 0.5, 2600);
-    const view = lookAt(cam.eye, cam.at, [0, 1, 0]);
-    cam.vp = mul(proj, view);
-    cam.inv = invert(cam.vp);
+    perspective(cam.fov, cam.aspect, 0.8, 1800, projM);
+    lookAt(cam.eye, cam.at, upVec, viewM);
+    cam.vp = mul(projM, viewM, vpM);
+    cam.inv = invert(cam.vp, invM);
     uploadSails(now);
     uploadTileSails();
 
@@ -771,15 +838,14 @@ export function createHarbourView(canvas, opts = {}) {
       sailArr[q + 15] = st.swing;
       sailArr[q + 16] = st.hue[0]; sailArr[q + 17] = st.hue[1]; sailArr[q + 18] = st.hue[2]; sailArr[q + 19] = fillH;
     }
-    const drift = ((now / 1000) * 1.2 * motion) % 1400;
     for (let i = 0; i < clouds.length; i++) {
       const c = clouds[i], o = i * INST;
-      cloudArr[o] = ((c[0] + Math.sin(wind.dir) * drift + 700) % 1400 + 1400) % 1400 - 700;
-      cloudArr[o + 2] = ((c[2] + Math.cos(wind.dir) * drift + 700) % 1400 + 1400) % 1400 - 700;
+      cloudArr[o] = ((c[0] + cloudDrift[0] + 700) % 1400 + 1400) % 1400 - 700;
+      cloudArr[o + 2] = ((c[2] + cloudDrift[1] + 700) % 1400 + 1400) % 1400 - 700;
     }
 
     gl.viewport(0, 0, W, H);
-    gl.clearColor(...pal.fog, 1);
+    gl.clearColor(pal.fog[0], pal.fog[1], pal.fog[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     // Sky.
@@ -832,7 +898,8 @@ export function createHarbourView(canvas, opts = {}) {
     gl.uniform1f(u.uWaveScale, motion);
     for (const [k, v] of WATER_UNIFORMS) gl.uniform3fv(u[k], pal[v]);
     gl.uniform1f(u.uGolden, pal.golden);
-    gl.uniform2f(u.uWindDir, Math.sin(wind.dir), Math.cos(wind.dir));
+    const swell = swellDir ?? wind.dir;
+    gl.uniform2f(u.uWindDir, Math.sin(swell), Math.cos(swell));
     byDist.length = 0;
     for (const s of list) { s.dist = Math.hypot(s.x - cam.eye[0], s.z - cam.eye[2]); byDist.push(s); }
     byDist.sort(nearer);
@@ -868,7 +935,8 @@ export function createHarbourView(canvas, opts = {}) {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(ribbonP.p);
     setCommon(ribbonP, pal, now);
-    gl.uniform2f(ribbonP.u.uWind, Math.sin(wind.dir), Math.cos(wind.dir));
+    gl.uniform2f(ribbonP.u.uWind, swx, swz);
+    gl.uniform2f(ribbonP.u.uRibbonDrift, ribbonDrift[0], ribbonDrift[1]);
     gl.uniform1f(ribbonP.u.uSpan, 220);
     gl.uniform3fv(ribbonP.u.uColor, pal.ribbon);
     gl.bindVertexArray(ribbonVao);
@@ -912,7 +980,8 @@ export function createHarbourView(canvas, opts = {}) {
     tagItems.length = 0;
     if (F.mode === 'helm') for (const st of list) {
       if (st.tier >= 3 || st.data.isSelf) continue;
-      const p = transformPoint(cam.vp, [st.x, st.y + 9.2, st.z]);
+      tagPt[0] = st.x; tagPt[1] = st.y + 9.2; tagPt[2] = st.z;
+      const p = transformPoint(cam.vp, tagPt, tagClip);
       if (p[3] <= 0) continue;
       const x = ((p[0] / p[3]) * 0.5 + 0.5) * W, y = (1 - ((p[1] / p[3]) * 0.5 + 0.5)) * H;
       // A ship has a tag while the point over its mast is on screen; the layout keeps the tag whole.

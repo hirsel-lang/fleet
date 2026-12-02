@@ -28,17 +28,34 @@ const KEYS = [
   },
 ];
 
-export function paletteAt(t) {
+const PAL_KEYS = Object.keys(KEYS[0]);
+
+export function paletteAt(t, out = {}) {
   t = clamp(t, 0, 1);
   const i = t < 0.5 ? 0 : 1;
   const f = (t - i * 0.5) / 0.5;
   const a = KEYS[i], b = KEYS[i + 1];
-  const out = {};
-  for (const k of Object.keys(a)) out[k] = Array.isArray(a[k]) ? mix3(a[k], b[k], f) : lerp(a[k], b[k], f);
+  for (let j = 0; j < PAL_KEYS.length; j++) {
+    const k = PAL_KEYS[j], va = a[k], vb = b[k];
+    if (Array.isArray(va)) {
+      const dst = out[k] ?? (out[k] = [0, 0, 0]);
+      dst[0] = lerp(va[0], vb[0], f);
+      dst[1] = lerp(va[1], vb[1], f);
+      dst[2] = lerp(va[2], vb[2], f);
+    } else {
+      out[k] = lerp(va, vb, f);
+    }
+  }
   const el = out.sunEl, az = out.sunAz;
-  out.sunDir = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)];
+  const sd = out.sunDir ?? (out.sunDir = [0, 0, 0]);
+  sd[0] = Math.cos(el) * Math.sin(az);
+  sd[1] = Math.sin(el);
+  sd[2] = Math.cos(el) * Math.cos(az);
   // Keep a readable key light after sunset: never below 22 degrees.
   const kel = Math.max(el, 0.38);
-  out.lightDir = [Math.cos(kel) * Math.sin(az), Math.sin(kel), Math.cos(kel) * Math.cos(az)];
+  const ld = out.lightDir ?? (out.lightDir = [0, 0, 0]);
+  ld[0] = Math.cos(kel) * Math.sin(az);
+  ld[1] = Math.sin(kel);
+  ld[2] = Math.cos(kel) * Math.cos(az);
   return out;
 }
