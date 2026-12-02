@@ -20,7 +20,7 @@ kill_timeout = 30
 
   [[http_service.checks]]
     method = "GET"
-    path = "/play/index.html"
+    path = "/"
     interval = "15s"
     timeout = "5s"
     grace_period = "30s"

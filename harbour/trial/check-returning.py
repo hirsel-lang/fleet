@@ -100,7 +100,7 @@ def serve(image, name, volume, http_port):
     began = time.monotonic()
     while time.monotonic() - began < 300:
         try:
-            with urlopen(Request(f"http://127.0.0.1:{http_port}/play/index.html", headers={"Host": HOST}),
+            with urlopen(Request(f"http://127.0.0.1:{http_port}/", headers={"Host": HOST}),
                          timeout=5) as reply:
                 if reply.status == 200:
                     return time.monotonic() - began

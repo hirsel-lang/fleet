@@ -33,7 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MOCK = Path(__file__).resolve().parent / "boat_ui" / "mock"
 BROWSER = Path.home() / ".local/share/hirsel-browser/current"
-PLAY = "/play/index.html"
+PLAY = "/"
 # Module paths the mock adapter answers instead of the static server (trial only).
 OVERRIDES = {
     "/net/sdk/ocean/place.js": MOCK / "place.js",
@@ -246,7 +246,8 @@ class Front(BaseHTTPRequestHandler):
     def proxy(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.upstream, timeout=30)
         try:
-            connection.request(self.command, self.path)
+            path = "/index.html" if urllib.parse.urlsplit(self.path).path == PLAY else self.path
+            connection.request(self.command, path)
             response = connection.getresponse()
             data = response.read()
         finally:
@@ -925,7 +926,7 @@ class Suite:
         b.click("#signin-button")
         b.wait("location.pathname === '/__mock/boat/authorize'", "the consent page")
         b.click("#" + grant)
-        b.wait("location.pathname === '/play/index.html' && window.__lastFrame?.length", "the ocean after sign-in")
+        b.wait("location.pathname === '/' && window.__lastFrame?.length", "the ocean after sign-in")
 
     def principal(self, b):
         return b.run("return (await (await fetch('/auth/session', { cache: 'no-store' })).json()).principal")

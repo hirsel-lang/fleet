@@ -447,7 +447,7 @@ RTCPeerConnection.prototype.setRemoteDescription = function (desc) {
 };
 window.textures = new Map();
 window.misbound = [];
-if (location.pathname.startsWith('/play/')) import('/net/media.js').then(({SailMedia}) => {
+if (location.pathname === '/') import('/net/media.js').then(({SailMedia}) => {
   const start = SailMedia.prototype.start;
   SailMedia.prototype.start = function (...args) {
     window.viewer = this;

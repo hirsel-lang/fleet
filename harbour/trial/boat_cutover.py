@@ -59,10 +59,8 @@ def request(opener, url, *, data=None, headers=None):
 
 
 def public_entry(origin, opener):
-    status, headers, _ = request(opener, origin + "/")
-    assert (status, headers.get("Location")) == (302, "/play/index.html"), "root did not open play"
-    status, headers, body = request(opener, origin + "/play/index.html")
-    assert status == 200 and b"/vm/" not in body, "play is missing or imports VM assets"
+    status, headers, body = request(opener, origin + "/")
+    assert status == 200 and b'/play/harbour.js' in body and b"/vm/" not in body, "root did not serve play"
     assert all(name not in headers for name in ("Cross-Origin-Opener-Policy",
         "Cross-Origin-Embedder-Policy", "Cross-Origin-Resource-Policy")), "isolation headers remain"
     assert "'wasm-unsafe-eval'" in headers.get("Content-Security-Policy", ""), "sailing CSP missing"
@@ -72,7 +70,7 @@ def public_entry(origin, opener):
                "corresponding-source.tar", "/vm/sail.js")
     for path in retired:
         assert request(opener, origin + path)[0] == 404, f"retired route responds {path}"
-    print("PASS root, play, Wasm, CSP and retired asset routes", flush=True)
+    print("PASS root, Wasm, CSP and retired asset routes", flush=True)
 
     status, _, body = request(opener, origin + "/auth/session", headers={"Sec-Fetch-Site": "same-origin"})
     assert status == 200 and json.loads(body)["signed_in"] is False, "fresh profile is not a visitor"

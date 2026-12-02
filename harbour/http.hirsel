@@ -1,4 +1,5 @@
 type Harbour: send {
+    index: Arc[Bytes],
     web_files: Arc[std.assets.Manifest],
     build: Bytes,
     browser: Option[BrowserSite],
@@ -69,9 +70,10 @@ fn build_route(_req: std.http.Request, _scratch: Region, mut _out: std.http.Resp
 }
 
 fn play_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
-    _state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let mut reply = std.http.response(302, b"", false)?
-    std.http.header(mut reply, b"Location", b"/play/index.html")?
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response_shared(200, arc.share(state.index), false)?
+    std.http.header(mut reply, b"Content-Type", b"text/html; charset=utf-8")?
+    std.http.header(mut reply, b"Cache-Control", b"no-cache")?
     document_headers(mut reply)?
     Ok(Reply(take reply))
 }
@@ -184,6 +186,9 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         },
         Error(_) => None,
     }
+    let mut index: Bytes = list.new()
+    std.file.read_bounded(web, mut index, "index.html", 65536) ?=> |_| Exit(status: 2)
+    let page = arc.new(take index)
     let build = result.unwrap(build_of(web))
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port), 128))
@@ -202,7 +207,8 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(web_files: arc.share(web_files), build: clone(build), browser: None, agent: None)
+        Harbour(index: arc.share(page), web_files: arc.share(web_files), build: clone(build),
+            browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
         take routing, make, private_dir, take origin, peers, take boat, take helper)
