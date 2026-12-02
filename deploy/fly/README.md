@@ -9,24 +9,23 @@ Generate the Exec policy with four extra executable paths and set
 "$FLEET_HIRSEL_PREFIX/hirsel" run launcher --locked \
     --entry hirsel.ai/fleet/captain@1/policy/setup --dir / --grant Stdout --grant Stderr -- \
     "$(pwd -P)" "$FLEET_HIRSEL_PREFIX" "$(realpath "$(command -v git)")" \
-    "$(realpath "$(command -v python3)")" \
     "$(realpath "$(command -v tar)")" \
     "$(realpath "$(command -v cp)")" "$(realpath "$(command -v docker)")" \
     "$(realpath "$(command -v fly)")" > "$FLEET_CAPTAIN_POLICY"
 ./captain up --fly
 ```
 
-Captain builds the image and deploys it with this directory's `fly.toml`
-from the same Fleet commit. The image build compiles Ocean, the SFU and the
-gateway with their packages' grants. The runtime image holds only those
-executables, the web assets, nginx, Python and the `hirsel` CLI, whose
-`launcher run` starts the gateway with the DNS broker its boat.dev Resolve
-grant needs. A start compiles nothing. Only Fly receives the token through its Env grant.
-On the existing volume, Fly stops the old Machine process before starting
-the new image. Ocean first checks Runner's ordinary open. An identity
-refusal runs `bin/ocean --hirsel-install` once, waits for it to close the
-Store, then starts Ocean normally. A same-release restart uses ordinary
-open. An install refusal leaves the release unhealthy and records Runner's
+Captain builds and deploys a committed revision using this directory's `fly.toml`.
+The build context's Hirsel prefix also needs its pinned standalone `hirsel-launcher` at
+`libexec/hirsel/hirsel-launcher` for the runtime DNS broker. The image contains the compiled
+entrypoint, Ocean, SFU, Harbour, the standalone launcher, the web assets and the CA bundle.
+Harbour serves the game at `/` and forwards the `/ocean/wire` upgrade to Ocean on loopback.
+Only Fly receives the deployment token.
+
+On the existing volume, Fly stops the old Machine process before starting the new image.
+Ocean first checks Runner's ordinary open. Exit 78 runs `bin/ocean --hirsel-install` once,
+waits for it to close the Store, then starts Ocean normally. A same-release restart uses
+ordinary open. An install refusal leaves the release unhealthy and records Runner's
 diagnostic in the Machine log.
 
 A release whose Store format the running Store cannot open needs a fresh
@@ -35,7 +34,8 @@ another volume, so destroy the Machine (its volume stays) and deploy; the
 deploy creates one Machine on the new volume.
 
 The Machine needs one encrypted `fleet_store_v24` volume in the configured region,
-a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. For an owner-hosted
+a dedicated public IPv4, and a certificate for `PUBLIC_HOST`. Provision the mounted
+directory for UID/GID `999:999`, mode `0700`, before deployment. The runtime starts as that user. For an owner-hosted
 app, set the app, region, hostname and dedicated IPv4 in `fly.toml`. Keep a
 single Machine attached to the Store. The UDP ports must match the SFU's local
 ports. TURN/TCP uses the same public and internal port as TURN/UDP.
@@ -55,10 +55,3 @@ and SFU use https://fleet.hirsel.ai as the browser origin.
 The public Ocean admits device-backed guests. A consenting Boat user may
 attach a running desktop or explicitly request a new sandbox. The gateway
 pairs the desktop to that captain's ship.
-
-The receiver qualification at `/measure` renders 32 hulls and subscribes to
-configured, distinct Boat sources. Supply eight ship IDs in
-`FLEET_MEASURE_SOURCES` for a measurement. Signed runs live in
-`ocean-volume/harbour-private/receiver-results`. The default decoder ceiling
-is eight until a named reference captain records a measurement for the
-device class.

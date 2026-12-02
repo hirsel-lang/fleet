@@ -1,0 +1,79 @@
+pub fn ensure(d: Dir, name: String) -> Result[(), IoError] waits {
+    match host.mkdir(d, name) {
+        Ok(()) => Ok(()),
+        Error(Exists) => Ok(()),
+        Error(e) => Error(e),
+    }
+}
+
+fn random_bytes(r: Random) -> Bytes {
+    let mut buffer: Bytes = list.with_capacity(32)
+    host.random(r, mut buffer)
+    take buffer
+}
+
+fn private_file(d: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    std.file.replace(d, name, data) ?=> |_| string.from(name)
+    Ok(())
+}
+
+fn read_key(d: Dir, name: String, size: u64) -> Result[Option[Bytes], String] waits {
+    let mut key: Bytes = list.with_capacity(size)
+    match std.file.read_bounded(d, mut key, name, size) {
+        Ok(_) if list.len(key) == size => Ok(Some(take key)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        _ => Error(string.from(name)),
+    }
+}
+
+// Both the native launcher and the local command use the same persistent keys and
+// regenerate the loopback credentials for each start.
+pub fn prepare(config: Dir, volume: Dir, random: Random) -> Result[(), String] waits {
+    ensure(volume, "harbour-private") ?=> |_| "harbour-private"
+    let private = host.open_dir(volume, "harbour-private") ?=> |_| "harbour-private"
+    if read_key(volume, "boat-wrap.key", 32)? == None {
+        // Move the existing wrapping key out of the web service's Dir grant before
+        // opening its Secret grant. Preserve the key for existing account ciphertext.
+        if let Some(_) = read_key(private, "boat-wrap.key", 32)? {
+            host.rename(volume, "harbour-private/boat-wrap.key",
+                "boat-wrap.key") ?=> |_| "boat-wrap.key"
+            host.sync_dir(private) ?=> |_| "harbour-private"
+            host.sync_dir(volume) ?=> |_| "boat-wrap.key"
+        } else {
+            private_file(volume, "boat-wrap.key", random_bytes(random))?
+        }
+    }
+    let signing = match read_key(private, "place.key", 48)? {
+        Some(take existing) => take existing,
+        None => {
+            // PKCS#8 Ed25519 PrivateKeyInfo containing a 32-byte RFC 8410 seed.
+            let mut pkcs8: Bytes = clone(
+                b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+            list.append(mut pkcs8, random_bytes(random))
+            private_file(private, "place.key", pkcs8)?
+            take pkcs8
+        },
+    }
+    let key = secret.seal(take signing, "sign(ed25519)") ?=> |_| "place.key"
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = secret.public_key(key, Ed25519, mut public) ?=> |_| "place.key"
+    let gateway = random_bytes(random)
+    private_file(config, "world.token", random_bytes(random))?
+    private_file(config, "gateway.token", gateway)?
+    private_file(private, "gateway.token", gateway)?
+    private_file(config, "place.pub", public)
+}
+
+fn prepare_state(state: Dir, random: Random) -> Result[(), String] waits {
+    let config = host.open_dir(state, "ocean-config") ?=> |_| "ocean-config"
+    let volume = host.open_dir(state, "ocean-volume") ?=> |_| "ocean-volume"
+    prepare(config, volume, random)
+}
+
+pub fn main(state: Dir, random: Random, errors: Stderr) -> Result[(), Exit] waits {
+    if let Error(path) = prepare_state(state, random) {
+        let _ = stderr.write(errors, "Cannot provision \(path)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

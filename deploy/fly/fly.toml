@@ -4,7 +4,6 @@ kill_signal = "SIGTERM"
 kill_timeout = 30
 
 [env]
-  FLEET_REFERENCE_CAPTAINS = '["Sam"]'
   PUBLIC_HOST = "fleet.hirsel.ai"
   PUBLIC_IPV4 = "37.16.18.194"
 

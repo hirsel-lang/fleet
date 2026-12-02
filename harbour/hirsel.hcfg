@@ -3,9 +3,10 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.4.4",
     charge: ChargeV1,
-    sources: [("http.hirsel", "main"), ("agent_site.hirsel", "main"), ("media_site.hirsel", "main"),
+    sources: [("front.hirsel", "front"), ("http.hirsel", "main"), ("agent_site.hirsel", "main"), ("media_site.hirsel", "main"),
         ("boat_site.hirsel", "main"), ("account.hirsel", "main"), ("auth_site.hirsel", "main")],
-    build: Some(Build(root_limit: Some(536870912))),
+    // Reserve room for the ingress and relay tasks in addition to the gateway.
+    build: Some(Build(root_limit: Some(805306368))),
     program: Some(Program(grants: Some([
         Dir("web"),
         Dir(".local/captain/ocean-volume/harbour-private"),
@@ -20,6 +21,7 @@ pkg_v1.Package(
         Secret(parameter: "wrapping_key", source: File(
             ".local/captain/ocean-volume/boat-wrap.key"), policy: "wrap"),
         Net(Listen(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
+        Net(Listen(cidr: "0.0.0.0/0", first_port: 8081, last_port: 8081)),
         Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
         Net(Resolve("boat.dev")),
         Net(Connect(cidr: "0.0.0.0/0", first_port: 443, last_port: 443, public_only: Some(true))),

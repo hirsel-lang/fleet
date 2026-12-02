@@ -14,7 +14,7 @@ fn agent_route(req: std.http.Request, scratch: Region, mut reply: std.http.Respo
     mcp.server.handle(req, scratch, mut reply, site)
 }
 
-fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net: Net,
+fn serve_public(take ingress: std.http.Ingress, clock: Clock, tasks: Tasks, net: Net,
     random: Random, errors: Stderr, take cfg: std.http.Config, take routing: std.router.Router[
     Harbour], make: scoped[view] fn() -> Harbour, private_dir: Dir, take origin: String,
     peers: Peers, take boat: BoatConfig, take helper: Option[String]) -> Result[(),
@@ -132,8 +132,8 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
         mcp.server.Invocation[ocean.agents.Principal]]] {
         plan()
     }, make_stream: mcp.server.promote, drive: mcp.server.drive, retired: None, make_session: None)
-    let served = std.http.serve_with_promotion_context(take listeners, clock, tasks, errors,
-        take cfg, take routing, promotion, None)
+    let served = std.http.serve_ingress(take ingress, clock, tasks, errors, take cfg, take routing,
+        promotion, None)
     if let Some((take source, take media_worker, take hub, take ledger_task, take worker_task,
         take verifier, take runners, _)) = take gateway {
         for take running in take runners {

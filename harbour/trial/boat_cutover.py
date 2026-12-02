@@ -504,7 +504,7 @@ def install_inner(root, site_port, harbour_port):
         device = {}
 
         def recovered(procs):
-            site.route(procs.ocean_address)
+            site.route_ocean(procs.ocean_address)
             capture.edge.route_ocean(procs.ocean_address)
             opener = build_opener(NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
             public_entry(origin, opener)

@@ -2,8 +2,8 @@
 import argparse
 from contextlib import ExitStack
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
 import base64
 import json
 import secrets
@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 from browser import Chrome, launched, start
-from room_browser import NEXT_FRAME, closed_port, edge, ocean
+from room_browser import NEXT_FRAME, closed_port, ocean
 
 
 def open_captain(chrome, origin, name):
@@ -91,16 +91,18 @@ def run_pair(a, b, origin, config):
     assert a.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "north"
     assert b.guest("return session.snapshot().ships.find(s => s.isSelf).owner") == "south"
 
-    req = Request(origin + "/ocean/wire", headers={
-        "Origin": "http://invalid.example", "Connection": "Upgrade", "Upgrade": "websocket",
-        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.9",
-        "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode(),
-    })
+    # Send the real upgrade headers. urllib's HTTP handler replaces Connection
+    # with close, which only worked when nginx inserted an Upgrade token again.
+    connection = HTTPConnection(urlsplit(origin).netloc, timeout=10)
     try:
-        with urlopen(req):
-            raise AssertionError("wrong origin upgraded to the Place")
-    except HTTPError as error:
-        assert error.code == 403
+        connection.request("GET", "/ocean/wire", headers={
+            "Origin": "http://invalid.example", "Connection": "Upgrade", "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "hirsel.9",
+            "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode(),
+        })
+        assert connection.getresponse().status == 403
+    finally:
+        connection.close()
 
     # A valid credential cannot acknowledge a command under another generation.
     a.guest("""const link = session.link;
@@ -200,12 +202,11 @@ def check(args):
         # Harbour takes the ocean's address at start, and both ocean runs below listen there.
         ocean_port = closed_port()
         wire = f"127.0.0.1:{ocean_port}"
-        port = stack.enter_context(start(launched(args.harbour, "0", wire, f"127.0.0.1:{closed_port()}",
+        stack.enter_context(start(launched(args.harbour, str(site_port), wire, f"127.0.0.1:{closed_port()}",
                                                    "--origin", origin),
                                          path / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$"))
         driver = stack.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",
                                           r"started successfully on port (\d+)"))
-        stack.enter_context(edge(port, wire, site_port))
 
         def browser(name):
             directory = path / name

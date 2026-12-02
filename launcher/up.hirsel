@@ -5,7 +5,6 @@ type Error = Process(processes.Error) | Invalid(String) | Io(String)
 type Config {
     root: String,
     tools: List[(String, Bytes)],
-    python: List[(String, Bytes)],
     hirsel: List[(String, Bytes)],
 }
 
@@ -24,11 +23,10 @@ fn config(env: Env, root: String) -> Config {
     let mut tools: List[(String, Bytes)] = list.new()
     set_env(mut tools, "PATH", env_or(env, "PATH", "/usr/bin:/bin"))
     set_env(mut tools, "HOME", env_or(env, "HOME", ""))
-    let python: List[(String, Bytes)] = clone(tools)
     let mut hirsel: List[(String, Bytes)] = clone(tools)
     set_env(mut hirsel, "BOAT_CLIENT_SECRET", "local-oauth-disabled")
     set_env(mut hirsel, "TMPDIR", env_or(env, "TMPDIR", "/tmp"))
-    Config(root: string.from(root), tools: take tools, python: take python, hirsel: take hirsel)
+    Config(root: string.from(root), tools: take tools, hirsel: take hirsel)
 }
 
 fn make(dir: Dir, name: String) -> Result[(), Error] waits {
@@ -133,120 +131,18 @@ fn deploy(ctx: processes.Context, cfg: Config, env: Env, repo: Dir, scratch: Dir
     run(ctx, take fly)
 }
 
-// Dev members whose public addresses nginx joins under one origin.
-const SITE: String = "harbour"
-
-const OCEAN: String = "harbour/ocean"
-
-// The first session compiles every member before dev binds its listeners.
-const DEV_WAIT_MS: u64 = 1800000
-
-// The local page origin http://localhost:LOCAL_PORT, which the workspace dev members
-// (hirsel.hcfg) take as --origin.
-const LOCAL_PORT: u16 = 8040
-
-fn addresses_path(member: String) -> String {
-    policy.path(member, ".hirsel-dev/addresses.json")
-}
-
-// The member's public address from its live dev session's address record.
-fn dev_address(repo: Dir, member: String) -> Option[String] waits {
-    let mut text = string.new()
-    if let Error(_) = std.file.read_string_bounded(repo, mut text, addresses_path(member), 4096) {
-        return None
-    }
-    let Some(at) = string.find(text, 0, "\"public\":\"") else {
-        return None
-    }
-    let from = at + 10
-    let Some(end) = string.find(text, from, "\"") else {
-        return None
-    }
-    Some(clone(string.slice(text, from, end)))
-}
-
-fn clear_address(repo: Dir, member: String) -> Result[(), Error] waits {
-    match host.remove(repo, addresses_path(member)) {
-        Ok(()) => Ok(()),
-        Error(NotFound) => Ok(()),
-        Error(_) => Error(Io(addresses_path(member))),
-    }
-}
-
-fn nginx_config(repo: Dir, work: Dir, port: u16, site: String, ocean: String) -> Result[(),
+fn local(ctx: processes.Context, cfg: Config, work: Dir, random: Random) -> Result[(),
     Error] waits {
-    let mut template = string.new()
-    std.file.read_string_bounded(repo, mut template, "launcher/nginx.conf", 16384) ?=> |_| Io(
-        "launcher/nginx.conf")
-    let mut listen = string.from("127.0.0.1:")
-    string.push_u64(mut listen, int.widen(port))
-    let mut listening = string.new()
-    std.string.push_replaced(mut listening, template, "@LISTEN@", listen)
-    let mut sited = string.new()
-    std.string.push_replaced(mut sited, listening, "@SITE@", site)
-    let mut text = string.new()
-    std.string.push_replaced(mut text, sited, "@OCEAN@", ocean)
-    std.file.write(work, "nginx.conf", processes.copy_bytes(text)) ?=> |_| Io("nginx.conf")
-    Ok(())
-}
-
-fn wait_addresses(ctx: processes.Context, mut running: processes.Group, repo: Dir) -> Result[(
-    String, String), Error] waits {
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(ctx.clock), DEV_WAIT_MS)
-    loop {
-        processes.check(ctx, mut running) ?=> Process
-        if let (Some(site), Some(ocean)) = (dev_address(repo, SITE), dev_address(repo, OCEAN)) {
-            return Ok((take site, take ocean))
-        }
-        if host.mono_ns(ctx.clock) > deadline {
-            return Error(Invalid("hirsel dev did not report its listeners"))
-        }
-        host.sleep_until(ctx.clock, std.clock.deadline_after_ms(host.mono_ns(ctx.clock), 200))
-    }
-}
-
-fn serve(ctx: processes.Context, cfg: Config, repo: Dir, work: Dir, port: u16,
-    mut running: processes.Group) -> Result[(), Error] waits {
-    let absolute = policy.path(cfg.root, LOCAL_STATE)
-    processes.add(ctx, mut running, processes.command("dev", "work", "dev\n.",
-        cfg.hirsel)) ?=> Process
-    let (site, ocean) = wait_addresses(ctx, mut running, repo)?
-    nginx_config(repo, work, port, site, ocean)?
-    let mut nginx = processes.command("nginx", "work", "-p", list.new())
-    let nginx_conf = policy.path(absolute, "nginx.conf")
-    for word in[absolute, "-c", nginx_conf] {
-        processes.arg(mut nginx, word)
-    }
-    processes.add(ctx, mut running, nginx) ?=> Process
-    let mut line = string.from("Open http://localhost:")
-    string.push_u64(mut line, int.widen(port))
-    string.push(mut line, "/\n")
-    let _ = stdout.write(ctx.out, line)
-    processes.supervise(ctx, mut running) ?=> Process
-    Ok(())
-}
-
-fn local(ctx: processes.Context, cfg: Config, repo: Dir, work: Dir) -> Result[(), Error] waits {
-    let absolute = policy.path(cfg.root, LOCAL_STATE)
     make(work, "ocean-config")?
     make(work, "ocean-volume")?
-    clear_address(repo, SITE)?
-    clear_address(repo, OCEAN)?
-    let mut setup = processes.command("python", "work", "-B\nmeasure/install.py", cfg.python)
-    processes.arg(mut setup, absolute)
-    run(ctx, take setup)?
-    let mut running = processes.group(ctx)
-    let outcome = serve(ctx, cfg, repo, work, LOCAL_PORT, mut running)
-    let stopped = processes.finish(ctx, take running, Ok(()))
-    match take outcome {
-        Ok(()) => {},
-        Error(Process(Status(_, Exited(0)))) => {},
-        Error(take e) => return Error(take e),
-    }
-    Ok(stopped ?=> Process)
+    let key_dir = host.open_dir(work, "ocean-config") ?=> |_| Io("ocean-config")
+    let volume = host.open_dir(work, "ocean-volume") ?=> |_| Io("ocean-volume")
+    provision.prepare(key_dir, volume, random) ?=> Io
+    run(ctx, processes.command("dev", "work", "dev\n.", cfg.hirsel))
 }
 
-fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env) -> Result[(), Error] waits {
+fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env, random: Random) -> Result[(),
+    Error] waits {
     let Some(root) = args.get(argv, 0) else {
         return Error(Invalid("Fleet checkout required"))
     }
@@ -282,13 +178,13 @@ fn start(ctx: processes.Context, repo: Dir, argv: Args, env: Env) -> Result[(), 
     if !host.try_lock(mut lock) ?=> |_| Io("session.lock") {
         return Error(Invalid("Captain is already running locally from this checkout"))
     }
-    let outcome = local(ctx, cfg, repo, state)
+    let outcome = local(ctx, cfg, state, random)
     host.close(take lock) ?=> |_| Io("session.lock")
     outcome
 }
 
 pub fn main(argv: Args, repo: Dir, tools: Exec, environment: Env, clock: Clock, stop: Process,
-    tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    tasks: Tasks, out: Stdout, err: Stderr, random: Random) -> Result[(), Exit] waits {
     report(err, start(processes.Context(exec_grant: tools, clock, tasks, stop, out, err), repo,
-        argv, environment))
+        argv, environment, random))
 }

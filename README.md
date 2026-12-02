@@ -4,7 +4,7 @@ Fleet is a shared sailing game. Sign in with Boat to put a remote desktop on you
 
 ## Run locally
 
-On Linux x86-64, install nginx, Python 3.11 or later, OpenSSL and a C linker. Use the Hirsel toolchain built from the checkout
+On Linux x86-64, install a C linker and Git. Use the Hirsel toolchain built from the checkout
 named by `HIRSEL-PIN`.
 
 From the checkout root, generate an Exec policy for the installed tools:
@@ -16,20 +16,15 @@ export FLEET_CAPTAIN_POLICY=.local/captain-tools.hcfg
 mkdir -p .local
 "$FLEET_HIRSEL_PREFIX/hirsel" run launcher --locked \
     --entry hirsel.ai/fleet/captain@1/policy/setup --dir / --grant Stdout --grant Stderr -- \
-    "$(pwd -P)" "$FLEET_HIRSEL_PREFIX" "$(realpath "$(command -v git)")" \
-    "$(realpath "$(command -v python3)")" "$(realpath "$(command -v nginx)")" > "$FLEET_CAPTAIN_POLICY"
+    "$(pwd -P)" "$FLEET_HIRSEL_PREFIX" "$(realpath "$(command -v git)")" > "$FLEET_CAPTAIN_POLICY"
 ./captain up --local
 ```
 
-Regenerate the policy if the checkout moves or a pinned tool changes.
-
-Open the address captain prints (http://localhost:8040) and choose a captain name. The
-page origin is fixed because the workspace dev members take it as `--origin`; every other
-listener takes a free loopback port. Hirsel dev supervises
-Ocean, the SFU and the HTTP gateway, generates the Ocean browser SDK and records
-each member's address in `<member>/.hirsel-dev/addresses.json`. Captain writes
-nginx's config from those addresses, runs nginx and shuts down both jobs on Ctrl-C. Use the TLS fixture for
-local Boat OAuth qualification.
+Regenerate the policy if the checkout moves or a pinned tool changes. Open the `web` edge address
+that Hirsel dev prints. The edge and the members each bind a free loopback port. Captain prepares
+the keys and opens Hirsel dev, which supervises Ocean, the SFU and Harbour, generates the Ocean
+browser SDK and records the addresses in `<member>/.hirsel-dev/addresses.json`. Use the TLS fixture
+for local Boat OAuth qualification.
 
 ## Audio credits
 

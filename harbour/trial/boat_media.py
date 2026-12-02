@@ -212,16 +212,18 @@ class Edge(threading.Thread):
     """The public TLS edge: /ocean/wire to the ocean Place, everything else to the harbour."""
 
     def __init__(self, cert, key, harbour_port, ocean, bind="127.0.0.1", helper=None,
-                 observe=None):
+                 observe=None, port=EDGE_PORT):
         super().__init__(daemon=True)
-        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.context.load_cert_chain(cert, key)
+        self.context = None
+        if cert is not None:
+            self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.context.load_cert_chain(cert, key)
         self.harbour = ("127.0.0.1", harbour_port)
         self.route_ocean(ocean)
         # Stands in for the public helper route of the deployed harbour.
         self.helper = helper.read_bytes() if helper else None
         self.observe = observe
-        self.listener = socket.create_server((bind, EDGE_PORT), reuse_port=False)
+        self.listener = socket.create_server((bind, port), reuse_port=False)
         self.closed = False
         # When armed, the next guest reply that carries input events is lost in transit.
         self.drop_events = threading.Event()
@@ -241,7 +243,7 @@ class Edge(threading.Thread):
 
     def relay(self, raw):
         try:
-            client = self.context.wrap_socket(raw, server_side=True)
+            client = self.context.wrap_socket(raw, server_side=True) if self.context else raw
             head = b""
             while b"\r\n\r\n" not in head:
                 block = client.recv(65536)
@@ -274,7 +276,7 @@ class Edge(threading.Thread):
         observe = self.observe
         try:
             while True:
-                ready = [client] if client.pending() else select.select(list(pair), [], [], 120)[0]
+                ready = [client] if self.context and client.pending() else select.select(list(pair), [], [], 120)[0]
                 if not ready:
                     return
                 for source in ready:
@@ -583,7 +585,7 @@ def desk_events(path, since=0):
 
 
 # The page origin the workspace dev members take as --origin (hirsel.hcfg).
-DEV_ORIGIN = '"http://localhost:8040"'
+DEV_ORIGIN = 'Origin("web")'
 
 
 def dev_stack(stack, evidence, env, origin):
@@ -593,7 +595,7 @@ def dev_stack(stack, evidence, env, origin):
     original = manifest.read_text()
     if original.count(DEV_ORIGIN) != 3:
         raise Failed("root dev origin arguments changed; update boat_media.DEV_ORIGIN")
-    manifest.write_text(original.replace(DEV_ORIGIN, f'"{origin}"'))
+    manifest.write_text(original.replace(DEV_ORIGIN, f'Literal("{origin}")'))
     stack.callback(manifest.write_text, original)
     members = ("harbour/ocean", "harbour/sfu")
     for member in members:
@@ -626,8 +628,9 @@ def capture_suite(args, evidence):
     shutil.rmtree(state, ignore_errors=True)
     for name in ("ocean-config", "ocean-volume"):
         (state / name).mkdir(parents=True)
-    subprocess.run([sys.executable, "-B", "measure/install.py", str(state)], cwd=ROOT,
-                   check=True)
+    subprocess.run([HIRSEL, "run", "launcher", "--locked", "--entry",
+                    "hirsel.ai/fleet/captain@1/provision/main", "--dir", str(state),
+                    "--grant", "Random", "--grant", "Stderr"], cwd=ROOT, check=True)
     # A measured desktop decoder cap of four, so a fifth source must stay a pennant.
     measured = state / "ocean-volume/harbour-private/receiver-results"
     measured.mkdir(exist_ok=True)

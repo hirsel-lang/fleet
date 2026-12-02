@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from browser import Chrome, launched, start
-from room_browser import closed_port, edge, ocean
+from room_browser import closed_port, ocean
 
 ROOT = Path(__file__).resolve().parents[2]
 SEATED_WITHIN_S = 10
@@ -133,7 +133,7 @@ def check_wire_revision(chrome, captain):
 def check(args):
     with tempfile.TemporaryDirectory(prefix="fleet-restart-") as scratch, ExitStack() as browser:
         path = Path(scratch)
-        site_port, ocean_port, harbour_port, sfu_port = [closed_port() for _ in range(4)]
+        site_port, ocean_port, sfu_port = [closed_port() for _ in range(3)]
         origin, wire = f"http://localhost:{site_port}", f"127.0.0.1:{ocean_port}"
         release = path / "release"
         shutil.copytree(ROOT / "web", release / "web")
@@ -145,9 +145,8 @@ def check(args):
             with ExitStack() as stack:
                 stack.enter_context(ocean(args.ocean, args.ocean_dir, path / "ocean.log", origin, ocean_port))
                 stack.enter_context(start(
-                    launched(args.harbour, str(harbour_port), wire, f"127.0.0.1:{sfu_port}", "--origin", origin),
+                    launched(args.harbour, str(site_port), wire, f"127.0.0.1:{sfu_port}", "--origin", origin),
                     path / "harbour.log", r"^LISTEN 127\.0\.0\.1:(\d+)$", cwd=root))
-                stack.enter_context(edge(harbour_port, wire, site_port))
                 yield
 
         driver = browser.enter_context(start([args.chromedriver, "--port=0"], path / "driver.log",

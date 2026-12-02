@@ -1,0 +1,192 @@
+const OCEAN: String = "127.0.0.1:18004"
+
+const SFU: String = "127.0.0.1:18005"
+
+const ORIGIN: String = "https://fleet.hirsel.ai"
+
+const INSTALL_REQUIRED: u8 = 78
+
+type Error = Invalid(String) | Child(processes.Error) | InstallRefused
+
+fn require(vars: Env, name: String) -> Result[String, Error] {
+    if let Ok(Some(value)) = env.get(vars, name) {
+        if value != "" {
+            return Ok(string.from(value))
+        }
+    }
+    Error(Invalid("Missing \(name)"))
+}
+
+fn mount_point(line: String) -> Option[String] {
+    let mut at = 0u64
+    for _ in 0u64 .. 4u64 {
+        let (_, next) = string.next_split(line, at, " ")?
+        at = next
+    }
+    let (path, _) = string.next_split(line, at, " ")?
+    Some(string.from(path))
+}
+
+fn mounted(proc: Dir) -> bool waits {
+    let mut mounts = string.new()
+    if let Error(_) = std.file.read_string_bounded(proc, mut mounts, "self/mountinfo", 4194304) {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(mounts, at, "\n") {
+        if mount_point(line) == Some("/srv/fleet/ocean-volume") {
+            return true
+        }
+        at = next
+    }
+    false
+}
+
+fn configure(ctx: processes.Context, root: Dir, proc: Dir, random: Random, vars: Env) -> Result[(
+    String, String, List[(String, Bytes)]), Error] waits {
+    if require(vars, "PUBLIC_HOST")? != "fleet.hirsel.ai" {
+        return Error(Invalid("PUBLIC_HOST must be fleet.hirsel.ai"))
+    }
+    let advertise = require(vars, "PUBLIC_IPV4")?
+    if let Ok(V4(a, b, c, d)) = std.net.parse_ip(advertise) {
+        if let Public = net.class(V4(a, b, c, d)) {} else {
+            return Error(Invalid("PUBLIC_IPV4 must be a public address"))
+        }
+    } else {
+        return Error(Invalid("PUBLIC_IPV4 must be the dedicated Fly IPv4"))
+    }
+    let mut gateway: List[(String, Bytes)] = list.with_capacity(2)
+    for name in["BOAT_CLIENT_ID", "BOAT_CLIENT_SECRET"] {
+        list.push(mut gateway, (string.from(name), processes.copy_bytes(require(vars, name)?)))
+    }
+    let query = processes.command("resolver", "work", "launcher\nrun\nbin/fly-dns", list.new())
+    let media = processes.query(ctx, query) ?=> Child
+    if let Error(_) = std.net.parse_ip(media) {
+        return Error(Invalid("Cannot resolve fly-global-services to an IPv4 address"))
+    }
+    // Hirsel gap: Dir cannot chown/chmod an existing mount. The owner provisions it
+    // for UID/GID 999 and the image starts with that identity.
+    if !mounted(proc) {
+        return Error(Invalid("The ocean-volume mount is required"))
+    }
+    let config = host.open_dir(root, "ocean-config") ?=> |_| Invalid("Cannot open ocean-config")
+    let volume = host.open_dir(root, "ocean-volume") ?=> |_| Invalid("Cannot open ocean-volume")
+    provision.prepare(config, volume, random) ?=> |p| Invalid("Cannot provision \(p)")
+    Ok((take media, take advertise, take gateway))
+}
+
+fn open_ocean(ctx: processes.Context, net: Net, mut running: processes.Group) -> Result[(),
+    processes.Error] waits {
+    let mut ocean = processes.command("ocean", "work", "--listen", list.new())
+    for word in[OCEAN, "--origin", ORIGIN] {
+        processes.arg(mut ocean, word)
+    }
+    processes.add(ctx, mut running, ocean)?
+    let address = result.unwrap(std.net.parse_addr(OCEAN))
+    loop {
+        processes.check(ctx, mut running)?
+        let until = At(ctx.clock, std.clock.deadline_after_ms(host.mono_ns(ctx.clock), 100))
+        if let Ok(take socket) = host.connect(net, address, until) {
+            let _ = take socket
+            return Ok(())
+        }
+    }
+}
+
+fn start_ocean(ctx: processes.Context, net: Net, mut running: processes.Group) -> Result[(),
+    Error] waits {
+    match open_ocean(ctx, net, mut running) {
+        Error(Status(_, Exited(code))) if code == INSTALL_REQUIRED => {},
+        other => {
+            other ?=> Child
+            return Ok(())
+        },
+    }
+    processes.remove_ended(mut running)
+    let _ = stdout.write(ctx.out, "Ocean release changed. Running bin/ocean --hirsel-install.\n")
+    match processes.run(ctx, processes.command("ocean", "work", "--hirsel-install", list.new())) {
+        Ok(()) => {},
+        Error(Interrupted) => return Error(Child(Interrupted)),
+        Error(error) => {
+            let _ = stderr.write(ctx.err,
+                "Ocean standalone install refused: \(processes.describe(error))\n")
+            return Error(InstallRefused)
+        },
+    }
+    let _ = stdout.write(ctx.out,
+        "Ocean standalone install completed. Opening the installed release.\n")
+    open_ocean(ctx, net, mut running) ?=> Child
+    Ok(())
+}
+
+fn supervise(ctx: processes.Context, n: Net, media: String, advertise: String, gateway: List[(
+    String, Bytes)], mut running: processes.Group) -> Result[(), Error] waits {
+    start_ocean(ctx, n, mut running)?
+    let mut sfu = processes.command("sfu", "work", "", list.new())
+    for word in[SFU, string.from(media), string.from(advertise), "0.0.0.0", "17810", "13478",
+        "--origin", ORIGIN] {
+        processes.arg(mut sfu, word)
+    }
+    processes.add(ctx, mut running, sfu) ?=> Child
+    let mut harbour = processes.command("launcher", "work", "launcher\nrun\nbin/harbour\n--",
+        gateway)
+    for word in["8081", OCEAN, SFU, "--origin", ORIGIN, "--public"] {
+        processes.arg(mut harbour, word)
+    }
+    processes.add(ctx, mut running, harbour) ?=> Child
+    processes.supervise(ctx, mut running) ?=> Child
+    Ok(())
+}
+
+fn start(ctx: processes.Context, network: Net, root: Dir, proc: Dir, random: Random, vars: Env) ->
+    Result[(), Error] waits {
+    let (take media, take advertise, take gateway) = configure(ctx, root, proc, random, vars)?
+    let mut group = processes.group(ctx)
+    let outcome = supervise(ctx, network, media, advertise, gateway, mut group)
+    let stopped = processes.finish(ctx, take group, Ok(())) ?=> Child
+    outcome?
+    Ok(stopped)
+}
+
+// Hirsel gap: the standalone launcher treats SIGINT as a terminal group signal.
+// Keep the supervisor as PID 1 and use the launcher only for Resolve children.
+pub fn dns(network: Net, clock: Clock, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let mut resolved: List[Ip] = list.with_capacity(16)
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000))
+    if let Ok(_) = host.resolve(network, "fly-global-services", mut resolved, until) {
+        for ip in resolved {
+            if let V4(_, _, _, _) = ip {
+                let mut address = string.new()
+                std.net.push_ip(mut address, ip)
+                string.push(mut address, "\n")
+                stdout.write(out, address) ?=> |_| Exit(status: 1)
+                return Ok(())
+            }
+        }
+    }
+    let _ = stderr.write(err, "Cannot resolve fly-global-services to an IPv4 address\n")
+    Error(Exit(status: 1))
+}
+
+pub fn main(argv: Args, root: Dir, proc: Dir, tools: Exec, vars: Env, net: Net, random: Random,
+    clock: Clock, stop: Process, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    if args.len(argv) != 0 {
+        let _ = stderr.write(err, "The Fly entrypoint takes no arguments\n")
+        return Error(Exit(status: 2))
+    }
+    let ctx = processes.Context(exec_grant: tools, clock, tasks, stop, out, err)
+    match start(ctx, net, root, proc, random, vars) {
+        Ok(()) => Ok(()),
+        Error(Child(Interrupted)) => Ok(()),
+        Error(InstallRefused) => Ok(()),
+        Error(error) => {
+            let message = match error {
+                Child(problem) => processes.describe(problem),
+                Invalid(message) => string.from(message),
+                InstallRefused => "Ocean standalone install refused",
+            }
+            let _ = stderr.write(err, "\(message)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

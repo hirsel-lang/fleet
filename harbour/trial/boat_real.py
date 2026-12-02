@@ -140,8 +140,9 @@ def run(args, evidence):
     shutil.rmtree(state, ignore_errors=True)
     for name in ("ocean-config", "ocean-volume"):
         (state / name).mkdir(parents=True)
-    subprocess.run([sys.executable, "-B", "measure/install.py", str(state)], cwd=m.ROOT,
-                   check=True)
+    subprocess.run([m.HIRSEL, "run", "launcher", "--locked", "--entry",
+                    "hirsel.ai/fleet/captain@1/provision/main", "--dir", str(state),
+                    "--grant", "Random", "--grant", "Stderr"], cwd=m.ROOT, check=True)
     env = dict(os.environ, PATH=str(Path(shutil.which(m.HIRSEL)).parent) + ":/usr/bin:/bin")
     manifest = m.ROOT / "hirsel.hcfg"
     original = manifest.read_text()

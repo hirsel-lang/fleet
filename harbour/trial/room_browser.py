@@ -1,11 +1,9 @@
-"""Run the browser checks through the production proxy routes."""
+"""Shared Ocean process and browser observation helpers."""
 from contextlib import contextmanager
 from pathlib import Path
 import re
-import signal
 import socket
 import subprocess
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,59 +78,15 @@ def closed_port():
         return probe.getsockname()[1]
 
 
-class Site:
-    """The production nginx routes on a loopback origin."""
-
-    def __init__(self, directory, port, harbour_port, ocean):
-        self.directory = directory
-        self.port = port
-        self.harbour = harbour_port
-        self.origin = f"http://localhost:{port}"
-        self.process = None
-        self.write(ocean)
-
-    def write(self, ocean):
-        rules = (ROOT / "deploy/fly/nginx.conf").read_text()
-        temp_paths = "".join(f"\n    {kind}_temp_path {self.directory / kind};"
-                             for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
-        (self.directory / "nginx.conf").write_text(
-            rules.replace("/run/nginx.pid", str(self.directory / "nginx.pid"))
-            .replace("listen 8081;", f"listen 127.0.0.1:{self.port};")
-            .replace("proxy_pass http://127.0.0.1:18004/hirsel;", f"proxy_pass http://{ocean}/hirsel;")
-            .replace("proxy_pass http://127.0.0.1:8082;", f"proxy_pass http://127.0.0.1:{self.harbour};")
-            .replace("http {", f"http {{{temp_paths}"))
-
-    def route(self, ocean):
-        """Send /ocean/wire to another ocean address."""
-        self.write(ocean)
-        self.process.send_signal(signal.SIGHUP)
-
-
 @contextmanager
-def edge(harbour_port, ocean, port=None):
-    if port is None:
-        port = closed_port()
-    with tempfile.TemporaryDirectory() as scratch:
-        site = Site(Path(scratch), port, harbour_port, ocean)
-        with subprocess.Popen(["nginx", "-p", scratch, "-c", str(site.directory / "nginx.conf"),
-                               "-g", "daemon off;"]) as proc:
-            site.process = proc
-            try:
-                # nginx has no readiness API. TCP admission proves its listener is up.
-                for _ in range(40):
-                    try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=.25):
-                            break
-                    except ConnectionRefusedError:
-                        try:
-                            proc.wait(timeout=.025)
-                        except subprocess.TimeoutExpired:
-                            continue
-                        raise RuntimeError(f"nginx exited with status {proc.returncode}")
-                else:
-                    raise RuntimeError("nginx did not open the page listener")
-                yield site
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                proc.wait()
+def edge(harbour_port, ocean, port):
+    """Connect historical binaries and trial-only entries under one origin."""
+    from boat_media import Edge
+
+    server = Edge(None, None, harbour_port, ocean, port=port)
+    server.origin = f"http://localhost:{port}"
+    server.start()
+    try:
+        yield server
+    finally:
+        server.close()

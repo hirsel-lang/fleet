@@ -8,7 +8,7 @@ case "${1:-}" in
         env_grant=Env=PATH,HOME,FLEET_HIRSEL_SOURCE,FLEET_HIRSEL_PREFIX
         case "${2:-}" in
             --local)
-                profiles=dev,git,python,nginx
+                profiles=dev,git
                 env_grant=$env_grant,TMPDIR
                 ;;
             --fly)
@@ -21,7 +21,7 @@ case "${1:-}" in
             run launcher --locked --entry hirsel.ai/fleet/captain@1/up/main \
             --dir . --grant "Exec=$policy $profiles" \
             --grant "$env_grant" \
-            --grant Clock --grant Process --grant Tasks --grant Stdout --grant Stderr -- "$PWD" "$@"
+            --grant Clock --grant Random --grant Process --grant Tasks --grant Stdout --grant Stderr -- "$PWD" "$@"
         ;;
     *) echo 'usage: captain up --local | captain up --fly' >&2; exit 2 ;;
 esac

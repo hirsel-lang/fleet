@@ -72,9 +72,6 @@ fn tools(argv: Args, images: Dir, out: Stdout) -> Result[(), Error] waits {
     let Some(git) = args.get(argv, 2) else {
         return Error(Usage)
     }
-    let Some(python) = args.get(argv, 3) else {
-        return Error(Usage)
-    }
     if !std.string.starts_with(cwd, "/") {
         return Error(Usage)
     }
@@ -83,21 +80,17 @@ fn tools(argv: Args, images: Dir, out: Stdout) -> Result[(), Error] waits {
     tool(mut text, images, "git", git, cwd,
         "[[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"-C\"), Any, Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"archive\"), Rest]]",
         TOOL_ENV)?
-    if args.len(argv) == 5 {
-        tool(mut text, images, "python", python, cwd,
-            "[[Lit(\"-B\"), Lit(\"measure/install.py\"), Rest]]", TOOL_ENV)?
+    if args.len(argv) == 3 {
         tool(mut text, images, "dev", hirsel, cwd, "[[Lit(\"dev\"), Lit(\".\")]]", HIRSEL_ENV)?
-        let nginx = option.unwrap(args.get(argv, 4))
-        tool(mut text, images, "nginx", nginx, cwd, "[[Lit(\"-p\"), Any, Lit(\"-c\"), Any]]", "[]")?
         string.push(mut text, "])\n")
         stdout.write(out, text) ?=> |_| Output
         return Ok(())
     }
-    let (Some(tar), Some(cp), Some(docker), Some(fly)) = (args.get(argv, 4), args.get(argv, 5),
-        args.get(argv, 6), args.get(argv, 7)) else {
+    let (Some(tar), Some(cp), Some(docker), Some(fly)) = (args.get(argv, 3), args.get(argv, 4),
+        args.get(argv, 5), args.get(argv, 6)) else {
         return Error(Usage)
     }
-    if args.len(argv) != 8 {
+    if args.len(argv) != 7 {
         return Error(Usage)
     }
     tool(mut text, images, "tar", tar, cwd, "[[Lit(\"-xf\"), Any, Lit(\"-C\"), Any]]", "[]")?
@@ -116,8 +109,7 @@ pub fn setup(argv: Args, images: Dir, out: Stdout, err: Stderr) -> Result[(), Ex
         Ok(()) => Ok(()),
         Error(e) => {
             let mut line = string.from(match e {
-                Usage =>
-                    "usage: policy/setup REPO TOOLCHAIN GIT PYTHON (NGINX | TAR CP DOCKER FLY)",
+                Usage => "usage: policy/setup REPO TOOLCHAIN GIT [TAR CP DOCKER FLY]",
                 Image(_) => "Cannot pin executable ",
                 Output => "Cannot write Exec policy",
             })

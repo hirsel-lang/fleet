@@ -1,0 +1,233 @@
+const CONNECTIONS: u64 = 512
+
+const RELAY_BYTES: u64 = 8192
+
+const RELAY_TASK_BYTES: u64 = 16384
+
+type HttpConnection: send {
+    input: ReadHalf,
+    output: WriteHalf,
+    peer: Addr,
+    accepted: u64,
+    prior: Bytes,
+}
+
+fn handle_http(take job: (runner.FrontControl, Receiver[HttpConnection])) waits {
+    let (take control, take inbox) = take job
+    while let Ok(take incoming) = channel.receive(inbox) {
+        let HttpConnection(input: take input, output: take output, peer, accepted,
+            prior: take prior) = take incoming
+        let _ = runner.hand_front_client(control, take input, take output, peer, accepted, None,
+            None, take prior)
+    }
+}
+
+type Front: send {
+    http: Sender[HttpConnection],
+    ocean: Addr,
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    head_ms: u64,
+    write_ms: u64,
+}
+
+type Relay: send {
+    read: ReadHalf,
+    write: WriteHalf,
+    done: Sender[()],
+    clock: Clock,
+    write_ms: u64,
+}
+
+fn transmit(mut writer: WriteHalf, first: Bytes, second: Bytes, clock: Clock, ms: u64) ->
+    bool waits {
+    if let Ok(()) = std.http_writer.write_until(mut writer, first, second, clock,
+        std.clock.deadline_after_ms(host.mono_ns(clock), ms), None) {
+        true
+    } else {
+        false
+    }
+}
+
+fn relay(take job: Relay) waits {
+    let Relay(read: take input, write: take output, done: take done, clock, write_ms) = take job
+    let mut reader = take input
+    let mut writer = take output
+    let mut buffer: Bytes = list.with_capacity(RELAY_BYTES)
+    while let Ok(n) = host.recv_bounded(mut reader, mut buffer, RELAY_BYTES, Never) {
+        if n == 0 || !transmit(mut writer, b"", buffer, clock, write_ms) {
+            break
+        }
+        list.clear(mut buffer)
+    }
+    close_write(take writer)
+    let _ = channel.try_send(done, ())
+}
+
+fn close_write(take _writer: WriteHalf) {}
+
+fn refuse(mut writer: WriteHalf, status: u16, front: Front) waits {
+    let _ = std.http_writer.reply_error_until(mut writer, status, front.clock,
+        std.clock.deadline_after_ms(host.mono_ns(front.clock), front.write_ms), None)
+}
+
+// Hirsel gap: the standalone Runner wire listener fixes the target to /hirsel
+// and the workspace dev edge forwards targets unchanged. Route only the upgrade here.
+fn wire(take read: ReadHalf, take write: WriteHalf, front: Front, request: Bytes,
+    head: std.http1.Head, path_end: u64) waits {
+    let mut downstream = take write
+    let until = At(front.clock, std.clock.deadline_after_ms(host.mono_ns(front.clock),
+        front.head_ms))
+    let Ok(take socket) = host.connect(front.network, front.ocean, until) else {
+        refuse(mut downstream, 503, front)
+        return
+    }
+    let (take reply, take sender) = net.split(take socket)
+    let mut upstream = take sender
+    let mut first: Bytes = list.with_capacity(head.target.start + list.len(b"/hirsel"))
+    list.append(mut first, list.slice(request, 0, head.target.start))
+    list.append(mut first, b"/hirsel")
+    if !transmit(mut upstream, first, list.slice(request, path_end, list.len(request)), front.clock,
+        front.write_ms) {
+        refuse(mut downstream, 503, front)
+        return
+    }
+    let (done, ended): (Sender[()], Receiver[()]) = channel.new(2)
+    let outbound = task.spawn(front.tasks, bytes RELAY_TASK_BYTES, Relay(read: take read,
+        write: take upstream, done: channel.sender(done), clock: front.clock,
+        write_ms: front.write_ms), relay)
+    let inbound = task.spawn(front.tasks, bytes RELAY_TASK_BYTES, Relay(read: take reply,
+        write: take downstream, done: take done, clock: front.clock, write_ms: front.write_ms),
+        relay)
+    let _ = channel.receive(ended)
+    let linger = At(front.clock, std.clock.deadline_after_ms(host.mono_ns(front.clock), 1000))
+    let _ = channel.receive_until(ended, linger)
+    let _ = std.task.cancel_join(take outbound)
+    let _ = std.task.cancel_join(take inbound)
+}
+
+type Connection: send {
+    socket: Socket,
+    peer: Addr,
+    accepted: u64,
+    front: Front,
+    done: Sender[u64],
+    id: u64,
+}
+
+fn route(take socket: Socket, peer: Addr, accepted: u64, front: Front) waits {
+    let (take input, take output) = net.split(take socket)
+    let mut reader = take input
+    let mut writer = take output
+    let mut request: Bytes = list.with_capacity(std.http1.HEAD_MAX)
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    let until = At(front.clock, std.clock.deadline_after_ms(accepted, front.head_ms))
+    loop {
+        match std.http1.resume(request, mut head, mut cursor) {
+            Complete => break,
+            Bad => {
+                refuse(mut writer, 400, front)
+                return
+            },
+            TooLarge => {
+                refuse(mut writer, 431, front)
+                return
+            },
+            Partial => {},
+        }
+        match host.recv_bounded(mut reader, mut request, std.http1.HEAD_MAX, until) {
+            Ok(0) => return,
+            Error(TimedOut) => {
+                refuse(mut writer, 408, front)
+                return
+            },
+            Error(_) => return,
+            Ok(_) => {},
+        }
+    }
+    let target = list.slice(request, head.target.start, head.target.end)
+    let end = match list.find_byte(target, 0, list.len(target), b'?') {
+        Some(query) => query,
+        None => list.len(target),
+    }
+    if list.slice(target, 0, end) == b"/ocean/wire" {
+        if let Error(status) = std.websocket.accept_head(request, head, None) {
+            refuse(mut writer, status, front)
+            return
+        }
+        wire(take reader, take writer, front, request, head, head.target.start + end)
+        return
+    }
+    // Route the next request afresh. The HTTP Front owns parsing, body framing,
+    // streaming responses and rejection of any remaining upgrade request.
+    let first = option.unwrap(list.find_byte(request, 0, head.end, b'\n')) + 1
+    let one_request = b"Connection: close\r\n"
+    let mut prior: Bytes = list.with_capacity(list.len(request) + list.len(one_request))
+    list.append(mut prior, list.slice(request, 0, first))
+    list.append(mut prior, one_request)
+    list.append(mut prior, list.slice(request, first, list.len(request)))
+    let _ = channel.try_send(front.http, HttpConnection(input: take reader, output: take writer,
+        peer, accepted, prior: take prior))
+}
+
+fn connection(take job: Connection) waits {
+    let Connection(socket: take socket, peer, accepted, front: take front, done: take done, id) =
+        take job
+    route(take socket, peer, accepted, front)
+    let _ = channel.try_send(done, id)
+}
+
+type ListenerJob: send {
+    listener: Listener,
+    front: Front,
+    control: runner.FrontControl,
+    inbox: Receiver[HttpConnection],
+}
+
+fn accept(take job: ListenerJob) waits {
+    let ListenerJob(listener: take owned, front: take front, control: take control,
+        inbox: take inbox) = take job
+    let http = task.spawn(front.tasks, bytes 131072, (take control, take inbox), handle_http)
+    let mut listener = take owned
+    let (done, finished): (Sender[u64], Receiver[u64]) = channel.new(CONNECTIONS)
+    let mut active: Map[u64, Task[()]] = map.new()
+    let mut id = 0u64
+    while let Ok((take socket, peer)) = host.accept(mut listener, Never) {
+        while let Ok(ended) = channel.try_receive(finished) {
+            if let Some(take worker) = map.remove(mut active, ended) {
+                let _ = task.join(take worker)
+            }
+        }
+        if map.len(active) == CONNECTIONS {
+            let (_, take write) = net.split(take socket)
+            let mut writer = take write
+            refuse(mut writer, 503, front)
+            continue
+        }
+        let state = Front(http: channel.sender(front.http), ocean: front.ocean,
+            network: front.network, clock: front.clock, tasks: front.tasks, head_ms: front.head_ms,
+            write_ms: front.write_ms)
+        let opening = Connection(socket: take socket, peer, accepted: host.mono_ns(front.clock),
+            front: take state, done: channel.sender(done), id)
+        let worker = task.spawn(front.tasks, bytes 196608, take opening, connection)
+        map.insert(mut active, id, take worker)
+        id += 1
+    }
+    let _ = std.task.cancel_join(take http)
+}
+
+pub fn start(take listener: Listener, ocean: Addr, network: Net, clock: Clock, tasks: Tasks,
+    cfg: std.http.Config) -> Result[(std.http_front.Front, runner.LocalHttpFront, Task[()]),
+    runner.StartError] {
+    let funding = runner.FrontFunding(frame_limit: 65536, row_bytes: 32768, group_bytes: 134217728,
+        reader_bytes: 131072, writer_bytes: 65536, service_bytes: 18874368)
+    let (take http, take input, take owner) = runner.local_edge_front(tasks, clock, cfg, funding)?
+    let (to, inbox): (Sender[HttpConnection], Receiver[HttpConnection]) = channel.new(CONNECTIONS)
+    let front = Front(http: take to, ocean, network, clock, tasks, head_ms: cfg.first_head_ms,
+        write_ms: cfg.write_ms)
+    let accepting = task.spawn(tasks, bytes 109051904, ListenerJob(listener: take listener,
+        front: take front, control: take http, inbox: take inbox), accept)
+    Ok((take input, take owner, take accepting))
+}

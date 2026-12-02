@@ -1,6 +1,8 @@
 pub type Ownership: codec + send {
     ship: u32,
     generation: u64,
+    removed last_safe: Option[u32],
+    removed occupied: Option[u32],
     name: String,
 }
 
@@ -169,6 +171,7 @@ pub type Chain: codec + send {
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    store.former(mut d, "berths")?
     let codec: std.codec.Codec[Ownership] = std.codec.of()
     let captains = store.declare_table(mut d, "captains", std.codec.key_bytes(), codec)?
     let serial = store.declare_cell(mut d, "ship-serial", std.codec.of_u32())?

@@ -147,6 +147,14 @@ pub fn add(ctx: Context, mut running: Group, launch: Launch) -> Result[(), Error
     Ok(())
 }
 
+// Called after check reports that the last child's process has already ended.
+pub fn remove_ended(mut running: Group) waits {
+    let Child(output: take output, errors: take errors, ..) = option.unwrap(list.pop(
+        mut running.children))
+    let _ = task.join(take output)
+    let _ = task.join(take errors)
+}
+
 // Waits about 25 ms per child; an error means the group must end.
 pub fn check(ctx: Context, mut running: Group) -> Result[(), Error] waits {
     if let Ok(()) = channel.try_receive(running.stopped) {

@@ -3,7 +3,8 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.4.4",
     charge: ChargeV1,
-    sources: [("up.hirsel", "up"), ("processes.hirsel", "processes"), ("policy.hirsel", "policy")],
+    sources: [("up.hirsel", "up"), ("processes.hirsel", "processes"), ("policy.hirsel", "policy"),
+        ("provision.hirsel", "provision"), ("fly.hirsel", "fly")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
     ],

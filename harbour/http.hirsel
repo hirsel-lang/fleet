@@ -119,9 +119,9 @@ pub fn peer_addresses(argv: Args, at: u64) -> Result[Peers, Exit] {
 // listener hirsel dev hands over, or any free loopback port. URL is the browser origin the
 // deployment serves Fleet from. The mock's root certificate is private_dir/boat-mock.pem;
 // without the flag Harbour talks only to boat.dev.
-fn listen_port(argv: Args) -> Result[(u16, Peers, String, Option[String]), Exit] {
+fn listen_port(argv: Args) -> Result[(Addr, Peers, String, Option[String]), Exit] {
     let n = args.len(argv)
-    if (n != 5 && n != 7) || args.get(argv, 3) != Some("--origin") {
+    if (n < 5 || n > 7) || args.get(argv, 3) != Some("--origin") {
         return Error(Exit(status: 2))
     }
     let Some(origin) = args.get(argv, 4) else {
@@ -132,6 +132,15 @@ fn listen_port(argv: Args) -> Result[(u16, Peers, String, Option[String]), Exit]
     }
     let parsed: Result[u16, ParseError] = int.parse(text)
     let port = parsed ?=> |_| Exit(status: 2)
+    let public = n == 6 && args.get(argv, 5) == Some("--public") && port == 8081
+    if n == 6 && !public {
+        return Error(Exit(status: 2))
+    }
+    let address = Addr(ip: if public {
+        V4(0, 0, 0, 0)
+    } else {
+        V4(127, 0, 0, 1)
+    }, port)
     let peers = peer_addresses(argv, 1)?
     if n == 7 {
         if args.get(argv, 5) != Some("--boat-mock") {
@@ -140,15 +149,15 @@ fn listen_port(argv: Args) -> Result[(u16, Peers, String, Option[String]), Exit]
         let Some(mock) = args.get(argv, 6) else {
             return Error(Exit(status: 2))
         }
-        return Ok((port, peers, string.from(origin), Some(string.from(mock))))
+        return Ok((address, peers, string.from(origin), Some(string.from(mock))))
     }
-    Ok((port, peers, string.from(origin), None))
+    Ok((address, peers, string.from(origin), None))
 }
 
 pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, argv: Args, web: Dir,
     private_dir: Dir, errors: Stderr, vars: Env, client_secret: Secret, wrapping_key: Secret) ->
     Result[(), Exit] waits {
-    let (port, peers, origin, mock_origin) = listen_port(argv)?
+    let (bind, peers, origin, mock_origin) = listen_port(argv)?
     let mock: Option[(String, Bytes)] = match take mock_origin {
         Some(take mock_at) => {
             let mut pem: Bytes = list.new()
@@ -191,9 +200,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     let page = arc.new(take index)
     let build = result.unwrap(build_of(web))
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
-    let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port), 128))
-    let mut listeners: List[Listener] = list.new()
-    list.push(mut listeners, take listener)
+    let (take listener, address) = result.unwrap(host.listen(net, bind, 128))
     let mut routes: std.router.Builder[Harbour] = std.router.builder()
     mount_routes(mut routes)
     mount_media(mut routes)
@@ -202,7 +209,11 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     result.unwrap(mcp.server.mount(mut routes, "/mcp", 8192, 2097152, agent_route))
     let routing = result.unwrap(std.router.build(take routes))
     let cfg = server_config()
-    let mut line = string.from("LISTEN 127.0.0.1:")
+    let (take ingress, take _front, take _accept) = front.start(take listener, peers.ocean, net,
+        clock, tasks, cfg) ?=> |_| Exit(status: 1)
+    let mut line = string.from("LISTEN ")
+    std.net.push_ip(mut line, address.ip)
+    string.push(mut line, ":")
     string.push_u64(mut line, int.widen(address.port))
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
@@ -210,7 +221,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         Harbour(index: arc.share(page), web_files: arc.share(web_files), build: clone(build),
             browser: None, agent: None)
     }
-    let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
+    let service = serve_public(Sessions(take ingress), clock, tasks, net, random, errors, take cfg,
         take routing, make, private_dir, take origin, peers, take boat, take helper)
     service ?=> |_| Exit(status: 1)
     Ok(())
