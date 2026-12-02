@@ -40,8 +40,14 @@ pub type OfferResult: codec + send = Accepted(u64, String) | Glare(u64) | Refuse
 
 pub type Device: codec + send = Desktop | Phone | Measurement
 
-pub type Action: codec + send = Join(bool, Device) | Offer(u64, String) | Answer(u64, String)
-    | Pulse(List[(u64, u8, u8)]) | Leave | GuestJoin(u64) | Retire
+pub type Action: codec + send =
+    Join(bool, Device)
+    | Offer(u64, String)
+    | Answer(u64, String)
+    | Pulse(List[(u64, u8, u8)])
+    | Leave
+    | GuestJoin(u64)
+    | Retire
 
 pub type Request: codec + send {
     generation: u64,

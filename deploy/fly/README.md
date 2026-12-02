@@ -46,7 +46,7 @@ after activation, restore that snapshot on a separate volume and run the
 matching image. Retain the original volume and reconcile any outstanding
 external effects before enabling new creates.
 
-The Machine provisions three private loopback credentials and keeps the
+The Machine provisions two private loopback credentials and keeps the
 32-byte Boat wrapping key and Ed25519 signing key on the private volume.
 Only the gateway receives the staged Boat client ID and client secret. The
 gateway's built grants allow the client secret only for TLS to boat.dev. The gateway

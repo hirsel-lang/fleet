@@ -8,7 +8,7 @@ pkg_v1.Package(
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("ocean", Path(package: "hirsel.ai/fleet/ocean", major: 1, path: "../ocean",
-            authority: [Net, Clock, Tasks, Random, Dir, Args, Process, Stderr, Secret, Cred])),
+            authority: [Net, Clock, Tasks, Random, Dir, Args, Process, Stderr, Secret, Cred, Telemetry])),
         ("sailing", Path(package: "hirsel.ai/fleet/sailing", major: 1, path: "../../sim", authority: [])),
     ],
     program: Some(Program(grants: Some([Dir("ocean-config"), Clock, Random, Tasks, Stdout, Stderr,

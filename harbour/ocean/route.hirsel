@@ -57,9 +57,6 @@ pub const SPARE_ROOMS: u64 = 3
 
 pub const ROOMS: u64 = CAPACITY + SPARE_ROOMS
 
-// Each seated ship holds two wire sessions, the captain's and its Room peer's. A captain who
-// arrives through `bridge` (an agent, the load tool) asks for the seat on a third connection
-// and closes it, and the Runner keeps a closed session's slot until its close deadline (5 s),
-// so a whole ocean arriving at once holds three a ship. The spare fifteen cover captains
-// asking from the waiting line and the service peers.
-pub const SESSIONS: u64 = 3 * CAPACITY + 15
+// Each seated ship holds two wire sessions, the captain's and its Room peer's.
+// The spare fifteen cover arrivals, the waiting line and the service peers.
+pub const SESSIONS: u64 = 2 * CAPACITY + 15

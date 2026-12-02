@@ -31,8 +31,17 @@ pub const REVOKE: u8 = 2
 
 pub const EXPIRY: u8 = 3
 
-pub type Fault: codec + send = Forbidden | Unauthorized | Missing | Stale | Busy | Expired
-    | Conflict | Storage | Invalid | NameTaken
+pub type Fault: codec + send =
+    Forbidden
+    | Unauthorized
+    | Missing
+    | Stale
+    | Busy
+    | Expired
+    | Conflict
+    | Storage
+    | Invalid
+    | NameTaken
 
 pub type Credential: codec + send {
     id: String,
@@ -46,8 +55,15 @@ pub type Fresh: codec + send {
 }
 
 // After(ms) asks for the binding's next step that long from now.
-pub type Step: codec + send = Issued | Created(String) | After(u64) | Delete | Accepted(String)
-    | Released | Hold(String) | PauseCapture
+pub type Step: codec + send =
+    Issued
+    | Created(String)
+    | After(u64)
+    | Delete
+    | Accepted(String)
+    | Released
+    | Hold(String)
+    | PauseCapture
 
 // The argument of a chain's trigger.
 pub type Wake: codec + send {
@@ -64,15 +80,33 @@ pub type Task: codec + send {
     work: Work,
 }
 
-pub type Op: codec + send = Visit(Fresh, Option[Bytes]) | Touch(Credential) | ClaimDevice(
-    Credential, Bytes) | Begin(Credential, Bytes, Bytes, String, berths.Endpoints) | Consume(
-    Credential, Bytes, Option[String]) | Stage(Bytes, berths.Staged) | Accept(Bytes, String, Option[
-    String], Fresh) | Fail(Bytes) | Disconnect(Credential, Fresh) | Attach(Credential, String,
-    String, u64) | Create(Credential, String, Option[String], String, String, Bytes, u64) | Load(
-    String) | RefreshBegin(String, u64, Option[u64]) | RefreshDone(String, u64, berths.Staged)
-    | Consent(String, u64) | Advance(String, String, Step) | Revoked(String) | Pair(String, String,
-    Bytes, u64) | Guest(Bytes) | GetCapture(String) | PublicationIdentity(u32, u64)
-    | ControllerIdentity(u32, u64) | Take | Retry(String, u8, u64) | Rest(String, u8, u64) | Recover
+pub type Op: codec + send =
+    Visit(Fresh, Option[Bytes])
+    | Touch(Credential)
+    | ClaimDevice(Credential, Bytes)
+    | Begin(Credential, Bytes, Bytes, String, berths.Endpoints)
+    | Consume(Credential, Bytes, Option[String])
+    | Stage(Bytes, berths.Staged)
+    | Accept(Bytes, String, Option[String], Fresh)
+    | Fail(Bytes)
+    | Disconnect(Credential, Fresh)
+    | Attach(Credential, String, String, u64)
+    | Create(Credential, String, Option[String], String, String, Bytes, u64)
+    | Load(String)
+    | RefreshBegin(String, u64, Option[u64])
+    | RefreshDone(String, u64, berths.Staged)
+    | Consent(String, u64)
+    | Advance(String, String, Step)
+    | Revoked(String)
+    | Pair(String, String, Bytes, u64)
+    | Guest(Bytes)
+    | GetCapture(String)
+    | PublicationIdentity(u32, u64)
+    | ControllerIdentity(u32, u64)
+    | Take
+    | Retry(String, u8, u64)
+    | Rest(String, u8, u64)
+    | Recover
 
 pub type View: codec + send {
     subject: Bytes,
@@ -141,10 +175,18 @@ pub type Paired: codec + send {
     publication: berths.Publication,
 }
 
-pub type Reply: codec + send = Viewed(View) | Done | Started(Exchange) | Taken(Task) | Idle
-    | Loaded(Work) | Rotating(berths.Grant) | Publication(Paired)
-// A refusal whose bookkeeping must commit (a spent state, lost consent, a held claim).
-    | Target(Bytes, berths.Ownership, Option[berths.Publication]) | Controller(String, View)
+pub type Reply: codec + send =
+    Viewed(View)
+    | Done
+    | Started(Exchange)
+    | Taken(Task)
+    | Idle
+    | Loaded(Work)
+    | Rotating(berths.Grant)
+    | Publication(Paired)
+    // A refusal whose bookkeeping must commit (a spent state, lost consent, a held claim).
+    | Target(Bytes, berths.Ownership, Option[berths.Publication])
+    | Controller(String, View)
     | Refused(Fault)
 
 // Phase tags let a caller test a row's state and then rewrite that row.

@@ -16,7 +16,8 @@ let helm, course = null, trimRate = 0, trimAt = 0, timer = 0;
 let lashed = null;
 // Whether your own desktop can open, and why not: { ok, reason }.
 let desk = { ok: false, reason: 'Sign in with boat' };
-let pendingName = null, retryTimer = 0, backoff = 1000;
+let pendingName = null, retryTimer = 0, retryIn = 1000;
+let build, wireChanged = false;
 // Desktop authority.
 let input = null, ownLive = false, takeBack = null, lastAction = null, options = null, optionsOrg = null;
 // The session id whose end this page already acted on.
@@ -54,31 +55,49 @@ function stopSailing() {
   clearInterval(timer);
   timer = 0;
   dropInput(true);
-  media?.close();
+  const oldMedia = media;
   media = null;
+  oldMedia?.close();
   const old = session;
   session = null;
   return old?.close().catch(() => {});
 }
 
-async function enter() {
+async function enter(reconnecting = false) {
+  if (opening) return;
   clearTimeout(retryTimer);
-  const st = account.state;
-  const wanted = st.principal || 'guest';
-  principal = wanted;
-  openedSignedIn = st.signedIn;
   const attempt = {};
   opening = attempt;
-  await stopSailing();
-  el('reconnect').hidden = true;
-  el('reload').hidden = true;
-  status(pendingName ? 'Renaming…' : 'Joining the ocean…', 'wait');
-  let next;
+  let next, wanted;
   try {
+    if (reconnecting) {
+      const served = await servedBuild();
+      if (wireChanged || served !== build) {
+        opening = null;
+        return reloadOnce(served);
+      }
+    }
+    const st = account.state;
+    const previous = principal;
+    const signedOut = openedSignedIn && !st.signedIn;
+    wanted = st.principal || 'guest';
+    principal = wanted;
+    openedSignedIn = st.signedIn;
+    await stopSailing();
+    if (signedOut && previous) {
+      options = null;
+      takeBack = null;
+      await HarbourSession.discard(previous);
+    }
+    el('reconnect').hidden = true;
+    el('reload').hidden = true;
+    if (pendingName) status('Renaming…', 'wait');
+    else if (!reconnecting) status('Joining the ocean…', 'wait');
     next = await HarbourSession.open({
       name: pendingName, principal: wanted, csrf: () => account.state.csrf,
-      account: st.session, onAccount: page => pushed(page),
-      credential: async () => account.placeCredential(await deviceProof()),
+      account: st.session,
+      onAccount: (page, id) => { if (account.state.session === id) pushed(page); },
+      credential: async (signal, id) => account.placeCredential(await deviceProof(), signal, id),
       onQueue: ahead => { if (opening === attempt) status(`Ocean full · ${ahead} ahead of you`, 'wait'); },
       onError: error => lost(error),
     });
@@ -96,7 +115,7 @@ async function enter() {
   if (opening !== attempt || principal !== wanted) { await next.close().catch(() => {}); return; }
   opening = null;
   session = next;
-  backoff = 1000;
+  retryIn = 1000;
   if (pendingName != null) closeRename();
   pendingName = null;
   const initial = session.prediction.current;
@@ -106,38 +125,49 @@ async function enter() {
   el('captain').textContent = captain;
   el('name').value = captain;
   helm = { ...initial.fleet.find(s => s.hull.id === ship).helm };
+  renderAccount();
   sailingStatus();
   await tick();
-  timer = setInterval(() => void tick().catch(error => status(error.message, 'bad')), 100);
+  if (session !== next) return;
+  timer = setInterval(() => void tick().catch(() => sailingFailure('Could not update the helm.')), 100);
   await openMedia().catch(error => { el('media-state').textContent = error.message; });
 }
 
-// Refusals no retry of this page can pass: say so and offer a reload instead of retrying.
-const FINAL = {
-  // The browser kept client state of another Fleet version even after the page dropped it once.
-  StorageVersion: 'This browser still holds data from an older Fleet. Close other Fleet tabs, then reload.',
-  // The ocean speaks a protocol this page's code does not: the page is older than the ocean.
-  Incompatible: 'Fleet has been updated. Reload to sail again.',
-};
+async function servedBuild() {
+  const reply = await fetch('/build', { cache: 'no-store', credentials: 'omit', mode: 'same-origin',
+    redirect: 'error', signal: AbortSignal.timeout(3000) });
+  const name = reply.ok ? await reply.text() : '';
+  if (!/^[0-9a-f]{64}$/.test(name)) throw new Error('Fleet is unreachable');
+  return name;
+}
+
+function reloadOnce(served) {
+  const key = `fleet-reloaded:${served}`;
+  try {
+    if (!sessionStorage.getItem(key)) {
+      sessionStorage.setItem(key, '1');
+      location.reload();
+      return;
+    }
+  } catch {
+    // When storage is unavailable, the tab cannot remember an automatic reload.
+  }
+  status('Fleet has been updated. Reload to sail again.', 'bad');
+  el('reconnect').hidden = true;
+  el('reload').hidden = false;
+}
 
 function lost(error) {
   void stopSailing();
-  const reason = error?.reason;
-  if (FINAL[reason]) {
-    clearTimeout(retryTimer);
-    status(FINAL[reason], 'bad');
-    el('reconnect').hidden = true;
-    el('reload').hidden = false;
-    return;
-  }
-  status(reason === 'Occupied' ? 'Ocean full. Waiting for a berth…' :
-    `Reconnecting to the ocean${reason ? ` (${reason})` : ''}…`, 'wait');
+  el('media-state').textContent = '';
+  wireChanged ||= error?.reason === 'Incompatible';
+  status(error?.reason === 'Occupied' ? 'Ocean full. Waiting for a berth…' : 'Reconnecting…', 'wait');
   el('reconnect').hidden = false;
   clearTimeout(retryTimer);
-  retryTimer = setTimeout(() => void enter(), backoff);
-  backoff = Math.min(backoff * 2, 15000);
+  retryTimer = setTimeout(() => void enter(true), retryIn);
+  retryIn = 2000;
 }
-el('reconnect').onclick = () => { backoff = 1000; void enter(); };
+el('reconnect').onclick = () => { retryIn = 1000; void enter(true); };
 el('reload').onclick = () => location.reload();
 
 // ---------------------------------------------------------------- media (receive-only)
@@ -166,13 +196,17 @@ el('rejoin').onclick = () => openMedia().catch(error => { el('media-state').text
 
 // ---------------------------------------------------------------- helm
 
+function sailingFailure(message) {
+  if (session?.link) status(message, 'bad');
+}
+
 async function moor() {
   try {
     const hull = session.prediction.current.fleet.find(s => s.hull.id === ship).hull;
     const ring = mooringRing(hull);
     if (ring == null) status('Reach a free lighthouse ring to moor.');
     else await session.intent({ Moor: ring });
-  } catch (error) { status(error.message, 'bad'); }
+  } catch { sailingFailure('Could not moor here.'); }
 }
 const LIMITS = { steps: 1000000n, bytes: 1048576n };
 function mooringRing(hull) {
@@ -193,7 +227,7 @@ view.onIntent(it => {
     case 'trim-auto': trimRate = 0; helm.sheet = -1; break;
     case 'anchor': helm.anchored = !helm.anchored; break;
     case 'moor': void moor(); break;
-    case 'cast-off': session.intent('CastOff').catch(error => status(error.message, 'bad')); break;
+    case 'cast-off': session.intent('CastOff').catch(() => sailingFailure('Could not cast off.')); break;
     case 'course': course = it.heading; helm.anchored = false; break;
     case 'course-cancel': course = null; helm.turn = 0; break;
     // Your own desktop holds the ship still while you work; returning restores the anchor.
@@ -207,7 +241,7 @@ view.onIntent(it => {
 
 // A changed helm reaches the prediction now and the wire within a frame.
 function steer() {
-  session?.steer(helm)?.catch(error => status(error.message, 'bad'));
+  session?.steer(helm)?.catch(() => sailingFailure('Could not steer.'));
 }
 
 // Course keeping and trim run on the frame clock; trim moves 2% per 100 ms.
@@ -724,11 +758,11 @@ function pushed(page) {
 
 async function refreshAccount(wait = 1000) {
   try {
-    await account.refresh();
+    await account.refresh(AbortSignal.timeout(5000));
   } catch (error) {
     status('Fleet is unreachable. Retrying…', 'wait');
     clearTimeout(refreshAccount.timer);
-    refreshAccount.timer = setTimeout(() => void refreshAccount(Math.min(wait * 2, 15000)), wait);
+    refreshAccount.timer = setTimeout(() => void refreshAccount(2000), wait);
     return;
   }
   await applyAccount();
@@ -740,10 +774,6 @@ async function applyAccount() {
   renderAccount();
   const next = account.state.principal || 'guest';
   if ((next !== principal || !session) && opening == null) {
-    const old = principal;
-    // Close the old principal's Place first so its durable store is free to delete.
-    await stopSailing();
-    if (openedSignedIn && !account.state.signedIn && old) await HarbourSession.discard(old);
     options = null;
     takeBack = null;
     await enter();
@@ -804,8 +834,8 @@ const NOTICES = {
 
 async function start() {
   status('Joining the ocean…', 'wait');
-  for (let wait = 1000; ; wait = Math.min(wait * 2, 15000)) {
-    try { await account.refresh(); break; }
+  for (let wait = 1000; ; wait = 2000) {
+    try { build = await servedBuild(); await account.refresh(AbortSignal.timeout(5000)); break; }
     catch { status('Fleet is unreachable. Retrying…', 'wait'); await new Promise(r => setTimeout(r, wait)); }
   }
   const shown = NOTICES[account.state.notice];

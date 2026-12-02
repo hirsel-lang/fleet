@@ -4,8 +4,17 @@ pkg const TTL: u64 = 600
 
 const REPLY_LIMIT: u64 = 65536
 
-pkg type Error = Pool | Network(std.http_client.FetchError) | Http(u16) | Response | Quota
-    | ReadyDeadline | SandboxStopped | DeleteDeadline | DeleteBlocked | WrongAccount
+pkg type Error =
+    Pool
+    | Network(std.http_client.FetchError)
+    | Http(u16)
+    | Response
+    | Quota
+    | ReadyDeadline
+    | SandboxStopped
+    | DeleteDeadline
+    | DeleteBlocked
+    | WrongAccount
     | UnresolvedCreate
 
 pkg type Api {

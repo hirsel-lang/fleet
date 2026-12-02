@@ -13,8 +13,12 @@ pub type Context {
     err: Stderr,
 }
 
-pub type Error = Start(String, std.process.SpawnError) | Wait(String, ExecError) | Status(String,
-    Termination) | Capture(String) | Interrupted
+pub type Error =
+    Start(String, std.process.SpawnError)
+    | Wait(String, ExecError)
+    | Status(String, Termination)
+    | Capture(String)
+    | Interrupted
 
 pub fn command(name: String, dir: String, words: String, env: List[(String, Bytes)]) -> Launch {
     let mut args: List[Bytes] = list.new()

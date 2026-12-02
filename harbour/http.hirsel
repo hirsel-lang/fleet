@@ -1,5 +1,6 @@
 type Harbour: send {
     web_files: Arc[std.assets.Manifest],
+    build: Bytes,
     browser: Option[BrowserSite],
     agent: Option[mcp.server.Endpoint[ocean.agents.Params, ocean.agents.Principal]],
 }
@@ -22,6 +23,49 @@ fn asset(req: std.http.Request, files: std.assets.Manifest) -> Result[std.http.O
 fn static_asset(req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
     state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     asset(req, state.web_files)
+}
+
+// The name of everything this harbour serves to a page: each file's path and bytes, hashed and
+// combined in no order. A page left open across a restart compares it with the build it
+// started from, and reloads when the server has become another one.
+// Hirsel gap: std.assets.Manifest hashes every file for its ETag but gives no digest of the
+// set, so the tree is read a second time here.
+pub fn build_of(web: Dir) -> Result[Bytes, ()] waits {
+    let mut sum: Bytes = list.with_capacity(32)
+    for _ in 0u64 .. 32u64 {
+        list.push(mut sum, 0u8)
+    }
+    let mut walk = std.dir.walk(web, None)
+    let mut body: Bytes = list.new()
+    while let Some(item) = std.dir.next(mut walk) ?=> |_| () {
+        match item.kind {
+            File => {},
+            _ => continue,
+        }
+        list.clear(mut body)
+        std.file.read(web, mut body, item.name) ?=> |_| ()
+        let name = string.as_bytes(item.name)
+        let mut one = std.sha256.start()
+        std.sha256.add(mut one, name, 0, list.len(name))
+        std.sha256.add_byte(mut one, 0u8)
+        std.sha256.add(mut one, body, 0, list.len(body))
+        let digest = std.sha256.finish(one)
+        for i in 0u64 .. 32u64 {
+            sum[i] = sum[i] ^ digest[i]
+        }
+    }
+    let mut text = string.new()
+    std.hex.encode(mut text, sum)
+    Ok(string.into_bytes(take text))
+}
+
+fn build_route(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
+    state: Harbour) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(200, clone(state.build), false)?
+    std.http.header(mut reply, b"Content-Type", b"text/plain")?
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    document_headers(mut reply)?
+    Ok(Reply(take reply))
 }
 
 fn play_page(_req: std.http.Request, _scratch: Region, mut _out: std.http.Responder,
@@ -49,6 +93,7 @@ fn server_config() -> std.http.Config {
 fn mount_routes(mut routes: std.router.Builder[Harbour]) {
     for method in["GET", "HEAD"] {
         result.unwrap(std.router.add(mut routes, method, "/", std.router.raw(play_page)))
+        result.unwrap(std.router.add(mut routes, method, "/build", std.router.raw(build_route)))
         result.unwrap(std.router.add(mut routes, method, "/{path...}", std.router.raw(
             static_asset)))
     }
@@ -139,6 +184,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
         },
         Error(_) => None,
     }
+    let build = result.unwrap(build_of(web))
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
     let (listener, address) = result.unwrap(host.listen(net, Addr(ip: V4(127, 0, 0, 1), port), 128))
     let mut listeners: List[Listener] = list.new()
@@ -156,7 +202,7 @@ pub fn main(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, a
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(web_files: arc.share(web_files), browser: None, agent: None)
+        Harbour(web_files: arc.share(web_files), build: clone(build), browser: None, agent: None)
     }
     let service = serve_public(take listeners, clock, tasks, net, random, errors, take cfg,
         take routing, make, private_dir, take origin, peers, take boat, take helper)

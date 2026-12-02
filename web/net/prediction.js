@@ -20,10 +20,18 @@ function turnBetween(a, b) {
 
 const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
 
+let sailingBytes;
 export async function loadPrediction() {
-  const response = await fetch(new URL('./sailing/compute.wasm', import.meta.url));
-  if (!response.ok) throw new Error('Sailing module unavailable');
-  return new Prediction(await load(await response.arrayBuffer()));
+  sailingBytes ??= fetch(new URL('./sailing/compute.wasm', import.meta.url), {
+    signal: AbortSignal.timeout(5000),
+  }).then(response => {
+    if (!response.ok) throw new Error('Sailing module unavailable');
+    return response.arrayBuffer();
+  }).catch(error => {
+    sailingBytes = undefined;
+    throw error;
+  });
+  return new Prediction(await load(await sailingBytes));
 }
 
 // sailing.step's argument frame in its codec order: seed u64, tick u64, hull, helm, contacts.

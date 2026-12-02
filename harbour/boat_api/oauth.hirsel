@@ -11,8 +11,11 @@ pub const CALLBACK: String = "/auth/boat/callback"
 pub const SCOPES: String =
     "account.read sandbox.read desktop exec sandbox.create sandbox.delete-own"
 
-pub type Error = Config | Transport(std.http_client.FetchError) | Response | Refused(u16, Option[
-    String])
+pub type Error =
+    Config
+    | Transport(std.http_client.FetchError)
+    | Response
+    | Refused(u16, Option[String])
 
 pub type Endpoints: codec + send {
     issuer: String,

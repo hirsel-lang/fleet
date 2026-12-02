@@ -1,5 +1,9 @@
-pub type Failure: send = Status(u16) | SlotsFull | RoomFull(runner.RoomFullReason)
-    | ConnectUnavailable | Close1013
+pub type Failure: send =
+    Status(u16)
+    | SlotsFull
+    | RoomFull(runner.RoomFullReason)
+    | ConnectUnavailable
+    | Close1013
 
 pub fn status(failure: Failure) -> u16 {
     match failure {

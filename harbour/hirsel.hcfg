@@ -19,7 +19,7 @@ pkg_v1.Package(
         Secret(parameter: "client_secret", source: Environment("BOAT_CLIENT_SECRET"),
             policy: "tls_send(boat.dev)"),
         Secret(parameter: "wrapping_key", source: File(
-            ".local/captain/ocean-volume/harbour-private/boat-wrap.key"), policy: "wrap"),
+            ".local/captain/ocean-volume/boat-wrap.key"), policy: "wrap"),
         Net(Listen(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
         Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
         Net(Resolve("boat.dev")),
@@ -33,7 +33,7 @@ pkg_v1.Package(
         Toolchain(package: "store", major: 1, authority: [])), ("boat_api", Path(
         package: "hirsel.ai/fleet/boat_api", major: 1, path: "boat_api", authority: [Net, Clock,
         Tasks, Env, Secret])), ("media", Path(package: "hirsel.ai/fleet/media", major: 1,
-        path: "media", authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret,
+        path: "media", authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret,
         Cred, Stdout])), ("ocean", Path(package: "hirsel.ai/fleet/ocean", major: 1, path: "ocean",
-        authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred]))],
+        authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret, Cred]))],
 )

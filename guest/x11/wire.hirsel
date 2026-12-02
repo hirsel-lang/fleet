@@ -92,8 +92,11 @@ pub type XError: send {
     major: u8
 }
 
-pub type Event: send = Damage(area: Rect) | CursorShape(serial: u32) | Configure(window: u32,
-    width: u16, height: u16) | Other(code: u8)
+pub type Event: send =
+    Damage(area: Rect)
+    | CursorShape(serial: u32)
+    | Configure(window: u32, width: u16, height: u16)
+    | Other(code: u8)
 
 /// The kinds of packet a server sends, from the first byte.
 pub type Kind: send = ErrorPacket | ReplyPacket | EventPacket

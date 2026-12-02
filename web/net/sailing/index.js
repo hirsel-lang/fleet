@@ -295,4 +295,4 @@ export async function load(source, {crypto = globalThis.crypto} = {}) {
   }
   return {call,rawInto,open};
 }
-const artifactHash = "bf5e9518b5e6c625ceef3a12ea64181ec5c3f35ba725ad29df0d66bb0aef2bc2", descriptorHash = "52d2f88a7b909de89196322d30b9bf38811c6d3d56427a118070afda00847b88";
+const artifactHash = "6cad69d7080b40fc41f3360db8a6dee00612fe2734f4e982bbc9873274402ff1", descriptorHash = "766e9aefe5b53fb04d0804f87ecbdf3a82649f0d5ed8d86cd3874e2ebb43eeaa";

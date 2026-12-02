@@ -183,137 +183,157 @@ fn start_error(errors: Stderr, take problem: runner.StartError) -> runner.MainEr
     Usage(Exit(status: exit_code))
 }
 
-// What an install and serving share. Serving adds the listen address, the browser origin, the
-// wire, the triggers and their grants, which need the Place's tokens (`serve` in `main`).
-fn place_config(directory: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    take selection: runner.Selection) -> runner.PlaceConfig[Grant, berths.Tables, Seed] {
+// What an install and serving share. Serving adds the listen address, browser origin,
+// wire binding and grants.
+fn setup(directory: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, telemetry: Telemetry,
+    take selection: runner.Selection) -> runner.PlaceSetup[Grant, berths.Tables] {
     let mut wire = runner.wire_defaults(65536, std.http_origin.native_origin())
     wire.max_subs = 2
     wire.socket.max_frame = 65536
     wire.n_granted = 131072
-    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, ocean_route.SESSIONS,
-        ocean_route.ROOMS, 2, 0, 128))
     let mut storage = store.default_settings()
     storage.resident_limit = Some(16777216)
-    runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory), sizes: take storage,
+    runner.PlaceSetup(startup: None, backing: runner.disk_backing(directory), sizes: take storage,
         selection: take selection, place: code.describe(register), n_place: PLACE_BYTES,
         schema: code.describe(berths.schema), session: take wire,
         max_sessions: ocean_route.SESSIONS, proxies: list.new(), publisher_bytes: Some(8388608),
-        listen: Tcp(std.net.localhost(0)), net, tasks, clock, random, stop: runner.Stop(lag_ms: 0,
-        grace_ms: 1000), wire: None, grants: None, triggers: None, idle: None, http: None)
+        listen: Network(std.net.localhost(0)), net, tasks, clock, random, telemetry,
+        stop: runner.Stop(lag_ms: 0, grace_ms: 1000), triggers: Some(runner.TriggerConfig(
+        entries: accounts.step_entries(), author: accounts.steps_caller())), idle: None, http: None,
+        members: None)
 }
 
 pub fn main(directory: Dir, config: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
-    runner.main(args, process, errors, tasks, clock, code.describe(register), code.describe(
-        berths.schema), scoped fn() -> Result[runner.PlaceConfig[Grant, berths.Tables, Seed],
-        runner.MainError] {
-        Ok(place_config(directory, net, clock, random, tasks, runner.launch_selection(
-            args) ?=> Usage))
-    }, scoped fn(take configured: runner.PlaceConfig[Grant, berths.Tables, Seed],
-        take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
-        let mut place = take configured
-        let listen = match ocean_route.listen(args) {
-            Ok(address) => address,
-            Error(e) => {
-                let _ = stderr.write(errors, "ocean: --listen ADDR is required\n")
-                return Error(Usage(e))
-            },
-        }
-        let mut token: Bytes = list.new()
-        std.file.read_bounded(config, mut token, "world.token", 32) ?=> |_| Usage(Exit(status: 64))
-        let mut gateway: Bytes = list.new()
-        std.file.read_bounded(config, mut gateway, "gateway.token", 32) ?=> |_| Usage(Exit(
-            status: 64))
-        let Some(origin) = ocean_route.origin(args) else {
-            let _ = stderr.write(errors, "ocean: --origin URL is required\n")
-            return Error(Usage(Exit(status: 64)))
-        }
-        let mut place_key: Bytes = list.new()
-        std.file.read_bounded(config, mut place_key, "place.pub", 32) ?=> |_| Usage(Exit(
-            status: 64))
-        if list.len(place_key) != 32 {
-            return Error(Usage(Exit(status: 64)))
-        }
-        let audience: String = clone(origin)
-        let mut origins: List[String] = list.new()
-        list.push(mut origins, take origin)
-        let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Usage(Exit(
-            status: 64))
-        let signing_bytes: Bytes = clone(token)
-        let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
-            runner.client.worker_cost(CredentialSource), take signing_bytes, fn(seed: Bytes) ->
-            Option[Bytes] {
-            Some(clone(seed))
-        }))
-        let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
-        let binding = runner.Mint(seed: Keyed(arc.new(Keys(world: take token, gateway: take gateway,
-            place: take place_key, origin: take audience)), clock), mint: mint, mint_bytes: 65536,
-            mint_steps: runner.DEFAULT_STEPS)
-        let steps = runner.Mint(seed: Calls(channel.sender(to)), mint: mint_step, mint_bytes: 65536,
-            mint_steps: runner.DEFAULT_STEPS)
-        let opens = runner.Mint(seed: Calls(take to), mint: mint, mint_bytes: 65536,
-            mint_steps: runner.DEFAULT_STEPS)
-        let mut allowed = runner.triggers.empty_entries()
-        result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
-            code.describe(open)))))
-        result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
-            code.describe(access)))))
-        let grants: runner.Grants[Grant, berths.Tables, Seed] = runner.Grants(attempt: Some(
-            take steps), call: Some(runner.CallMint(mint: take opens, entries: take allowed)),
-            claim: None, bind: Some(take binding))
-        place.listen = Tcp(listen)
-        place.session.socket.origin = take policy
-        place.wire = Some(runner.watched_wire(code.describe(verify), code.describe(live), 65536,
-            runner.DEFAULT_STEPS))
-        place.grants = Some(take grants)
-        place.triggers = Some(runner.TriggerConfig(entries: accounts.step_entries(),
-            author: accounts.steps_caller()))
-        let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
-        let grant = runner.operate_task_bytes(place) ?=> Start
-        let status = result.unwrap(runner.status_root())
-        let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
-            channel.new(1)
-        let (listening, listened): (Sender[Addr], Receiver[Addr]) = channel.new(1)
-        let reporter = task.spawn(tasks, bytes 8192, ActivationReport(phases: take phases,
-            status: latest.handle(status), listening: take listening, errors), report_activation)
-        let host = task.spawn(tasks, bytes grant, Host(place: take place, stop: take drained,
-            errors, status, watch: take watch), run_host)
-        let keys = result.unwrap(runner.client.entry_keys(code.describe(register)))
-        let world = match channel.receive(listened) {
-            Ok(address) => {
-                let (writes, work): (Sender[world.Write], Receiver[world.Write]) = channel.new(64)
-                let (answers, written): (Sender[world.Wrote], Receiver[world.Wrote]) = channel.new(
-                    64)
-                let scribe = task.spawn(tasks, bytes peers.SCRIBE_BYTES, peers.Scribe(address,
-                    keys: clone(keys), credential: runner.credential.shared(credential), net, clock,
-                    random, tasks, work: take work, answers: take answers), peers.scribe)
-                let running = task.spawn(tasks, bytes peers.world_bytes(ocean_route.CAPACITY),
-                    peers.Job(env: peers.Environment(address, keys: take keys,
-                    credential: take credential, net, clock, random, tasks, errors),
-                    capacity: ocean_route.CAPACITY, requests: take requests, writes: take writes,
-                    written: take written, stop: take stop, drained: take drain, seed: 8004),
-                    peers.run)
-                Some((take running, take scribe))
-            },
-            Error(_) => None,
-        }
-        // The world ends the Place: it drains it at a requested stop, and its end drops the
-        // drain channel whatever the cause. A world or Store writer that failed ends the
-        // process with its cause, so the supervisor restarts it and the log says why.
-        let ended = result.unwrap(task.join(take host))
-        let mut died = false
-        if let Some((take running, take scribe)) = take world {
-            died = failed(errors, "world", task.cancel_join(take running))
-            died = failed(errors, "Store writer", task.cancel_join(take scribe)) || died
-        }
-        let _ = std.task.cancel_join(take source)
-        let _ = task.join(take reporter)
-        if died {
-            return Error(Usage(Exit(status: WORLD_FAILED)))
-        }
-        Ok(ended ?=> |problem| start_error(errors, take problem))
+    args: Args, process: Process, errors: Stderr, telemetry: Telemetry) -> Result[(), Exit] waits {
+    runner.launch_server(args, clock, code.describe(register), code.describe(berths.schema),
+        scoped fn() -> Result[(), Exit] waits {
+        runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
+            runner.Ended, runner.MainError] waits {
+            let selection = runner.launch_selection(args) ?=> Usage
+            let installing = match view selection {
+                Install(_) => true,
+                _ => false,
+            }
+            let configured = setup(directory, net, clock, random, tasks, telemetry, take selection)
+            if installing {
+                let mut installer: runner.PlaceConfig[Grant, berths.Tables, Seed] =
+                    runner.place_config(take configured, None, None)
+                fund_rooms(mut installer)
+                return Ok(runner.operate_report(take installer, take stop, result.unwrap(
+                    runner.status_root()), None, errors) ?=> Start)
+            }
+            serve(take configured, config, args, errors, take stop)
+        })
     })
+}
+
+// Runner validates the declared Room budget during install as well as serve.
+fn fund_rooms(mut place: runner.PlaceConfig[Grant, berths.Tables, Seed]) {
+    place.session.n_relay = option.unwrap(runner.room_relay_bytes(place, ocean_route.ROOMS, 2, 0,
+        128))
+}
+
+fn serve(take configured: runner.PlaceSetup[Grant, berths.Tables], config: Dir, args: Args,
+    errors: Stderr, take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
+    let mut prepared = take configured
+    let net = prepared.net
+    let clock = prepared.clock
+    let random = prepared.random
+    let tasks = prepared.tasks
+    let listen = match ocean_route.listen(args) {
+        Ok(address) => address,
+        Error(e) => {
+            let _ = stderr.write(errors, "ocean: --listen ADDR is required\n")
+            return Error(Usage(e))
+        },
+    }
+    let mut token: Bytes = list.new()
+    std.file.read_bounded(config, mut token, "world.token", 32) ?=> |_| Usage(Exit(status: 64))
+    let mut gateway: Bytes = list.new()
+    std.file.read_bounded(config, mut gateway, "gateway.token", 32) ?=> |_| Usage(Exit(status: 64))
+    let Some(origin) = ocean_route.origin(args) else {
+        let _ = stderr.write(errors, "ocean: --origin URL is required\n")
+        return Error(Usage(Exit(status: 64)))
+    }
+    let mut place_key: Bytes = list.new()
+    std.file.read_bounded(config, mut place_key, "place.pub", 32) ?=> |_| Usage(Exit(status: 64))
+    if list.len(place_key) != 32 {
+        return Error(Usage(Exit(status: 64)))
+    }
+    let audience: String = clone(origin)
+    let mut origins: List[String] = list.new()
+    list.push(mut origins, take origin)
+    let policy = std.http_origin.origin_policy(take origins, false) ?=> |_| Usage(Exit(status: 64))
+    let signing_bytes: Bytes = clone(token)
+    let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
+        runner.client.worker_cost(CredentialSource), take signing_bytes, fn(seed: Bytes) -> Option[
+        Bytes] {
+        Some(clone(seed))
+    }))
+    let (to, requests): (Sender[peers.Request], Receiver[peers.Request]) = channel.new(16)
+    let binding = runner.Mint(seed: Keyed(arc.new(Keys(world: take token, gateway: take gateway,
+        place: take place_key, origin: take audience)), clock), mint: mint, mint_bytes: 65536,
+        mint_steps: runner.DEFAULT_STEPS)
+    let steps = runner.Mint(seed: Calls(channel.sender(to)), mint: mint_step, mint_bytes: 65536,
+        mint_steps: runner.DEFAULT_STEPS)
+    let opens = runner.Mint(seed: Calls(take to), mint: mint, mint_bytes: 65536,
+        mint_steps: runner.DEFAULT_STEPS)
+    let mut allowed = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
+        code.describe(open)))))
+    result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
+        code.describe(access)))))
+    let grants: runner.Grants[Grant, berths.Tables, Seed] = runner.Grants(attempt: Some(take steps),
+        call: Some(runner.CallMint(mint: take opens, entries: take allowed)), claim: None,
+        bind: Some(take binding))
+    prepared.listen = Network(listen)
+    prepared.session.socket.origin = take policy
+    let wire = runner.watched_wire(code.describe(verify), code.describe(live), 65536,
+        runner.DEFAULT_STEPS)
+    let mut place = runner.place_config(take prepared, Some(take wire), Some(take grants))
+    fund_rooms(mut place)
+    let (drain, drained): (Sender[()], Receiver[()]) = channel.new(1)
+    let grant = runner.operate_task_bytes(place) ?=> Start
+    let status = result.unwrap(runner.status_root())
+    let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
+        channel.new(1)
+    let (listening, listened): (Sender[Addr], Receiver[Addr]) = channel.new(1)
+    let reporter = task.spawn(tasks, bytes 8192, ActivationReport(phases: take phases,
+        status: latest.handle(status), listening: take listening, errors), report_activation)
+    let host = task.spawn(tasks, bytes grant, Host(place: take place, stop: take drained, errors,
+        status, watch: take watch), run_host)
+    let keys = result.unwrap(runner.client.entry_keys(code.describe(register)))
+    let world = match channel.receive(listened) {
+        Ok(address) => {
+            let (writes, work): (Sender[world.Write], Receiver[world.Write]) = channel.new(64)
+            let (answers, written): (Sender[world.Wrote], Receiver[world.Wrote]) = channel.new(64)
+            let scribe = task.spawn(tasks, bytes peers.SCRIBE_BYTES, peers.Scribe(address,
+                keys: clone(keys), credential: runner.credential.shared(credential), net, clock,
+                random, tasks, work: take work, answers: take answers), peers.scribe)
+            let running = task.spawn(tasks, bytes peers.world_bytes(ocean_route.CAPACITY),
+                peers.Job(env: peers.Environment(address, keys: take keys,
+                credential: take credential, net, clock, random, tasks, errors),
+                capacity: ocean_route.CAPACITY, requests: take requests, writes: take writes,
+                written: take written, stop: take stop, drained: take drain, seed: 8004), peers.run)
+            Some((take running, take scribe))
+        },
+        Error(_) => None,
+    }
+    // The world ends the Place: it drains it at a requested stop, and its end drops the
+    // drain channel whatever the cause. A world or Store writer that failed ends the
+    // process with its cause, so the supervisor restarts it and the log says why.
+    let ended = result.unwrap(task.join(take host))
+    let mut died = false
+    if let Some((take running, take scribe)) = take world {
+        died = failed(errors, "world", task.cancel_join(take running))
+        died = failed(errors, "Store writer", task.cancel_join(take scribe)) || died
+    }
+    let _ = std.task.cancel_join(take source)
+    let _ = task.join(take reporter)
+    if died {
+        return Error(Usage(Exit(status: WORLD_FAILED)))
+    }
+    Ok(ended ?=> |problem| start_error(errors, take problem))
 }
 
 // The exit status of an ocean whose world or Store writer task failed.
@@ -325,33 +345,7 @@ fn failed(errors: Stderr, name: String, take end: Result[(), JoinError]) -> bool
     let Error(Failed(take causes)) = take end else {
         return false
     }
-    let mut line = string.from("ocean: the ")
-    string.push(mut line, name)
-    string.push(mut line, " task failed:")
-    for cause in causes {
-        string.push(mut line, " ")
-        match cause.kind {
-            Fail(text) => string.push(mut line, text),
-            Overflow => string.push(mut line, "Overflow"),
-            Bounds => string.push(mut line, "Bounds"),
-            Division => string.push(mut line, "Division"),
-            Unwrap => string.push(mut line, "Unwrap"),
-            Cancelled => string.push(mut line, "Cancelled"),
-            Capacity(c) => {
-                string.push(mut line, "Capacity(requested ")
-                string.push_u64(mut line, c.requested)
-                string.push(mut line, ", available ")
-                string.push_u64(mut line, c.available)
-                string.push(mut line, ")")
-            },
-            OutOfTime => string.push(mut line, "OutOfTime"),
-            Stack => string.push(mut line, "Stack"),
-        }
-        string.push(mut line, " at site ")
-        string.push_u64(mut line, site_word(cause.site))
-        string.push(mut line, ";")
-    }
-    string.push(mut line, "\n")
+    let line = string.from("ocean: the \(name) task failed: \(std.task.causes_text(causes))\n")
     let _ = stderr.write(errors, line)
     true
 }
@@ -363,12 +357,13 @@ const STATIC: u8 = 0
 
 const SESSION: u8 = 1
 
-fn verify(grant: Grant, credential: Bytes) -> Result[runner.WatchedCaller, runner.BindRefusal] {
+fn verify(grant: Grant, credential: Bytes) -> Result[runner.BindAnswer[runner.WatchedCaller],
+    runner.BindRefusal] {
     let Binding(key, clock, _) = view grant else {
         return Error(Rejected)
     }
     if let Some(caller) = berths.device(credential) {
-        return Ok(static_caller(take caller))
+        return Ok(Named(static_caller(take caller)))
     }
     let subject = if std.hmac.equal(credential, key.world) {
         b"fleet.world"
@@ -377,7 +372,7 @@ fn verify(grant: Grant, credential: Bytes) -> Result[runner.WatchedCaller, runne
     } else {
         return captain_credential(key, clock, credential)
     }
-    Ok(static_caller(store.Caller(issuer: 2, subject: take subject)))
+    Ok(Named(static_caller(store.Caller(issuer: 2, subject: take subject))))
 }
 
 fn static_caller(take caller: store.Caller) -> runner.WatchedCaller {
@@ -392,8 +387,8 @@ fn static_caller(take caller: store.Caller) -> runner.WatchedCaller {
 // limits when it can be presented. The binding carries the session's expiry, so the
 // Place closes a captain's wire with 4401 when the session lapses and with 4402
 // (BindingRevoked) when it is retired or fenced.
-fn captain_credential(key: Keys, c: Clock, credential: Bytes) -> Result[runner.WatchedCaller,
-    runner.BindRefusal] {
+fn captain_credential(key: Keys, c: Clock, credential: Bytes) -> Result[runner.BindAnswer[
+    runner.WatchedCaller], runner.BindRefusal] {
     let public = std.jwt.ed25519_key(clone(key.place)) ?=> |_| Rejected
     let verifier = auth.scoped_credential(take public, EdDsa, place_scope(key.origin))
     let session = (code.callable(verifier.bind))(verifier.verifier, credential, host.wall_ms(c))?
@@ -406,9 +401,9 @@ fn captain_credential(key: Keys, c: Clock, credential: Bytes) -> Result[runner.W
     list.push(mut raw, SESSION)
     std.codec.encode(format, mut raw, (clone(session.id), clone(
         session.subject))) ?=> |_| Unavailable
-    Ok(runner.WatchedCaller(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
+    Ok(Named(runner.WatchedCaller(binding: runner.BoundCaller(caller: store.Caller(issuer: 2,
         subject: clone(session.subject)), expires_at_ms: Some(session.expires_at_ms)),
-        key: take raw))
+        key: take raw)))
 }
 
 // A fault here would stop the Place's bind reader and close every guarded

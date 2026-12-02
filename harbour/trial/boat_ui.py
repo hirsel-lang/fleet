@@ -275,6 +275,8 @@ class Front(BaseHTTPRequestHandler):
         extra = [("Set-Cookie", cookie)] if cookie else []
         if url.path in OVERRIDES:
             return self.reply(200, raw=OVERRIDES[url.path].read_bytes(), kind="text/javascript", headers=extra)
+        if url.path == "/build":
+            return self.reply(200, raw=b"0" * 64, kind="text/plain", headers=extra)
         if url.path == "/auth/session":
             with m.lock:
                 return self.reply(200, m.projection(sid), headers=extra)

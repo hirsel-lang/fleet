@@ -27,9 +27,10 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     let mut origins: List[String] = list.new()
     list.push(mut origins, clone(origin))
     let server = arc.new(mcp.server.Server(identity: mcp.rpc.Identity(name: "Fleet Harbour",
-        version: "1"), origins: take origins, tools: Fixed(ocean.agents.tools),
-        resources: list.new(), event_max: 32768, producer_bytes: 1048576, producer_steps: 1000000,
-        challenge: string.from("Bearer")))
+        version: "1"), origins: take origins, resources: list.new(), event_max: 32768,
+        producer_bytes: 1048576, producer_steps: 1000000, challenge: string.from("Bearer")))
+    let catalog = result.unwrap(mcp.server.fixed(32768, cfg.handler_bytes, ocean.agents.tools))
+    let (tools, take catalog_task) = result.unwrap(mcp.server.catalog(tasks, take catalog))
     let (take registry, take sessions) = result.unwrap(mcp.sessions.start(tasks, clock, random, 32,
         3600000))
     let (requests, receive): (Sender[ocean.agents.Call], Receiver[ocean.agents.Call]) = channel.new(
@@ -117,7 +118,7 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
                 share_site(site))))
             let params = ocean.agents.Params(requests: channel.sender(requests))
             let std.http.ConnectionPlan(state: take endpoint, retire: take retire) =
-                mcp.server.connection(server, registry, take params, ocean.agents.verify)
+                mcp.server.connection(server, registry, tools, take params, ocean.agents.verify)
             state.agent = Some(take endpoint)
             return std.http.ConnectionPlan(state: take state, retire: take retire)
         }
@@ -147,5 +148,6 @@ fn serve_public(take listeners: List[Listener], clock: Clock, tasks: Tasks, net:
     }
     let _ = std.task.cancel_join(take guests)
     let _ = std.task.cancel_join(take sessions)
+    let _ = std.task.cancel_join(take catalog_task)
     served
 }

@@ -5,7 +5,10 @@ pub type Sail: key + codec + send {
     publication: u64,
 }
 
-pub type Action: codec + send = Steer(sailing.Helm) | Follow(u32, sailing.Formation) | Moor(u32)
+pub type Action: codec + send =
+    Steer(sailing.Helm)
+    | Follow(u32, sailing.Formation)
+    | Moor(u32)
     | CastOff
 
 pub type Intent: codec + send {
@@ -117,8 +120,10 @@ type Opening: send {
 
 // What a settled write asks of the task that owns the Room peers. `Seated` answers the open
 // with that ticket; its last field and `Adrift` name a ship whose Room peer must end.
-pub type Outcome: send = Quiet | Seated(u64, runner.Caller, Result[Session, berths.Refusal], Option[
-    u32]) | Adrift(u32)
+pub type Outcome: send =
+    Quiet
+    | Seated(u64, runner.Caller, Result[Session, berths.Refusal], Option[u32])
+    | Adrift(u32)
 
 pub type Session: send {
     ship: u32,

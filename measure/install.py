@@ -44,7 +44,7 @@ def persistent_file(path, generate, owner, *, size=None):
 
 
 def provision(config, owner=None, *, root=Path(".")):
-    for name in ("world", "sfu", "gateway"):
+    for name in ("world", "gateway"):
         write_private(config / (name + ".token"), secrets.token_bytes(32), owner)
 
     private = root / 'ocean-volume/harbour-private'
@@ -56,7 +56,12 @@ def provision(config, owner=None, *, root=Path(".")):
             os.chown(directory, owner.pw_uid, owner.pw_gid)
 
     persistent_file(private / "measure.key", lambda: secrets.token_bytes(32), owner, size=32)
-    persistent_file(private / "boat-wrap.key", lambda: secrets.token_bytes(32), owner, size=32)
+    # Keep existing ciphertext readable while moving the key outside the gateway's Dir grant.
+    wrapping = private.parent / "boat-wrap.key"
+    previous_wrapping = private / "boat-wrap.key"
+    if not wrapping.exists() and previous_wrapping.exists():
+        previous_wrapping.rename(wrapping)
+    persistent_file(wrapping, lambda: secrets.token_bytes(32), owner, size=32)
     signing = private / "place.key"
     persistent_file(signing, lambda: subprocess.check_output(
         ["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER"]), owner)

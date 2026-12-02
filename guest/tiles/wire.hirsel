@@ -160,7 +160,7 @@ pub fn deflate_within(mut e: std.flate.Encoder, data: Bytes, limit: u64) -> Opti
     let mut out: Bytes = list.with_capacity(order.min(limit, n + 1024) + 1)
     let mut at: u64 = 0
     while at < n {
-        let step = std.flate.encode_step(mut e, data, at, n, mut out)
+        let step = std.flate.encode_step(mut e, mut out, data, at, n)
         at += step.consumed
         if list.len(out) > limit || (step.consumed == 0 && step.produced == 0) {
             return None
@@ -171,7 +171,7 @@ pub fn deflate_within(mut e: std.flate.Encoder, data: Bytes, limit: u64) -> Opti
         if list.len(out) > limit {
             return None
         }
-        if step.ended {
+        if let Done = step.stop {
             return Some(take out)
         }
         if step.produced == 0 {
@@ -222,8 +222,18 @@ pub fn header_size() -> u64 {
 }
 
 /// Why a message is a broken stream (§1.4): the painter leaves and rejoins.
-pub type Broken = Empty | Kind(u8) | Short | Reserved | Count | Codec(u8) | Outside | Inflate | Size
-    | Trailing | TooLarge
+pub type Broken =
+    Empty
+    | Kind(u8)
+    | Short
+    | Reserved
+    | Count
+    | Codec(u8)
+    | Outside
+    | Inflate
+    | Size
+    | Trailing
+    | TooLarge
 
 /// The kind byte of a message, if it has one.
 pub fn kind(msg: Bytes) -> Option[u8] {
@@ -367,15 +377,13 @@ pub fn read_cursor(msg: Bytes) -> Result[Cursor, Broken] {
     if w > 64 || h > 64 {
         return Error(Size)
     }
-    let rgba = match std.flate.decode(Raw, list.slice(msg, 16, list.len(msg)), bytes_out) {
-        Ok(b) => b,
-        Error(_) => return Error(Inflate),
-    }
+    let mut rgba: Bytes = list.with_capacity(bytes_out)
+    std.flate.decode(mut rgba, Raw, list.slice(msg, 16, list.len(msg)), bytes_out) ?=> |_| Inflate
     if list.len(rgba) != bytes_out {
         return Error(Size)
     }
     Ok(Cursor(xhot: list.word_le(msg, 2), yhot: list.word_le(msg, 4), w, h, serial: list.word_le(
-        msg, 12), rgba))
+        msg, 12), rgba: take rgba))
 }
 
 type Seq {
@@ -567,10 +575,8 @@ pub fn apply(mut r: Receiver, msg: Bytes) -> Result[Applied, Broken] {
             list.push(mut jpeg, rect)
         } else {
             let size = rect.w * rect.h * 4
-            let rgba = match std.flate.decode(Raw, body, size) {
-                Ok(b) => b,
-                Error(_) => return Error(Inflate),
-            }
+            let mut rgba: Bytes = list.with_capacity(size)
+            std.flate.decode(mut rgba, Raw, body, size) ?=> |_| Inflate
             if list.len(rgba) != size {
                 return Error(Size)
             }

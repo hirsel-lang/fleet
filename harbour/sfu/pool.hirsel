@@ -6,15 +6,16 @@ fn secret_bytes(random: Random) -> Bytes {
 }
 
 pub fn main(_directory: Dir, config: Dir, parent_net: Net, clock: Clock, tasks: Tasks,
-    random: Random, out: Stdout, errors: Stderr, argv: Args) -> Result[(), Exit] waits {
+    random: Random, out: Stdout, errors: Stderr, telemetry: Telemetry, argv: Args) -> Result[(),
+    Exit] waits {
     runner.launch_server(argv, clock, code.describe(media.room.register), code.describe(schema),
         scoped fn() -> Result[(), Exit] waits {
-        serve_sfu(config, parent_net, clock, tasks, random, out, errors, argv)
+        serve_sfu(config, parent_net, clock, tasks, random, out, errors, telemetry, argv)
     })
 }
 
 fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout,
-    errors: Stderr, argv: Args) -> Result[(), Exit] waits {
+    errors: Stderr, telemetry: Telemetry, argv: Args) -> Result[(), Exit] waits {
     let endpoint = media_endpoint.resolve(argv, parent_net)?
     let mut origins: List[String] = list.new()
     list.push(mut origins, clone(endpoint.origin))
@@ -22,24 +23,20 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     // The baked grant covers the host address selected at deployment.
     let relay_slots = 16u16
     let net = media_endpoint.narrow(parent_net, endpoint, relay_slots)?
-    let mut token: Bytes = list.new()
-    std.file.read_bounded(config, mut token, "sfu.token", 32) ?=> |_| Exit(status: 2)
     let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
-    let (take host_task, room_at) = start_room(config, net, clock, tasks, random, errors,
-        endpoint.listen, take policy, take stop)?
+    let (take host_task, room_at, take handle) = start_room(config, net, clock, tasks, random,
+        errors, telemetry, endpoint.listen, take policy, take stop)?
     let mut line = string.from("SFU listening ")
     std.net.push_ip(mut line, room_at.ip)
     string.push(mut line, ":")
     string.push_u64(mut line, int.widen(room_at.port))
     string.push(mut line, "\n")
     let _ = stderr.write(errors, line)
-    let (take credential, take source) = result.unwrap(runner.credential.source(tasks,
-        runner.client.worker_cost(CredentialSource), take token, fn(seed: Bytes) -> Option[Bytes] {
-        Some(clone(seed))
-    }))
-    let dial = media.room.dial(tasks, net, clock, random, room_at, runner.credential.shared(
-        credential))
-    let name = webrtc_sfu.signal.room_name(dial.arg)
+    let mut arg: Bytes = list.new()
+    std.codec.put_u32(mut arg, 0)
+    let name = webrtc_sfu.signal.room_name(arg)
+    let keys = result.unwrap(runner.client.entry_keys(code.describe(media.room.register)))
+    let seat = webrtc_sfu.signal.RoomSeat(handle: take handle, key: clone(keys[0]), arg: take arg)
     let media_at = option.unwrap(webrtc_sfu.signal.advertised(endpoint.media,
         endpoint.media.bind.port))
     let relay = option.unwrap(webrtc_sfu.signal.advertised(endpoint.turn, endpoint.turn.bind.port))
@@ -82,8 +79,8 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     let limits = webrtc_sfu.router.RoomLimits(participants: int.narrow(media.room.CONNECTIONS),
         ids: int.narrow(4 * media.room.CONNECTIONS), publications: int.narrow(media.room.SHIPS),
         down_tracks: int.widen(media.seats.MAX_WATCHES), audio_forward: 0,
-        pause_delay_ms: webrtc_sfu.router.DEFAULT_PAUSE_DELAY_MS, pause: false)
-    let packets: u64 = int.widen(option.unwrap(webrtc_sfu.peer.repair_slots(repair)))
+        pause_delay_ms: webrtc_sfu.router.DEFAULT_ROOM.pause_delay_ms, pause: false)
+    let packets: u64 = int.widen(result.unwrap(webrtc_sfu.peer.repair_slots(repair)))
     let session = webrtc_sfu.peer.PeerLimits(sections: 16, down_tracks: int.widen(
         media.seats.MAX_WATCHES), rtx_bytes: packets * webrtc_sfu.peer.SLOT, pacer_packets: 256,
         start_bps: 1000000u64 * int.widen(media.seats.MAX_WATCHES),
@@ -116,17 +113,16 @@ fn serve_sfu(config: Dir, parent_net: Net, clock: Clock, tasks: Tasks, random: R
     }, admit: fn(j: webrtc_sfu.signal.PeerJoin) -> webrtc_sfu.signal.PeerRights {
         webrtc_sfu.signal.PeerRights(publish: media.room.gateway(j.caller))
     })
-    let _ = channel.send(open, Open(name, dial: take dial, limits, embed: take embed))
+    let _ = channel.send(open, Open(name, seat: take seat, limits, embed: take embed))
     let mut endpoints: List[webrtc_sfu.signal.Endpoint] = list.new()
     list.push(mut endpoints, endpoint.media)
     let pool = webrtc_sfu.signal.Pool(tasks, net, clock, random, endpoints: take endpoints,
         policy: webrtc_sfu.sdp.default_policy(), session, limits: pool_limits,
         timing: webrtc_sfu.signal.DEFAULT_TIMING, queues, orders: take orders,
-        reports: take reports, room_log: Some(out), until, relay: Some(webrtc_sfu.signal.RelayLink(
+        reports: take reports, until, relay: Some(webrtc_sfu.signal.RelayLink(
         allocations: take allocations, master: take signal_key, plan: take plan,
         revokes: take revokes)), bridge: None, cascade: None)
     let result = webrtc_sfu.signal.serve_pool(take pool)
-    let _ = std.task.cancel_join(take source)
     let _ = std.task.cancel_join(take relay_task)
     let _ = channel.try_send(halt, ())
     let _ = task.join(take host_task)

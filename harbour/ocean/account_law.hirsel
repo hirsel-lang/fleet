@@ -653,13 +653,22 @@ fn steps_registry() -> runner.Registry[(), berths.Tables] {
     take r
 }
 
-// Runs every pending trigger that is due by `at` (the Store's clock), as the Place does, and
-// hands the world each seat a commit ended. Step triggers go through the Runner's own trigger
-// transaction; it refuses a granted row, so each due `main.leave` is finished first by hand.
-// Unlike `fire`, it runs nothing when no trigger was written.
-fn run_due(mut db: store.Db, tables: berths.Tables, mut sea: Ocean, at: u64) -> Result[(),
+type TriggerLaw {
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    telemetry: Telemetry,
+}
+
+// Step triggers go through the Runner's own trigger pass.
+// Hirsel gap: the external trigger pass takes a mint inbox, but grant_attempts_of is private.
+// Finish the granted row here and deliver its seat to the world.
+fn run_due(take previous: Disk, mut sea: Ocean, at: u64, env: TriggerLaw) -> Result[Disk,
     u64] waits {
-    let registry = steps_registry()
+    let Disk(db: take opened, tables, writer: take writer, work: take queued, answers: take answers,
+        written: take written, now) = take previous
+    let mut db = take opened
+    let mut registry = steps_registry()
     loop {
         let mut leaving: List[runner.triggers.Id] = list.new()
         {
@@ -683,10 +692,16 @@ fn run_due(mut db: store.Db, tables: berths.Tables, mut sea: Ocean, at: u64) -> 
                 _ => return Error(204u64),
             }
         }
-        let settled = runner.run_due_triggers(mut db, registry, tables, runner.TriggerConfig(
-            entries: accounts.step_entries(), author: accounts.steps_caller())) ?=> |_| 205u64
+        let (take next_db, take next_registry, take ran) = runner.run_due_triggers(take db,
+            take registry, tables, runner.TriggerConfig(entries: accounts.step_entries(),
+            author: accounts.steps_caller()), b"fleet-account-law", env.clock, env.tasks, None,
+            runner.head_telemetry(env.telemetry, env.random, 0))
+        db = take next_db
+        registry = take next_registry
+        let settled = (take ran) ?=> |_| 205u64
         if list.len(leaving) == 0 && settled == 0 {
-            return Ok(())
+            return Ok(Disk(db: take db, tables, writer: take writer, work: take queued,
+                answers: take answers, written: take written, now))
         }
     }
 }
@@ -694,14 +709,16 @@ fn run_due(mut db: store.Db, tables: berths.Tables, mut sea: Ocean, at: u64) -> 
 // The gateway's side of the capture chain: runs the due triggers, takes every ready step and
 // asks the world for the captain's seat. A step that finds the seat schedules its renewal; one
 // that finds none rests. Returns (steps that found the seat, steps taken).
-fn capture_steps(mut d: Disk, mut sea: Ocean, user: String, captain: Bytes, at: u64) -> Result[(u64,
-    u64), u64] waits {
+fn capture_steps(take starting: Disk, mut sea: Ocean, user: String, captain: Bytes, at: u64,
+    env: TriggerLaw) -> Result[(Disk, (u64, u64)), u64] waits {
+    let mut d = take starting
     let mut found = 0u64
     let mut taken = 0u64
     loop {
-        run_due(mut d.db, d.tables, mut sea, at)?
+        let ran_due1 = run_due(take d, mut sea, at, env)?
+        d = take ran_due1
         let Ok(Taken(task)) = act(mut d.db, d.tables, Take) else {
-            return Ok((found, taken))
+            return Ok((take d, (found, taken)))
         }
         if task.lane != accounts.BIND || task.user != user {
             return Error(210u64)
@@ -722,9 +739,10 @@ fn capture_steps(mut d: Disk, mut sea: Ocean, user: String, captain: Bytes, at: 
 // that is, the capture step runs once the seat is held and not before.
 @test
 fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Clock, random: Random,
-    tasks: Tasks) -> Result[(), u64] waits {
+    tasks: Tasks, telemetry: Telemetry) -> Result[(), u64] waits {
     let (time, hand0) = provide.clock(1000, T0)
     let mut hand = hand0
+    let env = TriggerLaw(clock: time, tasks, random, telemetry)
     let mut path = string.with_capacity(32)
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
@@ -739,7 +757,9 @@ fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Cl
         return Error(3u64)
     }
     // The binding's own step runs before any seat is open: it finds none and rests.
-    if capture_steps(mut d, mut sea, user, captain, T0)? != (0u64, 1u64) {
+    let (take first_disk, first) = capture_steps(take d, mut sea, user, captain, T0, env)?
+    d = take first_disk
+    if first != (0u64, 1u64) {
         return Error(4u64)
     }
     // The captain opens a seat. The Attach commits and the writer's answer is held for 30 s.
@@ -756,7 +776,9 @@ fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Cl
         clock.set_wall(mut hand, T0 + half * 500)
         let _ = beat(mut d, mut sea)
         commit(mut d)
-        let (_, taken) = capture_steps(mut d, mut sea, user, captain, T0 + half * 500)?
+        let (take next, (_, taken)) = capture_steps(take d, mut sea, user, captain, T0 + half * 500,
+            env)?
+        d = take next
         early += taken
     }
     result.unwrap(channel.try_send(d.answers, Wrote(ticket: write.ticket, outcome: Ok(take saved))))
@@ -766,7 +788,9 @@ fn a_seat_taken_late_gets_one_capture_step_and_none_before(parent: Dir, wall: Cl
         clock.set_wall(mut hand, T0 + half * 500)
         let _ = beat(mut d, mut sea)
         commit(mut d)
-        let (seen, taken) = capture_steps(mut d, mut sea, user, captain, T0 + half * 500)?
+        let (take next, (seen, taken)) = capture_steps(take d, mut sea, user, captain, T0 + half *
+            500, env)?
+        d = take next
         found += seen
         late += taken
     }
@@ -809,8 +833,9 @@ fn only(seen: List[u32], ship: u32) -> bool {
 // the account's ship beside the guest ship the page opens next.
 @test
 fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock, random: Random,
-    tasks: Tasks) -> Result[(), u64] waits {
+    tasks: Tasks, telemetry: Telemetry) -> Result[(), u64] waits {
     let (time, _) = provide.clock(1000, T0)
+    let env = TriggerLaw(clock: time, tasks, random, telemetry)
     let mut path = string.with_capacity(32)
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
@@ -821,7 +846,8 @@ fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock
     let device = store.Caller(issuer: 2, subject: b"pat")
     let user = string.from("pat")
     let browser = sign_in_on(mut d.db, tables, clone(user), b"pat", all_scopes(), Some(b"pat"))?
-    run_due(mut d.db, tables, mut sea, T0)?
+    let ran_due2 = run_due(take d, mut sea, T0, env)?
+    d = take ran_due2
     let signed = viewed(look(mut d.db, tables, cred(browser)), 1u64)?
     let Some(own) = signed.ship else {
         return Error(2u64)
@@ -832,7 +858,8 @@ fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock
     let _ = beat(mut d, mut sea)
     // Disconnect commits; the page then opens the person's guest seat at once.
     act(mut d.db, tables, Disconnect(cred(browser), session_fresh(b"pat/after"))) ?=> |_| 3u64
-    run_due(mut d.db, tables, mut sea, T0)?
+    let ran_due3 = run_due(take d, mut sea, T0, env)?
+    d = take ran_due3
     let guest = provision(mut d, device, mut sea)
     let mut ships: List[u32] = list.new()
     list.push(mut ships, own)
@@ -862,7 +889,8 @@ fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock
     }
     // Signing in again ends the guest session: the guest ship leaves and the account's returns.
     let again = sign_in_on(mut d.db, tables, clone(user), b"pat/again", all_scopes(), Some(b"pat"))?
-    run_due(mut d.db, tables, mut sea, T0)?
+    let ran_due4 = run_due(take d, mut sea, T0, env)?
+    d = take ran_due4
     if (viewed(look(mut d.db, tables, cred(again)), 8u64)?).ship != Some(own) {
         return Error(9u64)
     }
@@ -877,16 +905,19 @@ fn a_person_has_one_ship_through_disconnect_and_sign_in(parent: Dir, wall: Clock
 
 // Runs the world for `ticks` as the Place does: the Room peers of `absent` report their
 // captains out of the Room, the writer commits, and due triggers fire.
-fn sail_on(mut d: Disk, mut sea: Ocean, ticks: u64, absent: List[u32]) -> Result[(), u64] waits {
+fn sail_on(take starting: Disk, mut sea: Ocean, ticks: u64, absent: List[u32], env: TriggerLaw) ->
+    Result[Disk, u64] waits {
+    let mut d = take starting
     for _ in 0u64 .. ticks {
         for ship in absent {
             presence(mut sea, ship, false, d.now)
         }
         let _ = beat(mut d, mut sea)
         commit(mut d)
-        run_due(mut d.db, d.tables, mut sea, T0)?
+        let ran_due5 = run_due(take d, mut sea, T0, env)?
+        d = take ran_due5
     }
-    Ok(())
+    Ok(take d)
 }
 
 // The bug: a guest has no session row, so no commit ever ended a guest's seat; the ship of a
@@ -898,8 +929,9 @@ fn sail_on(mut d: Disk, mut sea: Ocean, ticks: u64, absent: List[u32]) -> Result
 // within 10 s, by a new open as after a reload, keeps the ship where it lay.
 @test
 fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir, wall: Clock,
-    random: Random, tasks: Tasks) -> Result[(), u64] waits {
+    random: Random, tasks: Tasks, telemetry: Telemetry) -> Result[(), u64] waits {
     let (time, _) = provide.clock(1000, T0)
+    let env = TriggerLaw(clock: time, tasks, random, telemetry)
     let mut path = string.with_capacity(32)
     let volume = result.unwrap(host.mkdtemp(parent, mut path))
     let (db0, tables) = open_disk(tasks, volume, time, random, Migrate)
@@ -913,9 +945,11 @@ fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir,
     let kept = provision(mut d, reloader, mut sea)
     // The reloader sails off its first place and drops anchor.
     enqueue(kept, b"reloader", 1, 0, Steer(sailing.Helm(turn: 1, sheet: -1, anchored: false)))
-    sail_on(mut d, mut sea, 150, list.new())?
+    let sailed6 = sail_on(take d, mut sea, 150, list.new(), env)?
+    d = take sailed6
     enqueue(kept, b"reloader", 2, 0, Steer(sailing.Helm(turn: 0, sheet: -1, anchored: true)))
-    sail_on(mut d, mut sea, 30, list.new())?
+    let sailed7 = sail_on(take d, mut sea, 30, list.new(), env)?
+    d = take sailed7
     let Ok(before) = ask(mut sea, b"reloader", None) else {
         return Error(1u64)
     }
@@ -928,7 +962,8 @@ fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir,
     list.push(mut ships, closed.ship)
     list.push(mut ships, kept.ship)
     // Both tabs go. Nine seconds on, both ships are still in the water.
-    sail_on(mut d, mut sea, 270, ships)?
+    let sailed8 = sail_on(take d, mut sea, 270, ships, env)?
+    d = take sailed8
     if list.len(afloat(mut sea, watcher.subject, ships)?) != 2 {
         return Error(3u64)
     }
@@ -937,7 +972,8 @@ fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir,
     presence(mut sea, back.ship, true, d.now)
     let mut gone: List[u32] = list.new()
     list.push(mut gone, closed.ship)
-    sail_on(mut d, mut sea, 60, gone)?
+    let sailed9 = sail_on(take d, mut sea, 60, gone, env)?
+    d = take sailed9
     if !only(afloat(mut sea, watcher.subject, ships)?, kept.ship) {
         return Error(4u64)
     }
@@ -947,12 +983,14 @@ fn a_guest_who_is_gone_leaves_the_water_and_a_reload_keeps_the_ship(parent: Dir,
     list.push(mut ships, never.ship)
     let mut unseen: List[u32] = list.new()
     list.push(mut unseen, never.ship)
-    sail_on(mut d, mut sea, 330, unseen)?
+    let sailed10 = sail_on(take d, mut sea, 330, unseen, env)?
+    d = take sailed10
     if !only(afloat(mut sea, watcher.subject, ships)?, kept.ship) {
         return Error(5u64)
     }
     // Thirty seconds after the reload the reloader's ship lies where it was anchored.
-    sail_on(mut d, mut sea, 570, list.new())?
+    let sailed11 = sail_on(take d, mut sea, 570, list.new(), env)?
+    d = take sailed11
     let Ok(after) = ask(mut sea, b"reloader", None) else {
         return Error(6u64)
     }

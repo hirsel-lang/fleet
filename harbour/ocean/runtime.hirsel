@@ -37,8 +37,10 @@ pub type Access: codec + send {
 }
 
 // Leave(captain, generation) comes from the commit that ended the captain's session.
-pub type Request: send = Open(runner.Caller, Option[String], Sender[Result[Opened, berths.Refusal]])
-    | Control(Access, Sender[Result[world.Snapshot, berths.Refusal]]) | Leave(Bytes, u64)
+pub type Request: send =
+    Open(runner.Caller, Option[String], Sender[Result[Opened, berths.Refusal]])
+    | Control(Access, Sender[Result[world.Snapshot, berths.Refusal]])
+    | Leave(Bytes, u64)
 
 pub type Environment: send {
     address: Addr,

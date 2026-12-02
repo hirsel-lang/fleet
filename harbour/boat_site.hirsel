@@ -21,8 +21,9 @@ type BoatViewer: key + send {
     grant_epoch: u64,
 }
 
-type BoatVerify: send = Current(BoatBinding, Option[BoatViewer], Sender[bool]) | Controller(
-    BoatMember, Sender[Option[BoatViewer]])
+type BoatVerify: send =
+    Current(BoatBinding, Option[BoatViewer], Sender[bool])
+    | Controller(BoatMember, Sender[Option[BoatViewer]])
 
 type BoatPair: send {
     binding: BoatBinding,
@@ -100,10 +101,12 @@ type BoatTicket {
     events: List[BoatStroke],
 }
 
-type BoatCall: send = Pair(BoatPair, Sender[Result[(), u16]]) | Retire(BoatBinding, Sender[Result[
-    (), u16]]) | Control(BoatViewer, BoatControl, Sender[Result[BoatControlState, u16]]) | Guest(
-    Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]]) | Desktops(Sender[List[
-    media.seats.DesktopStatus]])
+type BoatCall: send =
+    Pair(BoatPair, Sender[Result[(), u16]])
+    | Retire(BoatBinding, Sender[Result[(), u16]])
+    | Control(BoatViewer, BoatControl, Sender[Result[BoatControlState, u16]])
+    | Guest(Bytes, BoatGuest, Sender[Result[BoatGuestState, u16]])
+    | Desktops(Sender[List[media.seats.DesktopStatus]])
 
 type BoatService: send {
     clock: Clock,

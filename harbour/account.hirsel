@@ -194,11 +194,14 @@ type Places: codec + send {
     more: bool,
 }
 
-type WorkerCall: send = Start(ocean.accounts.Credential, String, Sender[Result[String, u16]])
+type WorkerCall: send =
+    Start(ocean.accounts.Credential, String, Sender[Result[String, u16]])
     | Finish(ocean.accounts.Credential, String, String, Option[String], ocean.accounts.Fresh,
-    Sender[Result[ocean.accounts.View, u16]]) | Options(String, Option[String], Sender[Result[
-    Places, u16]]) | AuthorizePlace(String, String, Sender[Result[(), u16]]) | Choose(
-    ocean.accounts.Credential, String, String, String, Sender[Result[ocean.accounts.View, u16]])
+        Sender[Result[ocean.accounts.View, u16]])
+    | Options(String, Option[String], Sender[Result[Places, u16]])
+    | AuthorizePlace(String, String, Sender[Result[(), u16]])
+    | Choose(ocean.accounts.Credential, String, String, String, Sender[Result[ocean.accounts.View,
+        u16]])
 
 type Worker: send {
     net: Net,

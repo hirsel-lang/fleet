@@ -3,7 +3,7 @@ fn schema(mut d: store.Declare) -> Result[(), store.Error] {
 }
 
 type RoomHost: send {
-    config: runner.PlaceConfig[Arc[media.room.Keys], (), Arc[media.room.Keys]],
+    config: runner.PlaceConfig[Arc[Bytes], (), Arc[Bytes]],
     stop: Receiver[()],
     watch: Sender[Receiver[runner.Phase]],
     errors: Stderr,
@@ -17,32 +17,33 @@ fn serve_room(take host_config: RoomHost) -> Result[runner.Ended, runner.StartEr
 
 // Returns the running Room and the address Runner bound for it.
 fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random, errors: Stderr,
-    listen: Addr, take origin: std.http_origin.OriginPolicy, take stop: Receiver[()]) -> Result[(
-    Task[Result[runner.Ended, runner.StartError]], Addr), Exit] waits {
+    telemetry: Telemetry, listen: Addr, take origin: std.http_origin.OriginPolicy,
+    take stop: Receiver[()]) -> Result[(Task[Result[runner.Ended, runner.StartError]], Addr,
+    runner.RoomHandle), Exit] waits {
     let mut gateway: Bytes = list.new()
     std.file.read_bounded(config, mut gateway, "gateway.token", 32) ?=> |_| Exit(status: 2)
-    let mut sfu: Bytes = list.new()
-    std.file.read_bounded(config, mut sfu, "sfu.token", 32) ?=> |_| Exit(status: 2)
-    let keys = media.room.Keys(gateway: take gateway, sfu: take sfu)
-    let grants: runner.Grants[Arc[media.room.Keys], (), Arc[media.room.Keys]] = runner.Grants(
-        attempt: None, call: None, claim: None, bind: Some(runner.Mint(seed: arc.new(take keys),
-        mint: media.room.mint, mint_bytes: 65536, mint_steps: runner.DEFAULT_STEPS)))
+    let grants: runner.Grants[Arc[Bytes], (), Arc[Bytes]] = runner.Grants(attempt: None, call: None,
+        claim: None, bind: Some(runner.Mint(seed: arc.new(take gateway), mint: media.room.mint,
+        mint_bytes: 65536, mint_steps: runner.DEFAULT_STEPS)))
+    let (to, seats): (Sender[runner.RoomHandle], Receiver[runner.RoomHandle]) = channel.new(1)
     let mut wire = runner.wire_defaults(65536, take origin)
+    wire.local_members = 1
     wire.n_pool = 33554432
     wire.max_subs = 1
     wire.socket.max_frame = 65536
-    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, (int.widen(
-        media.room.PEERS) : u64) + 2u64, 1, media.room.SERVICE_SEATS, media.room.CONNECTIONS, 4))
     let mut sizes = store.default_settings()
     sizes.resident_limit = Some(1048576)
-    let place = runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
+    let mut place = runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
         sizes: take sizes, selection: Current(0), place: code.describe(media.room.register),
         n_place: 1048576, schema: code.describe(schema), session: take wire,
-        max_sessions: (int.widen(media.room.PEERS) : u64) + 2u64, proxies: list.new(),
-        publisher_bytes: Some(4194304), listen: Tcp(listen), net, tasks, clock, random,
-        stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(code.describe(
-        media.room.bind), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None,
-        idle: None, http: None)
+        max_sessions: (int.widen(media.room.CONNECTIONS) : u64) + 2u64, proxies: list.new(),
+        publisher_bytes: Some(4194304), listen: Network(listen), net, tasks, clock, random,
+        telemetry, stop: runner.Stop(lag_ms: 1, grace_ms: 1000), wire: Some(runner.wire(
+        code.describe(media.room.bind), 65536, runner.DEFAULT_STEPS)), grants: Some(take grants),
+        triggers: None, idle: None, http: None, members: Some(runner.local_members(
+        media.room.local_caller(), take to)))
+    place.session.n_relay = option.unwrap(runner.room_relay_bytes(place, 1,
+        media.room.SERVICE_SEATS, media.room.CONNECTIONS, 4))
     let grant = runner.operate_task_bytes(place) ?=> |_| Exit(status: 3)
     let (watch, phases): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) =
         channel.new(1)
@@ -57,7 +58,8 @@ fn start_room(config: Dir, net: Net, clock: Clock, tasks: Tasks, random: Random,
                 },
                 Ready => {
                     if let Some(address) = listened {
-                        return Ok((take host, address))
+                        let take seat = channel.receive(seats) ?=> |_| Exit(status: 3)
+                        return Ok((take host, address, take seat))
                     }
                 },
                 _ => {},

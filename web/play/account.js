@@ -83,11 +83,11 @@ export class Account {
     return this.state;
   }
 
-  async send(method, path, body) {
+  async send(method, path, body, signal) {
     const reply = await fetch(path, {
       method, cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
       headers: { 'Content-Type': 'application/json', [CSRF_HEADER]: this.state.csrf },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : JSON.stringify(body), signal,
     });
     const data = await readJson(reply);
     if (data?.session || typeof data?.signed_in === "boolean") this.state = project(data.session ?? data);
@@ -96,10 +96,24 @@ export class Account {
   }
 
   // A short-lived Fleet-only credential for the Place callback. The caller keeps it in memory.
-  async placeCredential(device) {
-    const { data } = await this.send('POST', '/auth/place-credential', device ? { device } : {});
-    if (typeof data.credential !== 'string' || !data.credential) throw new AccountError(503, null);
-    return data.credential;
+  async placeCredential(device, signal, session = this.state.session) {
+    const mint = () => {
+      if (this.state.session !== session) throw new AccountError(409, null);
+      return this.send('POST', '/auth/place-credential', device ? { device } : {}, signal);
+    };
+    let reply;
+    try {
+      reply = await mint();
+    } catch (error) {
+      if (error.status !== 401 && error.status !== 403) throw error;
+      await this.refresh(signal);
+      // A replacement session needs a new link and account subscription.
+      reply = await mint();
+    }
+    const { credential } = reply.data;
+    if (this.state.session !== session) throw new AccountError(409, null);
+    if (typeof credential !== 'string' || !credential) throw new AccountError(503, null);
+    return credential;
   }
 
   async options(org) {

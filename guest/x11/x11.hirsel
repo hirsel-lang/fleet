@@ -18,9 +18,19 @@ const READER_BYTES: u64 = 2 * wire.REPLY_MAX + 1048576
 
 const CHUNK: u64 = 65536
 
-pub type Error: send = Display(String) | Net(NetError) | Refused(String) | NoCookie(u32) | AuthFile(
-    String) | Missing(String) | Malformed(String) | Protocol(wire.XError) | TimedOut | Closed
-    | Outside(wire.Rect) | Capacity
+pub type Error: send =
+    Display(String)
+    | Net(NetError)
+    | Refused(String)
+    | NoCookie(u32)
+    | AuthFile(String)
+    | Missing(String)
+    | Malformed(String)
+    | Protocol(wire.XError)
+    | TimedOut
+    | Closed
+    | Outside(wire.Rect)
+    | Capacity
 
 /// What changed since the last `next`. `damage` holds the damaged rectangles clipped to
 /// the screen; `cursor` is set when the cursor image changed; `size` is the new screen
@@ -33,8 +43,12 @@ pub type Changes {
     errors: List[wire.XError]
 }
 
-type Packet: send = Reply(Bytes) | Event(Bytes) | Failure(Bytes) | Ended(Option[NetError]) | Bad(
-    String)
+type Packet: send =
+    Reply(Bytes)
+    | Event(Bytes)
+    | Failure(Bytes)
+    | Ended(Option[NetError])
+    | Bad(String)
 
 pub resource type Display {
     out: WriteHalf,

@@ -657,7 +657,6 @@ def provision(root, pem):
     private = root / "ocean-volume/harbour-private"
     gateway = secrets.token_bytes(32)
     private_file(config / "world.token", secrets.token_bytes(32))
-    private_file(config / "sfu.token", secrets.token_bytes(32))
     private_file(config / "gateway.token", gateway)
     private_file(private / "gateway.token", gateway)
     private_file(private / "boat-mock.pem", pem)

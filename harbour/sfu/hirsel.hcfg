@@ -7,7 +7,7 @@ pkg_v1.Package(
     build: Some(Build(root_limit: Some(1610612736))),
     place: Some(Place(n_place: Some(1048576))),
     program: Some(Program(grants: Some([Dir("ocean-volume"), Dir("ocean-config"), Clock, Tasks,
-        Random, Stdout, Stderr,
+        Random, Stdout, Stderr, Telemetry,
         Net(Connect(cidr: "127.0.0.1/32", first_port: 1, last_port: 65535)),
         Net(Listen(cidr: "0.0.0.0/0", first_port: 1, last_port: 65535)),
         Net(UdpBind(cidr: "0.0.0.0/0", first_port: 1, last_port: 65535)),
@@ -17,14 +17,15 @@ pkg_v1.Package(
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("media", Path(package: "hirsel.ai/fleet/media", major: 1, path: "../media",
-            authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred, Stdout])),
+            authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret, Cred, Stdout])),
+        // Hirsel gap: the c43a6bc1 realtime cohort pins 48c6c067, which does not check at c43a6bc1.
         ("webrtc_sfu", Published(
             package: "hirsel.ai/webrtc_sfu",
             major: 1,
-            root: "sha256:af06d39abd5195b8fb9c4cf9aadac91d9ac2ff40d3ff662f05c2f7f6c93c39b3",
+            root: "sha256:600e521a74d786e1fe14c3341083e9af00e9ce315dbc9e5497709a362253860c",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "de8fb91d0335e89386099b661859d391055fcadf",
+                rev: "354af710234881190b794ec2fd7a8dab203c11c9",
                 reference: None,
                 dir: Some("webrtc_sfu"),
             ),
@@ -33,10 +34,10 @@ pkg_v1.Package(
         ("turn", Published(
             package: "hirsel.ai/turn",
             major: 1,
-            root: "sha256:72df97238df393cd49acf3b0bb7de24aec143b39318f072c84c7f68747c0c691",
+            root: "sha256:e97e36e102aefa387fc5f9ae07174b85da5fd80fb2c14e79f36893980d100ff5",
             locator: Git(
                 url: "https://github.com/hirsel-lang/realtime",
-                rev: "de8fb91d0335e89386099b661859d391055fcadf",
+                rev: "354af710234881190b794ec2fd7a8dab203c11c9",
                 reference: None,
                 dir: Some("turn"),
             ),

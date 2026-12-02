@@ -8,11 +8,21 @@ pub type Ownership: codec + send {
 
 // Seated(captain, generation) records that the world holds the seat the Attach committed.
 // Vacate(captain, generation) ends that seat: its captain stayed out of its Room.
-pub type Change: codec + send = Attach(Bytes, Option[String], bool) | Berth(Bytes, u32, u64, Option[
-    u32]) | Seated(Bytes, u64) | Vacate(Bytes, u64)
+pub type Change: codec + send =
+    Attach(Bytes, Option[String], bool)
+    | Berth(Bytes, u32, u64, Option[u32])
+    | Seated(Bytes, u64)
+    | Vacate(Bytes, u64)
 
-pub type Refusal: codec + send = Forbidden | Occupied | Stale | Invalid | Storage | NameTaken
-    | Queued(u32) | ConnectUnavailable
+pub type Refusal: codec + send =
+    Forbidden
+    | Occupied
+    | Stale
+    | Invalid
+    | Storage
+    | NameTaken
+    | Queued(u32)
+    | ConnectUnavailable
 
 pub type Tables: shareable + send {
     captains: store.Table[Bytes, Ownership],
@@ -116,8 +126,13 @@ pub type Grant: codec + send {
 
 pub type Provenance: codec + send = Owned | Borrowed
 
-pub type BindingPhase: codec + send = Planned | Issued | Bound | Retiring | Deleting | Unresolved(
-    String)
+pub type BindingPhase: codec + send =
+    Planned
+    | Issued
+    | Bound
+    | Retiring
+    | Deleting
+    | Unresolved(String)
 
 pub type Binding: codec + send {
     phase: BindingPhase,

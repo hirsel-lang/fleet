@@ -119,9 +119,15 @@ export async function openPlace(path, options) {
   binding ??= (await load(await (await fetch('/net/sailing/compute.wasm')).arrayBuffer())).call;
   const credential = decoder.decode(await options.credential());
   let room = null;
+  let stateListener;
   const place = {
     credential,
-    lost() { room?.stop(); options.onState?.('Backoff', 1006); },
+    observeState(listener) {
+      stateListener = listener;
+      return () => { stateListener = undefined; };
+    },
+    whenReady() { return Promise.resolve(); },
+    lost() { room?.stop(); stateListener?.('Backoff', 1006); },
     ended(reason) { room?.stop(); options.onPublication?.({ tag: 'Ended', handle: 'berths', reason: { tag: reason } }); },
     call: { main: { async open(name) {
       const reply = await post('/__mock/room/open', { credential, name: name.tag === 'Some' ? name.value : null });

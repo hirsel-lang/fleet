@@ -61,7 +61,7 @@ fn free_port(parent: Net, ip: Ip, requested: u16) -> Result[u16, Exit] waits {
         return Ok(requested)
     }
     let (take socket, taken) = host.udp_bind(parent, Addr(ip, port: 0), UdpOptions(slots: 1,
-        slot_bytes: 2048)) ?=> |_| Exit(status: 2)
+        slot_bytes: 2048, recv_bytes: 0, send_bytes: 0)) ?=> |_| Exit(status: 2)
     let _ = take socket
     Ok(taken.port)
 }

@@ -292,13 +292,15 @@ const place = await openPlace('/ocean/wire', {
   profile: location.protocol === 'http:' ? 'dev' : undefined,
   storage: new BrowserStorage('fleet-revocation-probe-' + Math.random()),
   credential: async () => new TextEncoder().encode(__heldCredential),
-  socket: (address, protocol) => new WebSocket(address, protocol),
-  onState: (state, code) => { states.push(code === undefined ? state : state + ' ' + code);
-    if (state === 'Ready' || state === 'ConnectDenied') settle(state); },
+});
+const unobserve = place.observeState((state, code) => {
+  states.push(code === undefined ? state : state + ' ' + code);
+  if (state === 'Ready' || state === 'ConnectDenied') settle(state);
 });
 const outcome = await Promise.race([settled, place.whenReady().then(() => 'Ready', e => 'error ' + e),
   new Promise(r => setTimeout(() => r('timeout'), 15000))]);
-await place.close?.();
+unobserve();
+await place.close();
 return { outcome, states };
 """
 

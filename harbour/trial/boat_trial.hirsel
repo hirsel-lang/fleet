@@ -2,8 +2,11 @@
 // guest, media and boat services and adds a second loopback listener that
 // stands in for the account worker's private pair, retire and session checks.
 // The shipping entry (`main`) never reaches this file.
-type TrialCall: send = Register(BoatViewer, Sender[()]) | Expire(Bytes, Sender[()]) | Unbind(
-    BoatBinding, Sender[()]) | Lookup(Bytes, Sender[Option[BoatViewer]])
+type TrialCall: send =
+    Register(BoatViewer, Sender[()])
+    | Expire(Bytes, Sender[()])
+    | Unbind(BoatBinding, Sender[()])
+    | Lookup(Bytes, Sender[Option[BoatViewer]])
 
 type TrialVerifier: send {
     clock: Clock,
@@ -317,6 +320,7 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     let peers = peer_addresses(argv, 2)?
     let (harbour_listener, harbour_port) = trial_listener(net, trial_port(argv, 0)?)?
     let (fixture_listener, fixture_port) = trial_listener(net, trial_port(argv, 1)?)?
+    let build = result.unwrap(build_of(web))
     let web_files = arc.new(result.unwrap(std.assets.from_dir(web, list.new())))
     let origin = string.from(origin_text)
     let mut token: Bytes = list.new()
@@ -360,10 +364,10 @@ pub fn trial(net: Net, clock: Clock, tasks: Tasks, random: Random, out: Stdout, 
     string.push_char(mut line, '\n')
     result.unwrap(stdout.write(out, line))
     let make: scoped[view] fn() -> Harbour = fn() -> Harbour {
-        Harbour(web_files: arc.share(web_files), browser: Some(BrowserSite(private_dir, random,
-            requests: channel.sender(requests), origin: clone(origin), guest_origin: clone(origin),
-            media: media.seats.another(media_to), boats: channel.sender(boats), accounts: None)),
-            agent: None)
+        Harbour(web_files: arc.share(web_files), build: clone(build), browser: Some(BrowserSite(
+            private_dir, random, requests: channel.sender(requests), origin: clone(origin),
+            guest_origin: clone(origin), media: media.seats.another(media_to),
+            boats: channel.sender(boats), accounts: None)), agent: None)
     }
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take harbour_listener)

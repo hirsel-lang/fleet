@@ -27,10 +27,8 @@ async function post(url, link, packet) {
   return reply.json();
 }
 
+const ANSWER_MS = 5000;
 const storageName = principal => 'hirsel:/ocean/wire:' + principal;
-// Hirsel gap: the generated client refuses another version's database with an untyped Error,
-// so only its message tells this refusal apart.
-const storageRefused = error => error?.message === 'Unsupported browser client storage version';
 
 // The device's guest proof. It identifies only this device's guest ship; sign-in never uses it.
 export async function deviceProof() {
@@ -66,9 +64,9 @@ export class HarbourSession {
   static async open(options = {}) {
     if (!options.credential) {
       const account = new Account();
-      await account.refresh();
+      await account.refresh(AbortSignal.timeout(ANSWER_MS));
       options = { principal: account.state.principal, account: account.state.session,
-        credential: async () => account.placeCredential(await deviceProof()),
+        credential: async (signal, session) => account.placeCredential(await deviceProof(), signal, session),
         csrf: () => account.state.csrf, ...options };
     }
     const session = new HarbourSession(options, await loadPrediction());
@@ -76,7 +74,7 @@ export class HarbourSession {
     return session;
   }
 
-  // credential: async () => a fresh Fleet Place credential string, called on every Hello.
+  // credential: async (signal, account) => a fresh credential, called on every Hello.
   // principal: the session's public principal key; SDK durable state is kept per principal.
   // account: the browser session id. The link subscribes to its `accounts.own` view and hands
   // each value to onAccount (a Page, or null once the session is no longer live). A captain's
@@ -106,7 +104,7 @@ export class HarbourSession {
     if (this.link !== link || !link.account) return;
     const seen = link.account.value();
     if (seen.tag === 'Pending') return;
-    if (seen.tag === 'Ready' && seen.value.tag === 'Ok') return this.onAccount?.(seen.value.value);
+    if (seen.tag === 'Ready' && seen.value.tag === 'Ok') return this.onAccount?.(seen.value.value, this.account);
     // Only a session that is no longer live ends the view. `Ended` means this subscription
     // stopped (link closed, fenced, Store unavailable); the next link subscribes again.
     if (seen.tag === 'Ready' && seen.value.value.tag === 'Unauthorized') this.ended(link);
@@ -120,12 +118,14 @@ export class HarbourSession {
     });
   }
 
-  detach() {
+  async detach() {
     const old = this.link;
     this.link = null;
     this.prediction.reset();
     if (!old) return;
     old.controller.abort();
+    old.unobserve?.();
+    old.rejectOpening?.(old.controller.signal.reason);
     this.fail(old, new Refused(409));
     old.room?.leave();
     return old.place?.close();
@@ -143,27 +143,24 @@ export class HarbourSession {
       frame: 0, sent: false, helm: undefined };
     this.link = link;
     const signal = link.controller.signal;
+    const refusal = Promise.withResolvers();
+    link.rejectOpening = refusal.reject;
+    const answered = work => Promise.race([work, refusal.promise]);
+    const noAnswer = () => this.refuse(link, new Refused(503));
+    let deadline = setTimeout(noAnswer, ANSWER_MS);
     try {
-      const open = () => openPlace('/ocean/wire', {
+      const place = await answered(openPlace('/ocean/wire', {
         profile: location.protocol === 'http:' ? 'dev' : undefined,
         storage: new BrowserStorage(storageName(link.principal)),
-        // Each Hello and refresh mints a fresh short-lived credential; it is never stored.
         credential: async () => {
-          if (this.link !== link) throw new Refused(409, 'Identity changed');
+          signal.throwIfAborted();
           try {
-            return encoder.encode(await this.credential());
+            const answer = AbortSignal.any([signal, AbortSignal.timeout(ANSWER_MS)]);
+            return encoder.encode(await this.credential(answer, this.account));
           } catch (error) {
-            // The gateway mints nothing for a session that has ended; the SDK is then unbound.
-            this.refuse(link, new Refused(undefined, 'Unbound'));
+            this.refuse(link, error);
             throw error;
           }
-        },
-        // The generated Place has no connection-state listener at this pin, so the link reads
-        // each socket's Close code itself, by the SDK's own rule for it.
-        socket: (address, protocol) => {
-          const socket = new WebSocket(address, protocol);
-          socket.addEventListener('close', event => this.closed(link, event.code));
-          return socket;
         },
         onPublication: unit => {
           if (link.account && unit.handle === link.account.id) return this.readAccount(link);
@@ -172,33 +169,21 @@ export class HarbourSession {
           this.refuse(link, new Refused(undefined,
             reason?.tag === 'Refused' ? reason.value.tag : reason?.tag ?? reason ?? 'Room ended'));
         },
-      });
-      let place;
-      try {
-        place = await open();
-      } catch (error) {
-        if (!storageRefused(error)) throw error;
-        // Client state another client version wrote is refused, never moved: drop this
-        // principal's stored state and open once more. Its pending intents are void either way.
-        await HarbourSession.discard(link.principal);
-        signal.throwIfAborted();
-        try {
-          place = await open();
-        } catch (again) {
-          throw storageRefused(again) ? new Refused(undefined, 'StorageVersion') : again;
-        }
-      }
-      if (signal.aborted) {
-        await place.close();
-        signal.throwIfAborted();
-      }
+      }).then(place => {
+        // IndexedDB may finish opening after the attempt expired.
+        if (signal.aborted) void place.close().catch(() => {});
+        return place;
+      }));
+      signal.throwIfAborted();
       link.place = place;
-      if (link.refusal) throw link.refusal;
+      link.unobserve = place.observeState(state => this.placeState(link, state));
+      await answered(place.whenReady());
       if (this.account) link.account = place.subscribeDecoded.accounts.own(this.account);
       let ticket;
       while (!signal.aborted) {
-        const result = await place.call.main.open(this.name == null ? { tag: 'None' } :
-          { tag: 'Some', value: this.name });
+        const result = await answered(place.call.main.open(this.name == null ? { tag: 'None' } :
+          { tag: 'Some', value: this.name }));
+        clearTimeout(deadline);
         if (result.tag !== 'Returned') {
           throw new Refused(undefined, result.tag === 'Refused' ? result.value.tag : result.tag);
         }
@@ -209,17 +194,21 @@ export class HarbourSession {
         const problem = result.value.value;
         if (problem.tag !== 'Queued') throw new Refused(refusalStatus[problem.tag], problem.tag);
         this.onQueue?.(problem.value);
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await answered(new Promise(resolve => setTimeout(resolve, 2000)));
+        deadline = setTimeout(noAnswer, ANSWER_MS);
       }
       signal.throwIfAborted();
       link.ticket = ticket;
       const opening = Promise.withResolvers();
-      link.rejectOpening = opening.reject;
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
-      deadline.addEventListener('abort', () => opening.reject(new Refused(503)), { once: true });
+      deadline = setTimeout(noAnswer, ANSWER_MS);
+      let stateArrival;
       link.room = place.room.berths.admit({ captain: ticket.captain, generation: ticket.generation }, {
+        onPeerState: (_peer, _encoded, arrivalUs) => { stateArrival = arrivalUs / 1000; },
         onPeers: () => {
-          if (this.readRoom(link)) opening.resolve();
+          // The SDK reports state arrival before it finishes applying the roster Part.
+          const arrived = stateArrival;
+          stateArrival = undefined;
+          if (this.readRoom(link, arrived)) opening.resolve();
         },
         onSeat: self => {
           if (self !== undefined) return;
@@ -237,33 +226,32 @@ export class HarbourSession {
       // The floor covers one 10 Hz snapshot interval plus a little; the jitter estimate adds the rest.
       link.room.playout({ tick: s => s.tick, rate: 30, minDelayUs: 120_000 });
       if (this.readRoom(link)) opening.resolve();
-      await opening.promise;
+      await answered(opening.promise);
       if (link.refusal) throw link.refusal;
       link.rejectOpening = undefined;
       link.helm = { ...this.prediction.self.helm };
       link.opening = false;
     } catch (error) {
-      if (this.link === link) await this.detach();
-      throw link.refusal ?? error;
+      const reason = error?.code === 'Incompatible' ? new Refused(undefined, 'Incompatible') : error;
+      if (this.link === link) await this.detach().catch(() => {});
+      throw link.refusal ?? reason;
+    } finally {
+      clearTimeout(deadline);
     }
   }
 
-  // A socket of `link` closed with `code`. 4402: the Place revoked the binding and the SDK
-  // stays down. 4401, and 1008 before Welcome: the SDK asks for a fresh credential and binds
-  // again by itself. Anything else ends this link, and the page opens another.
-  closed(link, code) {
-    if (code === 4402) return this.ended(link);
-    if (code === 4401 || code === 1008 && link.opening) return;
-    const reason = code === 4403 ? 'ConnectDenied' :
-      [1007, 1008, 1009, 4404].includes(code) ? 'Incompatible' :
-      [0, 1005, 1006, 1015].includes(code) ? 'Connection lost' : `WebSocket close ${code}`;
-    this.refuse(link, new Refused(undefined, reason));
+  placeState(link, state) {
+    if (state === 'BindingRevoked') return this.ended(link);
+    if (['Backoff', 'ConnectDenied', 'Unbound', 'Incompatible', 'Fenced',
+      'StorageUnavailable', 'SubjectTooLong', 'Closed'].includes(state)) {
+      this.refuse(link, new Refused(undefined, state));
+    }
   }
 
   ended(link) {
     if (this.link !== link) return;
-    void this.detach();
-    this.onAccount?.(null);
+    void this.detach().catch(() => {});
+    this.onAccount?.(null, this.account);
   }
 
   refuse(link, error) {
@@ -271,18 +259,16 @@ export class HarbourSession {
     link.refusal = error;
     link.rejectOpening?.(error);
     this.fail(link, error);
-    if (link.opening) void link.place?.close();
-    else this.disconnected(link, error);
+    if (!link.opening) this.disconnected(link, error);
   }
 
   disconnected(link, error) {
     if (this.link !== link || link.opening) return;
-    void this.detach();
+    void this.detach().catch(() => {});
     this.onError?.(error);
   }
 
-  readRoom(link) {
-    const arrived = performance.now();
+  readRoom(link, arrived = performance.now()) {
     if (this.link !== link || link.room?.self === undefined || link.room.revision === undefined) return false;
     for (const [id, peer] of link.room.peers()) {
       if (peer.caller.issuer !== 2 || decoder.decode(peer.caller.subject) !== 'fleet.world') continue;

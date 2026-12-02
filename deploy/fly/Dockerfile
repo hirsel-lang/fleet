@@ -7,6 +7,7 @@ RUN sed -i -e "s|http://archive.ubuntu.com/ubuntu|$UBUNTU_MIRROR|g" \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /var/lib/fleet fleet
 
+# The build context supplies the release prefix for source/HIRSEL-PIN.
 COPY toolchain/ /opt/hirsel/
 ENV PATH="/opt/hirsel:${PATH}" HIRSEL_JOBS=2 HOME=/var/lib/fleet
 WORKDIR /srv/fleet
@@ -45,6 +46,7 @@ RUN sed -i -e "s|http://archive.ubuntu.com/ubuntu|$UBUNTU_MIRROR|g" \
 # DNS broker its Resolve grant needs. The runtime keeps only that one CLI binary.
 COPY --from=build /opt/hirsel/hirsel /opt/hirsel/hirsel
 WORKDIR /srv/fleet
+COPY source/HIRSEL-PIN ./
 COPY --from=build /srv/fleet/bin/ bin/
 COPY --from=build /srv/fleet/web/ web/
 COPY source/deploy/fly/nginx.conf /etc/nginx/fleet.conf
